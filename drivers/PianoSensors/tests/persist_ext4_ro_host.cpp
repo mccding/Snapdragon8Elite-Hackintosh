@@ -449,6 +449,30 @@ static void partitionBounds()
         CHECK(reader.open(&src, src.limit, Source::read) == c.status);
         CHECK(src.calls == 1);
     }
+    const Change liveCases[] = {
+        {0x3a, 2, 0, Result::Ok},
+        {0x3a, 2, 3, Result::Ok},
+        {0xe8, 4, 2, Result::Ok},
+        {0x60, 4, 0x2c6, Result::Ok},      // INCOMPAT_RECOVER (0x0004)
+        {0x64, 4, 0x10000, Result::Ok},    // RO_COMPAT_ORPHAN_PRESENT (0x10000)
+        {0x64, 4, 0x4000, Result::Ok},     // RO_COMPAT_SHARED_BLOCKS (0x4000)
+        {0x60, 4, 0x2d2, Result::Unsupported},   // META_BG stays rejected
+        {0x60, 4, 0x82c2, Result::Unsupported},  // INLINE_DATA stays rejected
+        {0x64, 4, 0x600, Result::Unsupported},   // BIGALLOC stays rejected
+    };
+    for (const Change &c : liveCases) {
+        Fixture f = good;
+        f.setSb(c.at, c.width, c.value);
+        Source liveSrc{f.image, f.image.size()};
+        Reader liveReader;
+        Inode liveNode;
+        CHECK(liveReader.open(&liveSrc, liveSrc.limit, Source::read, true) == c.status);
+        if (c.status == Result::Ok) {
+            CHECK(lookup(liveReader, Json, liveNode) == Result::Ok);
+            Bytes json(liveNode.size());
+            CHECK(liveReader.read(liveNode, 0, json.size(), json.data()) == Result::Ok);
+        }
+    }
     Reader reader;
     Inode node;
     for (uint64_t n : {uint64_t(0), uint64_t(2047), uint64_t(2048), uint64_t(good.image.size() - 1)}) {
