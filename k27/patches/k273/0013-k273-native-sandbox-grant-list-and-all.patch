@@ -1,0 +1,44 @@
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index e92c3a1..24004a0 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -4456,13 +4456,37 @@ extern "C" void proc_selfname(char * buf, int size);
+ static bool
+ native_sandbox_grant(IOService * service)
+ {
++	if (OSDynamicCast(OSBoolean, service->getProperty("NativeSandboxGrantAll")) == kOSBooleanTrue) {
++		return true;
++	}
+ 	OSString * process = OSDynamicCast(OSString, service->getProperty("NativeSandboxGrantProcess"));
+-	char name[17] = {};
+ 	if (!process) {
+ 		return false;
+ 	}
++	if (process->isEqualTo("*")) {
++		return true;
++	}
++	char name[17] = {};
+ 	proc_selfname(name, sizeof(name));
+-	return 0 == strncmp(name, process->getCStringNoCopy(), sizeof(name) - 1);
++	const char * list = process->getCStringNoCopy();
++	if (!list || !*list) {
++		return false;
++	}
++	const size_t max_len = sizeof(name) - 1;
++	for (const char * at = list; *at;) {
++		size_t len = 0;
++		while (at[len] && at[len] != ',') {
++			++len;
++		}
++		if (len > 0) {
++			const size_t cmp = len < max_len ? len : max_len;
++			if (0 == strncmp(name, at, cmp) && (len >= max_len || name[len] == '\0')) {
++				return true;
++			}
++		}
++		at += len + (at[len] == ',' ? 1 : 0);
++	}
++	return false;
+ }
+ 
+ kern_return_t
