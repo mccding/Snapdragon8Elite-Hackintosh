@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "OriginalAESABI.h"
 #include <IOKit/IOLib.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <libkern/crypto/aes.h>
+#include <libkern/crypto/sha2.h>
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wextern-c-compat"
 #include <libkern/crypto/crypto_internal.h>
 #pragma clang diagnostic pop
 #include <corecrypto/cc.h>
 #include <kern/task.h>
+#include <sys/sysctl.h>
 
 extern "C" {
 volatile uint32_t native_aes_kat_status = 0;
@@ -16,10 +19,95 @@ volatile uint32_t native_aes_registered = 0;
 volatile uint32_t native_aes_interface_status = 0;
 volatile uint32_t native_aes_completed = 0;
 volatile uint32_t native_aes_unsupported_key = 0;
+volatile uint32_t native_aes_fairplay_key_uses = 0;
+volatile uint32_t native_aes_fp_0x899_uses = 0;
+volatile uint32_t native_aes_fp_0x89c_uses = 0;
+volatile uint32_t native_aes_fp_0x89d_uses = 0;
+volatile uint32_t native_aes_nonce_key_uses = 0;
+volatile uint32_t native_aes_last_unsupported_selector = 0;
 }
 
-// The device key's selector (UPSTREAM; deviceKey below).
-static constexpr unsigned kDeviceKeySelector = 2212;
+SYSCTL_DECL(_machdep);
+
+namespace {
+struct sysctl_oid gFairplayDiagOid;
+volatile uint32_t gDiagRegistered = 0;
+
+int fairplayDiagSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  char buf[224];
+  snprintf(buf, sizeof(buf),
+           "aes_reg=%u completed=%u fp_0x899=%u fp_0x89c=%u fp_0x89d=%u fp_total=%u nonce_0x8a4=%u unsup=%u last_unsup=0x%x",
+           __atomic_load_n(&native_aes_registered, __ATOMIC_RELAXED),
+           __atomic_load_n(&native_aes_completed, __ATOMIC_RELAXED),
+           __atomic_load_n(&native_aes_fp_0x899_uses, __ATOMIC_RELAXED),
+           __atomic_load_n(&native_aes_fp_0x89c_uses, __ATOMIC_RELAXED),
+           __atomic_load_n(&native_aes_fp_0x89d_uses, __ATOMIC_RELAXED),
+           __atomic_load_n(&native_aes_fairplay_key_uses, __ATOMIC_RELAXED),
+           __atomic_load_n(&native_aes_nonce_key_uses, __ATOMIC_RELAXED),
+           __atomic_load_n(&native_aes_unsupported_key, __ATOMIC_RELAXED),
+           __atomic_load_n(&native_aes_last_unsupported_selector, __ATOMIC_RELAXED));
+  return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+}  // namespace
+
+// Per-device UID-parented selectors (0x8a4 = 2212: AppleImage4 boot nonce entangling in _darwin_el2_entangle_nonce;
+// 0x899, 0x89c, 0x89d: FairPlayIOKit local UID1-derived state wrapping). On Apple hardware all four descend from
+// per-device UID1 (parent 2000), unknown to Apple servers; this board has no hardware UID key, so domain-separated
+// SHA-256 keys are derived from /chosen/unique-chip-id (NativeAESSoftwareKeysOnly = true). Shared GID selectors
+// (0x8a1, parent 1001), DKEY (0xbb8), wrapped-key bit 0x80000000, extended selectors (0xc1c/0xc1e) and
+// operation != encrypt/decrypt stay unsupported and record native_aes_last_unsupported_selector.
+static constexpr unsigned kDeviceKeySelector = 0x8a4;
+struct DerivedSelector {
+  uint32_t selector;
+  const char *label;
+  size_t labelBytes;
+  volatile uint32_t *counter;
+  bool isFairPlay;
+};
+static const DerivedSelector kDerivedSelectors[] = {
+  {0x899, "UniXNU software AES key 0x899", sizeof("UniXNU software AES key 0x899"), &native_aes_fp_0x899_uses, true},
+  {0x89c, "UniXNU software AES key 0x89c", sizeof("UniXNU software AES key 0x89c"), &native_aes_fp_0x89c_uses, true},
+  {0x89d, "UniXNU software AES key 0x89d", sizeof("UniXNU software AES key 0x89d"), &native_aes_fp_0x89d_uses, true},
+  {0x8a4, "UniXNU software AES key 0x8a4", sizeof("UniXNU software AES key 0x8a4"), &native_aes_nonce_key_uses, false},
+};
+static const DerivedSelector *findDerivedSelector(uint32_t selector)
+{
+  for (const DerivedSelector &entry : kDerivedSelectors)
+    if (entry.selector == selector) return &entry;
+  return nullptr;
+}
+static bool readUniqueChipId(uint64_t *chipOut)
+{
+  uint64_t chip = 0;
+  if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
+    OSData *id = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"));
+    if (id && id->getLength() >= sizeof(chip)) memcpy(&chip, id->getBytesNoCopy(), sizeof(chip));
+    chosen->release();
+  }
+  if (!chip) return false;
+  if (chipOut) *chipOut = chip;
+  return true;
+}
+static bool derivedDeviceKey(const char *label, size_t labelBytes, unsigned bits, IOAESKeyData *out)
+{
+  if (bits != 128 && bits != 192 && bits != 256) return false;
+  uint64_t chip = 0;
+  if (!readUniqueChipId(&chip)) return false;
+  unsigned char digest[SHA256_DIGEST_LENGTH];
+  SHA256_CTX context;
+  SHA256_Init(&context);
+  SHA256_Update(&context, label, labelBytes);
+  SHA256_Update(&context, &chip, sizeof(chip));
+  SHA256_Final(digest, &context);
+  memset(out, 0, sizeof(*out));
+  out->bits = bits;
+  memcpy(out->bytes, digest, bits / 8);
+  cc_clear(sizeof(digest), digest);
+  cc_clear(sizeof(context), &context);
+  cc_clear(sizeof(chip), &chip);
+  return true;
+}
 
 class NativeAES : public IOAESAccelerator {
   OSDeclareDefaultStructors(NativeAES)
@@ -30,7 +118,11 @@ public:
     return IOService::callPlatformFunction(name, wait, a, b, c, d);
   }
   const char *getAlgorithmName() override { return "AES-CBC"; }
-  bool isKeySupported(unsigned selector) override { return selector == 0 || selector == kDeviceKeySelector; }
+  bool isKeySupported(unsigned selector) override {
+    if (selector == 0) return true;
+    if (findDerivedSelector(selector)) return readUniqueChipId(nullptr);
+    return false;
+  }
   unsigned getSupportedOptions() override { return 1; }
   IOReturn performAES(void *, void *, task_t, unsigned long long, IOAESIV *,
                      IOAESOperation, IOAESKeyData *, IOAESCompletion, void *) override;
@@ -39,20 +131,6 @@ public:
                      unsigned long long, IOAESCompletion, void *) override;
 };
 OSDefineMetaClassAndStructors(NativeAES, IOAESAccelerator)
-
-// UniXNU-piano (UPSTREAM): macOS 27's AppleImage4 entangles the nonce slots it resets with the device key, selector 2212, and
-// panics when the accelerator refuses it. There is no UID key here (no SEP); 2212 is served with a fixed software key: no secret,
-// the nonce slots it protects exist only on this tablet. The key is a constant label repeated to the requested size.
-
-static bool deviceKey(const IOAESKeyData *key, IOAESKeyData *out)
-{
-  static const char label[] = "UniXNU-piano SoftwareAES device key";
-  if (key->selector != kDeviceKeySelector) return false;
-  out->bits = key->bits;
-  out->selector = 0;
-  for (unsigned i = 0; i < sizeof(out->bytes); i++) out->bytes[i] = static_cast<unsigned char>(label[i % (sizeof(label) - 1)]);
-  return true;
-}
 
 // No padding, hidden device keys, or change to the registered corecrypto modes.
 static int cbc(const unsigned char *input, unsigned char *output, size_t bytes,
@@ -156,12 +234,26 @@ bool NativeAES::start(IOService *provider)
       !IOService::start(provider)) return false;
   native_aes_kat_status = knownAnswerTest(this) ? 1 : 2;
   if (native_aes_kat_status != 1) return false;
+  __atomic_store_n(&native_aes_last_unsupported_selector, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&native_aes_unsupported_key, 0, __ATOMIC_RELAXED);
   setProperty("NativeAESSoftwareKeysOnly", true);
   native_aes_registered = 1;
+  if (__atomic_exchange_n(&gDiagRegistered, 1, __ATOMIC_ACQ_REL) == 0) {
+    bzero(&gFairplayDiagOid, sizeof(gFairplayDiagOid));
+    gFairplayDiagOid.oid_parent = &sysctl__machdep_children;
+    gFairplayDiagOid.oid_number = OID_AUTO;
+    gFairplayDiagOid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gFairplayDiagOid.oid_name = "piano_fairplay_diag";
+    gFairplayDiagOid.oid_handler = fairplayDiagSysctl;
+    gFairplayDiagOid.oid_fmt = "A";
+    gFairplayDiagOid.oid_descr = "SoftwareAES FairPlay/nonce selector counters";
+    gFairplayDiagOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gFairplayDiagOid);
+  }
   registerService();
   // UniXNU-piano: the boot's evidence that AppleImage4's finalization (it waits for an IOAESAccelerator) can complete.
-  IOLog("SoftwareAES: NativeAES registered as the IOAESAccelerator (AES-CBC in software, known answers passed; device key %u "
-        "served with a fixed software key)\n", kDeviceKeySelector);
+  IOLog("SoftwareAES: NativeAES registered as the IOAESAccelerator (AES-CBC in software, known answers passed; "
+        "UID1 selectors 0x899/0x89c/0x89d/0x%x derived from /chosen/unique-chip-id)\n", kDeviceKeySelector);
   return true;
 }
 
@@ -172,15 +264,37 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
 {
   if (!input || !output || !key || !iv || !bytes || (bytes & 15) ||
       (key->bits != 128 && key->bits != 192 && key->bits != 256)) return kIOReturnBadArgument;
-  IOAESKeyData device;
-  if (deviceKey(key, &device)) {
-    static volatile uint32_t told = 0;
-    if (__atomic_exchange_n(&told, 1, __ATOMIC_RELAXED) == 0)
-      IOLog("SoftwareAES: device key %u asked for (AppleImage4's nonce entanglement)\n", kDeviceKeySelector);
-    key = &device;
+  IOAESKeyData derived = {};
+  struct DerivedKeyScrubber {
+    IOAESKeyData *data;
+    ~DerivedKeyScrubber() { cc_clear(sizeof(*data), data); }
+  } derivedScrubber{&derived};
+  if (operation == IOAESEncrypt || operation == IOAESDecrypt) {
+    if (const DerivedSelector *entry = findDerivedSelector(key->selector)) {
+      if (derivedDeviceKey(entry->label, entry->labelBytes, key->bits, &derived)) {
+        __atomic_fetch_add(entry->counter, 1, __ATOMIC_RELAXED);
+        if (entry->isFairPlay) __atomic_fetch_add(&native_aes_fairplay_key_uses, 1, __ATOMIC_RELAXED);
+        const uint32_t selIdx = static_cast<uint32_t>(entry - kDerivedSelectors);
+        static volatile uint32_t gLoggedSelMask = 0;
+        if ((__atomic_fetch_or(&gLoggedSelMask, 1u << selIdx, __ATOMIC_RELAXED) & (1u << selIdx)) == 0) {
+          if (entry->isFairPlay)
+            IOLog("SoftwareAES: UID1 selector 0x%x (%u) served via unique-chip-id SHA-256\n",
+                  entry->selector, entry->selector);
+          else
+            IOLog("SoftwareAES: device key %u asked for (AppleImage4's nonce entanglement)\n", kDeviceKeySelector);
+        }
+        key = &derived;
+      }
+    }
   }
   if (key->selector || (operation != IOAESEncrypt && operation != IOAESDecrypt)) {
-    __atomic_fetch_add(&native_aes_unsupported_key, 1, __ATOMIC_RELAXED);
+    const unsigned badSelector = key->selector;
+    const uint32_t count = __atomic_fetch_add(&native_aes_unsupported_key, 1, __ATOMIC_RELAXED) + 1;
+    if (badSelector)
+      __atomic_store_n(&native_aes_last_unsupported_selector, badSelector, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&native_aes_registered, __ATOMIC_RELAXED) && count <= 5)
+      IOLog("SoftwareAES: unsupported selector %u (0x%x) op %d bits %u (count %u)\n",
+            badSelector, badSelector, static_cast<int>(operation), key->bits, count);
     return kIOReturnUnsupported;
   }
   if (inputOffset > input->getLength() || bytes > input->getLength() - inputOffset ||
@@ -217,7 +331,6 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
   cc_clear(4096, buffer);
   IOFree(buffer, 4096);
   cc_clear(sizeof(chaining), chaining);
-  cc_clear(sizeof(device), &device);
   output->complete();
   input->complete();
   if (callback) {
