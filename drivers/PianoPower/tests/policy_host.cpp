@@ -2447,6 +2447,23 @@ static void testT14NotifyCycle()
     for (unsigned i = 0; i < 6; ++i) b.cycle();
     CHECK(b.lowRequests == 0 && b.iclWrites == 0 && b.s.icl == 3000);
   }
+  {   // Pure 5 V PD source (1500 mA) where contract_generation bumps (e.g. 1 -> 4 during attach): contract_recheck must clear once settled
+      // so subsequent periodic UCSI refreshes use notify_hold instead of oscillating between 100/500 mA and 1500/1500 mA.
+    NotifyBench b; daily(b.s); b.s.cfg.hv = 0;
+    b.s.pd({{5000, 5000, 1500}}); b.s.contractMv = 5000; b.s.contractMa = 1500;
+    b.s.fixed9 = 0; b.s.pps9 = 0; b.s.contractGen = 1;
+    b.s.run(6);
+    CHECK(b.s.busMv == 5000 && b.s.icl == 1500 && !b.s.st.contract_recheck);
+    b.s.contractGen = 4; b.s.run(4);
+    CHECK(b.s.icl == 1500 && b.s.st.contract_ok && !b.s.st.contract_recheck && !b.s.st.contract_transition);
+    b.steady = 1500; b.counting = true;
+    for (unsigned i = 0; i < 6; ++i) b.cycle();
+    CHECK(b.lowRequests == 0 && b.minRequested == 1500 && b.readbacks == 0 && b.iclWrites == 0);
+    CHECK(b.s.icl == 1500 && b.s.st.icl_set == 1500);
+    // Genuine contract loss / detach still drops limits safely.
+    b.s.contractValid = b.s.sourceValid = false; b.s.typecSource = false; b.s.busMv = 0; b.s.step();
+    CHECK(!b.s.st.attached && !b.s.st.contract_ok && !b.s.st.contract_recheck && b.s.icl <= 500);
+  }
 }
 
 // piano-power-own-bus (usb-host.md section 6.4, Q17): our own boost's 5 V (a USB device on the port: no Rp, the bus at 5 V, a type
