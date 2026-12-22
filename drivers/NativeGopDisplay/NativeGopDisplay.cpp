@@ -69,8 +69,8 @@
 #include "GopScale.h"
 #include "CopyRows.h"
 #include "../include/PianoGpuQualificationDisplay.h"
-#include "../include/DisplayHold.h"
-#include "../include/FrameTrace.h"             // the frame timeline ring (machdep.erhai_trace_display_on, off by default)
+#include "../PianoA830/adreno830/DisplayHold.h"
+#include "../PianoA830/adreno830/FrameTrace.h"             // the frame timeline ring (machdep.erhai_trace_display_on, off by default)
 static IOService *findChildByClass(IORegistryEntry *parent, const char *className)
 {
     if (!parent || !className || !*className || !gIOServicePlane)

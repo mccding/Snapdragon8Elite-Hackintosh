@@ -669,6 +669,8 @@ class PianoTouch : public IOService {
   // serving statistics
   uint64_t fStartMs = 0, fLastReadMs = 0, fLastStatsMs = 0;
   uint64_t fLastDecodedMs = 0;
+  uint64_t fPalmLockSinceMs = 0, fMutedSinceMs = 0;
+  uint32_t fPalmLockResets = 0;
   bool fLastReadDecoded = false;
   uint32_t fEdges = 0, fReads = 0, fData = 0, fGood = 0, fBad = 0, fInconsistent = 0, fHand = 0, fWdt = 0, fReadErrors = 0;
   uint32_t fConsecutive = 0, fWdtRun = 0, fDownloads = 0, fGaps = 0, fShown = 0, fSent = 0, fSendErrors = 0;
@@ -1957,6 +1959,7 @@ void PianoTouch::nativeStatus(char *out, size_t size)
 // Frames lost (a read error, the watchdog): every contact ends, a held button or modifier is released.
 void PianoTouch::lost(uint64_t now)
 {
+  fPalmLockSinceMs = 0;
   trackerCancel(fTracker);
   contacts(now);
   if (fScreen) {
@@ -2118,6 +2121,7 @@ bool PianoTouch::restart(bool fromSuspend, const MatrixConfig &mc)
   if (tried && plan == Restart::relearn) fStart.started(nowMs());   // a download and start: the first frame's edge first
   trackerReset(fTracker, trackConfig());
   gestureReset(fGesture, gestureConfig());
+  fPalmLockSinceMs = 0;
   fWdtRun = fConsecutive = 0;
   // The latch is kept: an edge latched meanwhile is a frame the controller announced and waits with (a download cleared it).
   return !fFramesStopped;
@@ -2139,6 +2143,7 @@ bool PianoTouch::powerStep(PowerStep s, const MatrixConfig &mc, uint64_t now)
   case PowerStep::mute:
     lost(now);
     burst(now, false, true);
+    fMutedSinceMs = now;
     note("display off: touch muted (nothing reported), the latch looked at once per %u ms (piano-touch-display=0 ignores the display)",
          kMutedReadMs);
     return true;
@@ -2146,6 +2151,12 @@ bool PianoTouch::powerStep(PowerStep s, const MatrixConfig &mc, uint64_t now)
   case PowerStep::unmute: {
     const uint64_t t0 = nowMs();
     const bool back = restart(s == PowerStep::resume, mc);
+    if (s == PowerStep::unmute && back && fMatrix->haveReference && fMutedSinceMs &&
+        now >= fMutedSinceMs && now - fMutedSinceMs >= 5000) {
+      matrixReset(*fMatrix, mc);
+      note("display on: baseline reset after %llu ms off", (unsigned long long)(now - fMutedSinceMs));
+    }
+    fMutedSinceMs = 0;
     note("%s: %s after %llu ms%s", s == PowerStep::resume ? "power: system on" : "display on",
          back ? "touch back" : "the controller did not come back: frames stopped until the next resume", (unsigned long long)(nowMs() - t0),
          fPower.muted() ? " (the display is off: muted)" : "");
@@ -2428,6 +2439,26 @@ void PianoTouch::serve()
       }
     }
     const uint64_t pass = nowMs();
+    // Recover from a sticky baseline/ghost contact that keeps native touch blocked in palm lockout.
+    bool hasPalm = false;
+    for (const Track &t : fTracker.t)
+      if (t.state == TrackState::active && t.palm) { hasPalm = true; break; }
+    if (fPower.reporting() && (fNative.blocked || hasPalm)) {
+      if (!fPalmLockSinceMs || pass < fPalmLockSinceMs) fPalmLockSinceMs = pass;
+      else if (pass - fPalmLockSinceMs >= 3000) {
+        ++fPalmLockResets;
+        if (fPalmLockResets <= 10 || fPalmLockResets % 20 == 0) {
+          note("native: palm/blocked lockout for %llu ms (blocked=%u, downs=%u/%u, reset=%u): resetting baseline and unblocking",
+               (unsigned long long)(pass - fPalmLockSinceMs), fNative.blocked ? 1u : 0u,
+               fNative.downs, fTracker.downs, fPalmLockResets);
+        }
+        lost(pass);
+        matrixReset(*fMatrix, mc);
+        fPalmLockSinceMs = 0;
+      }
+    } else {
+      fPalmLockSinceMs = 0;
+    }
     // The controller quiet (TouchPace.h Quiet): it idles. Under the default rules it is then read only when it announces a frame;
     // a reference still being learned is formed from the frames so far (TouchMatrix.h matrixSettle).
     if (fIrqArmed && fQuiet.step(pass) && (fQuiet.quiets <= 10 || fQuiet.quiets % 50 == 0))

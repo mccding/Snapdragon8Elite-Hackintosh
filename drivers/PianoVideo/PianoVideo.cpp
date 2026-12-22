@@ -1972,7 +1972,9 @@ extern "C" int piano_video_native_enc_prepare(uint32_t sid, const session::EncPa
 {
   if (!piano_video_native_ready() || !params) return -22;
   session::EncGeometry geom;
-  if (!geom.configure(params->hevc, params->width, params->height, params->bitDepth, params->stage1)) return -22;
+  if (!geom.configure(params->width, params->height, params->stage1,
+                      params->rateControl == 2 || params->rateControl == 3, params->hevc, params->bitDepth))
+    return -22;
   IOLockLock(gNativeLock);
   const bool ours = gNativeState.owns(sid) && findSlotLocked(sid) == nullptr;
   IOLockUnlock(gNativeLock);

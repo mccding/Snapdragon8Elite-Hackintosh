@@ -515,6 +515,23 @@ static void testPalms()
     rig.lift();
     CHECK(rig.r.downs == 3 && rig.m.overloads == 0);
   }
+  {  // stuck palm/ghost contact keeps blocked until nativeCancel recovers it for subsequent real touches
+    Rig rig;
+    for (int i = 0; i < 4; ++i) rig.frame({{1000, 1000, kFingerNodes}});
+    CHECK(rig.r.downs == 1);
+    rig.frame({{1000, 1000, 120}});
+    CHECK(rig.r.palms == 1 && rig.r.blocked);
+    for (int i = 0; i < 4; ++i) rig.frame({{1000, 1000, 120}, {2400, 600, kFingerNodes}});
+    CHECK(rig.r.downs == 1);   // real touch suppressed while blocked
+    trackerCancel(rig.tr);
+    NativeOut o;
+    nativeCancel(rig.r, o);
+    rig.take(o);
+    CHECK(!rig.r.blocked && nativeIdle(rig.r));
+    for (int i = 0; i < 4; ++i) rig.frame({{2400, 600, kFingerNodes}});
+    rig.lift();
+    CHECK(rig.r.downs == 2 && rig.r.ups == 1 && nativeIdle(rig.r));
+  }
 }
 
 static void testLost()
