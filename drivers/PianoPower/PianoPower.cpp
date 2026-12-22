@@ -2177,7 +2177,7 @@ void PianoPower::publishBattery(uint64_t t, const PortState *port)
     }
   }
   AdapterReal real;
-  if (fPolicyOn && piano_contract_fresh(&fContract, nowMs())) {
+  if (fPolicyOn && piano_contract_display_fresh(&fContract, nowMs())) {
     real.ok = real.pd = true;
     real.mv = int32_t(fContract.mv);
     real.ma = int32_t(piano_charge_adapter_ma(&fLink.st, fContract.ma, fContract.source_ma));
@@ -3306,7 +3306,7 @@ void PianoPower::stepPolicy(uint64_t now)
       fContractRefresh = now;
     }
     publishCharge(now, v.board);
-    if (gArgs.ps) publishBattery((now - fStartMs) / 1000, v.port);
+    if (gArgs.ps && !fLink.st.notify_holds) publishBattery((now - fStartMs) / 1000, v.port);
   }
   if (o.decided || o.waitingPd || o.waitingBoard || o.refused || o.full) logPolicy(o, now);
   if (o.resync) relinkMca(now, o.events & PIANO_CHG_EV_WAKE ? "after the wake" : "the firmware lost the source (#18)");

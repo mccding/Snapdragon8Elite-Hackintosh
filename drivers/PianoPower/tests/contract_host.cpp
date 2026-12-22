@@ -148,6 +148,11 @@ static void invalidation() {
     auto previousSeq=p.c.seq; auto previousUpdated=p.c.updated_ms; auto previousWrites=p.writes;
     assert(p.c.valid && p.c.status_valid && p.c.notify_pending && p.c.generation==gen && p.c.pdos && p.c.ma);
     assert(!piano_contract_fresh(&p.c,p.now));
+    assert(piano_contract_display_fresh(&p.c,p.now));
+    assert(!piano_contract_display_fresh(&p.c,p.now+15001));
+    p.c.connector_event=1;
+    assert(!piano_contract_display_fresh(&p.c,p.now));
+    p.c.connector_event=0;
     assert(p.step()==2); // delayed final ACK_COMPLETE notification: CCI only, no new GET/ACK
     assert(p.c.valid && !p.c.notify_pending && p.c.stage==PianoContractIdle);
     assert(p.c.generation==gen && p.c.seq==previousSeq && p.c.updated_ms==previousUpdated && p.writes==previousWrites);

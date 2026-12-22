@@ -246,6 +246,9 @@ static inline void piano_contract_offer_pdos(PianoChargeContract *c, const uint3
 static inline int piano_contract_fresh(const PianoChargeContract *c, uint64_t now_ms) {
     return c->valid && !c->notify_pending && now_ms >= c->updated_ms && now_ms - c->updated_ms <= PIANO_CONTRACT_FRESH_MS;
 }
+static inline int piano_contract_display_fresh(const PianoChargeContract *c, uint64_t now_ms) {
+    return c->valid && !c->connector_event && now_ms >= c->updated_ms && now_ms - c->updated_ms <= PIANO_CONTRACT_FRESH_MS;
+}
 static inline int piano_contract_status_fresh(const PianoChargeContract *c, uint64_t now_ms) {
     return c->status_valid && !c->notify_pending && now_ms >= c->updated_ms && now_ms - c->updated_ms <= PIANO_CONTRACT_FRESH_MS;
 }
