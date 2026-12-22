@@ -38,15 +38,20 @@ class BitI2c {
   void configure(const LineIo &io, unsigned halfUs, unsigned stretchUs)
   {
     io_ = io;
-    half_ = halfUs;
+    half_ = halfUs ? halfUs : 1u;
     stretch_ = stretchUs;
   }
+  void setHalfUs(unsigned halfUs) { half_ = halfUs ? halfUs : 1u; }
+  unsigned halfUs() const { return half_; }
   unsigned failedByte = 0;   // the byte index of the last NACK
 
-  // Frees a bus a device holds (SDA low): up to nine clocks until SDA is released, then a STOP.
+  // Frees a bus a device holds (SDA low) using strictly open-drain transitions; exits fast if SCL stays stretched low.
   bool recover()
   {
     io_.sda(io_.ctx, true);
+    io_.scl(io_.ctx, true);
+    wait();
+    if (!sclHigh()) return false;
     for (unsigned i = 0; i < 9 && !io_.readSda(io_.ctx); ++i) {
       io_.scl(io_.ctx, false);
       wait();

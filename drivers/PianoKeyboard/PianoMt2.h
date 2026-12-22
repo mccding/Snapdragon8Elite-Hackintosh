@@ -94,18 +94,31 @@ inline bool shouldContinueBurst(bool frameHadReports, bool irqHigh, bool irqEdge
 
 class AdaptiveHalfBit {
  public:
+  static constexpr uint32_t kRecoverFrames = 500u;
+
   void configure(uint32_t initialUs, uint32_t fallbackUs = kHalfBitFallbackUs) {
     initial_ = initialUs ? initialUs : 1u;
     fallback_ = fallbackUs < initial_ ? initial_ : fallbackUs;
     current_ = initial_;
     fellBack_ = false;
     triggers_ = 0u;
+    healthyStreak_ = 0u;
   }
   bool onRetry() {
     ++triggers_;
+    healthyStreak_ = 0u;
     if (current_ < fallback_) {
       current_ = fallback_;
       fellBack_ = true;
+      return true;
+    }
+    return false;
+  }
+  bool onHealthy() {
+    if (current_ <= initial_) return false;
+    if (++healthyStreak_ >= kRecoverFrames) {
+      current_ = initial_;
+      healthyStreak_ = 0u;
       return true;
     }
     return false;
@@ -114,6 +127,7 @@ class AdaptiveHalfBit {
   uint32_t initialUs() const { return initial_; }
   bool fellBack() const { return fellBack_; }
   uint32_t triggers() const { return triggers_; }
+  uint32_t healthyStreak() const { return healthyStreak_; }
 
  private:
   uint32_t initial_ = kHalfBitDefaultUs;
@@ -121,6 +135,7 @@ class AdaptiveHalfBit {
   uint32_t current_ = kHalfBitDefaultUs;
   bool fellBack_ = false;
   uint32_t triggers_ = 0u;
+  uint32_t healthyStreak_ = 0u;
 };
 
 constexpr uint8_t kStageMake = 3u, kStageTouch = 4u, kStageBreak = 5u, kStageOut = 7u;
@@ -672,13 +687,14 @@ class Mt2Encoder {
     return m > 0xffffffffu ? 0xffffffffu : uint32_t(m);
   }
 
-  // Strict monotonic 21-bit millisecond clock: advances >= 1 ms per report and across 2^21 wrap boundaries.
+  // Strict monotonic 21-bit millisecond clock: floors report delta to 6 ms to avoid burst velocity spikes.
   uint32_t stamp(uint64_t nowUs) {
+    constexpr uint64_t kMinReportStepUs = 6000ull;
     if (haveTime_ && nowUs < lastHostUs_ + 1000ull) ++stats_.timestampBumps;
-    const uint64_t host = (haveTime_ && nowUs > lastHostUs_) ? (nowUs - lastHostUs_) : 1000ull;
-    const uint64_t clamped = host < 1000ull ? 1000ull : (host > 100000ull ? 100000ull : host);
+    const uint64_t host = (haveTime_ && nowUs > lastHostUs_) ? (nowUs - lastHostUs_) : kMinReportStepUs;
+    const uint64_t clamped = host < kMinReportStepUs ? kMinReportStepUs : (host > 100000ull ? 100000ull : host);
     uint64_t t = !haveTime_ ? 1000000ull : (devUs_ + clamped);
-    if (haveTime_ && t < devUs_ + 1000ull) t = devUs_ + 1000ull;
+    if (haveTime_ && t < devUs_ + kMinReportStepUs) t = devUs_ + kMinReportStepUs;
     uint64_t ms = t / 1000ull;
     if (haveTime_ && ms <= lastMs_) {
       ms = lastMs_ + 1ull;

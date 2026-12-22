@@ -513,6 +513,191 @@ static void testAuth()
   // Nothing else is answered.
   pack(f, 6, {unhex("22 31 38 80 25 01 01 32 00 00 00 00 00 00 00 00")});
   CHECK(unpackFrame(f, r, 24, &n) == Frame::reports && authReply(r[0], wire) == AuthStep::none);
+
+  // authS5t1 framing and MiAuth lifecycle (0x24 -> 0x31 -> 0x32 -> token -> 0x33 s5t1), plus stale-gen, timeout, reset.
+  {
+    MiAuth m;
+    Report rr[24];
+    unsigned rn = 0;
+    uint8_t kw[kCommandWire]{};
+    // Not ready yet: unanswered
+    pack(f, 10, {unhex("22 31 38 80 24 01 01 31 00 00 00 00 00 00 00 00")});
+    CHECK(unpackFrame(f, rr, 24, &rn) == Frame::reports && m.onReport(rr[0], kw, 100, false) == MiAuthAction::nothing && m.unanswered == 1);
+    // Ready: full MiAuth round
+    CHECK(m.onReport(rr[0], kw, 200, true) == MiAuthAction::sendInit && m.stage == MiAuthStage::sentInit && m.gen == 1);
+    pack(f, 11, {uid});
+    CHECK(unpackFrame(f, rr, 24, &rn) == Frame::reports && m.onReport(rr[0], kw, 250, true) == MiAuthAction::sendS3t1 &&
+          m.stage == MiAuthStage::sentS3t1 && m.uid[0] == 0x11 && m.uid[14] == 0xf0 && m.uid[15] == 0x01);
+    pack(f, 12, {challenge});
+    CHECK(unpackFrame(f, rr, 24, &rn) == Frame::reports && m.onReport(rr[0], kw, 300, true) == MiAuthAction::askToken &&
+          m.stage == MiAuthStage::waitingToken && m.challenge[0] == 0x5a && m.challenge[15] == 0x5a);
+    uint8_t tok[16]{};
+    for (int i = 0; i < 16; ++i) tok[i] = uint8_t(0xc0 + i);
+    // Wrong gen is rejected as stale
+    CHECK(m.onToken(m.gen + 1, 0, tok, 310) == MiAuthAction::nothing && m.stale == 1);
+    // Right gen completes with 0x33 s5t1 frame and wipes secrets
+    CHECK(m.onToken(m.gen, 0, tok, 320) == MiAuthAction::sendToken);
+    m.sentToken(kw, 325);
+    CHECK(kw[3] == kChannelAuth && kw[7] == kAuthS5t1 && kw[8] == 16 && std::memcmp(kw + 9, tok, 16) == 0);
+    CHECK(kw[25] == sum8(kw + 3, 22));
+    CHECK(m.stage == MiAuthStage::done && m.completed == 1 && m.uid[0] == 0 && m.challenge[0] == 0 && m.token[0] == 0);
+    // Timeout clears waiting round and bumps gen
+    pack(f, 13, {unhex("22 31 38 80 24 01 01 31 00 00 00 00 00 00 00 00")});
+    CHECK(unpackFrame(f, rr, 24, &rn) == Frame::reports && m.onReport(rr[0], kw, 400, true) == MiAuthAction::sendInit);
+    const uint32_t oldGen = m.gen;
+    m.tick(400 + MiAuth::kTimeoutMs + 1);
+    CHECK(m.stage == MiAuthStage::idle && m.timeouts == 1 && m.gen != oldGen);
+
+    // Vendor 0x22 authResult: 0 = rejected (latches consecutiveEmpty>=2, suppresses further 0x24 sendInit, arms immediate AuthRefresh)
+    int att = -1;
+    pack(f, 14, {unhex("22 31 38 80 22 01 00 2e 00 00 00 00 00 00 00 00")});
+    CHECK(unpackFrame(f, rr, 24, &rn) == Frame::reports && vendorKind(rr[0], &att) == Vendor::authResult);
+    CHECK(authResultCode(rr[0]) == 0 && !m.onAuthResult(0, 6000) && !m.verified && m.rejected == 1 &&
+          m.consecutiveEmpty >= 2u && m.unverifiedRequests >= 6u);
+    {
+      AuthRefresh arRej;
+      CHECK(arRej.shouldStart(true, true, true, m, 6010, 6005));
+    }
+    pack(f, 14, {unhex("22 31 38 80 24 01 64 94 00 00 00 00 00 00 00 00")});
+    CHECK(unpackFrame(f, rr, 24, &rn) == Frame::reports && m.onReport(rr[0], kw, 6100, true) == MiAuthAction::nothing);
+
+    pack(f, 15, {unhex("22 31 38 80 22 01 01 2f 00 00 00 00 00 00 00 00")});
+    CHECK(unpackFrame(f, rr, 24, &rn) == Frame::reports && authResultCode(rr[0]) == 1);
+    CHECK(m.onAuthResult(1, 6100) && m.verified && m.unverifiedRequests == 0 && m.accepted == 1);
+    // Subsequent 0x24 while verified triggers neither QTEE nor AuthRefresh
+    pack(f, 16, {unhex("22 31 38 80 24 01 64 94 00 00 00 00 00 00 00 00")});
+    CHECK(unpackFrame(f, rr, 24, &rn) == Frame::reports && m.onReport(rr[0], kw, 60000, true) == MiAuthAction::nothing);
+    AuthRefresh ar;
+    CHECK(!ar.shouldStart(true, true, true, m, 65000, 0));
+  }
+
+  // Online V2 MiAuth lifecycle (KeyMeta 40000002: 0x24 -> 0x31 -> askChallenge -> onChallenge -> 0x32 -> askToken -> 0x33 s5t1)
+  {
+    MiAuth m;
+    Report rr[24];
+    unsigned rn = 0;
+    uint8_t kw[kCommandWire]{};
+    uint8_t f01[kFrameBytes], f31[kFrameBytes], f32[kFrameBytes], f22[kFrameBytes];
+    pack(f01, 1, {unhex("22 31 38 80 24 01 01 31 00 00 00 00 00 00 00 00")});
+    CHECK(unpackFrame(f01, rr, 24, &rn) == Frame::reports);
+    CHECK(m.onReport(rr[0], kw, 1000, true, false, false) == MiAuthAction::nothing && m.unanswered == 1);
+    CHECK(m.onReport(rr[0], kw, 1100, true, true, false) == MiAuthAction::sendInit && m.stage == MiAuthStage::sentInit);
+
+    // 0x31 carrying 16B UID + KeyMeta1 = 40 00 00 02 + KeyMeta2 = 00 00 00 00
+    std::vector<uint8_t> uidOnline = vendor(0x23, 0x31, {0, 0,
+      0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+      0x40, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00}, 32);
+    pack(f31, 2, {uidOnline});
+    CHECK(unpackFrame(f31, rr, 24, &rn) == Frame::reports);
+    CHECK(m.onReport(rr[0], kw, 1120, true, true, false) == MiAuthAction::askChallenge &&
+          m.stage == MiAuthStage::waitingChallenge && m.onlineMode && m.supportsOnlineV2());
+
+    uint8_t hostChal[16];
+    for (int i = 0; i < 16; ++i) hostChal[i] = uint8_t(0x70 + i);
+    // Stale challenge gen ignored
+    CHECK(m.onChallenge(m.gen + 1, 0, hostChal, kw, 1125, false) == MiAuthAction::nothing && m.stale == 1);
+    // Valid challenge emits 0x32 s3t1 with KeyMeta 40000002 + hostChal
+    CHECK(m.onChallenge(m.gen, 0, hostChal, kw, 1130, false) == MiAuthAction::sendS3t1 && m.stage == MiAuthStage::sentS3t1);
+    CHECK(kw[3] == kChannelAuth && kw[7] == kAuthS3t1 && kw[8] == 20 &&
+          std::memcmp(kw + 9, kKeyMetaOnlineV2, 4) == 0 && std::memcmp(kw + 13, hostChal, 16) == 0);
+
+    // Cover 0x32 carries kbdToken at +6 (16B) and kbdChallenge at +22 (16B)
+    std::vector<uint8_t> chalPkt = vendor(0x24, 0x32, {}, 7);
+    chalPkt.resize(40, 0);
+    for (int i = 0; i < 16; ++i) {
+      chalPkt[6 + i] = uint8_t(0x30 + i);
+      chalPkt[22 + i] = uint8_t(0x50 + i);
+    }
+    pack(f32, 3, {chalPkt});
+    CHECK(unpackFrame(f32, rr, 24, &rn) == Frame::reports);
+    CHECK(m.onReport(rr[0], kw, 1140, true, true, false) == MiAuthAction::askToken && m.stage == MiAuthStage::waitingToken);
+    for (int i = 0; i < 16; ++i) CHECK(m.kbdToken[i] == uint8_t(0x30 + i) && m.challenge[i] == uint8_t(0x50 + i));
+
+    uint8_t tok[16];
+    for (int i = 0; i < 16; ++i) tok[i] = uint8_t(0xd0 + i);
+    CHECK(m.onToken(m.gen, 0, tok, 1150) == MiAuthAction::sendToken);
+    m.sentToken(kw, 1155);
+    CHECK(kw[3] == kChannelAuth && kw[7] == kAuthS5t1 && kw[8] == 16 && std::memcmp(kw + 9, tok, 16) == 0);
+    CHECK(m.stage == MiAuthStage::done && !m.onlineMode && m.hostChallenge[0] == 0 && m.kbdToken[0] == 0 && m.challenge[0] == 0);
+    pack(f22, 4, {unhex("22 31 38 80 22 01 01 2f 00 00 00 00 00 00 00 00")});
+    CHECK(unpackFrame(f22, rr, 24, &rn) == Frame::reports && m.onAuthResult(authResultCode(rr[0]), 1160) && m.verified);
+    m.resetForDetach();
+    CHECK(!m.verified);
+
+    // Online challenge failure with offlineReady=true falls back cleanly to offline 00000002
+    MiAuth mf;
+    CHECK(unpackFrame(f01, rr, 24, &rn) == Frame::reports && mf.onReport(rr[0], kw, 2000, true, true, true) == MiAuthAction::sendInit);
+    CHECK(unpackFrame(f31, rr, 24, &rn) == Frame::reports && mf.onReport(rr[0], kw, 2010, true, true, true) == MiAuthAction::askChallenge);
+    CHECK(mf.stage == MiAuthStage::waitingChallenge);
+    {
+      AuthRefresh arMid;
+      mf.unverifiedRequests = arMid.hardStrikes;
+      CHECK(!arMid.shouldStart(true, true, true, mf, 5000, 0));
+    }
+    CHECK(mf.onChallenge(mf.gen, -5, nullptr, kw, 2020, true) == MiAuthAction::sendS3t1 && !mf.onlineMode &&
+          std::memcmp(kw + 9, kKeyMetaOfflineV2, 4) == 0);
+  }
+
+  // AuthRefresh state machine: dual-0x24 dedup, typing defer, hard deadline, 0xa2 filtering, and 0x64 escalation
+  {
+    MiAuth m;
+    AuthRefresh ar;
+    Report rr[24];
+    unsigned rn = 0;
+    uint8_t kw[kCommandWire]{};
+    uint8_t f01[kFrameBytes], f64[kFrameBytes];
+    pack(f01, 1, {unhex("22 31 38 80 24 01 01 31 00 00 00 00 00 00 00 00")});
+    pack(f64, 2, {unhex("22 31 38 80 24 01 64 94 00 00 00 00 00 00 00 00")});
+
+    // Two consecutive empty-token failures from QTEE stop further QTEE invocations
+    for (int k = 0; k < 2; ++k) {
+      CHECK(unpackFrame(k == 0 ? f01 : f64, rr, 24, &rn) == Frame::reports);
+      const uint64_t t = 15000ull + uint64_t(k) * 60000ull;
+      CHECK(m.onReport(rr[0], kw, t, true) == MiAuthAction::sendInit);
+      m.stage = MiAuthStage::waitingToken;
+      CHECK(m.onToken(m.gen, -5, nullptr, t + 20) == MiAuthAction::nothing);
+    }
+    CHECK(m.consecutiveEmpty == 2u && m.unverifiedRequests == 2u);
+    // Back-to-back 0x24 within <5000 ms is deduped (still strike 2)
+    CHECK(unpackFrame(f64, rr, 24, &rn) == Frame::reports);
+    CHECK(m.onReport(rr[0], kw, 76000ull, true) == MiAuthAction::nothing && m.unverifiedRequests == 2u);
+    // Strike 3 & strike 4 at 60 s cadence
+    CHECK(m.onReport(rr[0], kw, 135000ull, true) == MiAuthAction::nothing && m.unverifiedRequests == 3u);
+    CHECK(m.onReport(rr[0], kw, 195000ull, true) == MiAuthAction::nothing && m.unverifiedRequests == 4u);
+    // Recent input defers soft strike 4; quiet (>1500 ms) allows start
+    CHECK(!ar.shouldStart(true, true, true, m, 195500ull, 195000ull));
+    CHECK(ar.shouldStart(true, true, true, m, 197000ull, 195000ull));
+    ar.start(197000ull);
+    CHECK(ar.phase == 1 && ar.cycles == 1 && ar.currentOffMs() == 500u);
+    CHECK(!ar.shouldPowerOn(197499ull) && ar.shouldPowerOn(197500ull));
+    // During phase 1/2, a2 connected=0 is consumed without tearing down cover
+    CHECK(ar.onAttachReport(false) && ar.phase == 1);
+    ar.markPoweredOn(197500ull);
+    m.resetAfterCycle();
+    CHECK(ar.phase == 2 && m.unverifiedRequests == 0u && m.consecutiveEmpty == 2u);
+    CHECK(ar.onAttachReport(false) && ar.phase == 2);
+    CHECK(ar.onAttachReport(true) && ar.phase == 0);
+    // Fresh 0x24 with tag 0x01 keeps baseOffMs (not escalated)
+    CHECK(unpackFrame(f01, rr, 24, &rn) == Frame::reports);
+    ar.noteAuthRequestTag(authRequestTag(rr[0]));
+    CHECK(!ar.escalated && ar.currentOffMs() == 500u);
+
+    // Next cycle where cover still responds 0x64 after power cycle escalates off duration to 900 ms
+    m.unverifiedRequests = 0;
+    for (int s = 0; s < 6; ++s) {
+      CHECK(unpackFrame(f64, rr, 24, &rn) == Frame::reports);
+      m.onReport(rr[0], kw, 300000ull + uint64_t(s) * 60000ull, true);
+    }
+    CHECK(m.unverifiedRequests == 6u);
+    // Hard strike 6 fires even during active typing
+    CHECK(ar.shouldStart(true, true, true, m, 600100ull, 600050ull));
+    ar.start(600100ull);
+    ar.markPoweredOn(600600ull);
+    CHECK(ar.onAttachReport(true) && ar.phase == 0);
+    CHECK(unpackFrame(f64, rr, 24, &rn) == Frame::reports);
+    ar.noteAuthRequestTag(authRequestTag(rr[0]));
+    CHECK(ar.escalated && ar.currentOffMs() == 900u);
+  }
 }
 
 // Keyboard reports in frames shaped like the captured ones, through the filter that makes what macOS gets.
@@ -1814,6 +1999,28 @@ static void testMt2Trackpad()
     uint8_t tp1[kTouchpadBytes];
     touchpad(tp1, 0, {{1 | 2 | 4, 1, 1000, 1000}});
     CHECK(legacyPtr.touch(tp1, 0, legacyOut) == 0);
+  }
+
+  // AdaptiveHalfBit recovery after 500 healthy frames + Mt2Encoder 6 ms minimum report step on 2 ms burst.
+  {
+    AdaptiveHalfBit hb;
+    hb.configure(1u, 2u);
+    CHECK(hb.currentUs() == 1u && !hb.onHealthy());
+    CHECK(hb.onRetry() && hb.currentUs() == 2u && hb.healthyStreak() == 0u);
+    for (unsigned i = 0; i + 1u < AdaptiveHalfBit::kRecoverFrames; ++i) CHECK(!hb.onHealthy());
+    CHECK(hb.onHealthy() && hb.currentUs() == 1u && hb.healthyStreak() == 0u);
+
+    Mt2Encoder enc;
+    uint8_t rep[kMaxReportBytes] = {};
+    TpFrame f{};
+    f.count = 1u;
+    f.c[0] = {1u, true, true, true, 1600, 1068};
+    uint32_t len0 = enc.encodeFrame(f, 3000000ull, rep);
+    DecodedReport d0 = decodeMt2(rep, len0);
+    f.c[0].x = 1620;
+    uint32_t len1 = enc.encodeFrame(f, 3002000ull, rep);
+    DecodedReport d1 = decodeMt2(rep, len1);
+    CHECK((d1.ts21 - d0.ts21) >= 6u);
   }
 }
 
