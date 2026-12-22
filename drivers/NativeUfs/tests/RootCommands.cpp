@@ -185,6 +185,42 @@ int main ()
   }
   // native-ufs-suspend=0 and native-ufs-ahit absent (today's): nothing here ever held the queue, entered Hibern8 or set AHIT.
   assert (!gHostHeld && gHoldWaits == 0 && m.enterCommands == 0 && reg (0x18) == 0 && gPower.suspends == 0);
+  // RPMB well-known LU 0xC4 (non-quarantining): UFS 3.x + UFS 2.x descriptors, SPO/SPI frames, unit-attention retry, and fault isolation.
+  {
+    reset ();
+    gRpmbState = 0;
+    uint32_t sectors = 0, rel = 0;
+    m.rpmbAttentionOnce = 1;
+    assert (hostRpmbInfo (&sectors, &rel) == kIOReturnSuccess && sectors == 4096 && rel == 32 && gRpmbState == 0);
+    m.ufsSpec = 0x0210; m.rpmbRelWr = 16; m.rpmbRegion0 = 8;
+    assert (hostRpmbInfo (&sectors, &rel) == kIOReturnSuccess && sectors == 2048 && rel == 16 && gRpmbState == 0);
+    std::array<uint8_t, 512> tx {}, rx {};
+    tx[0] = 0xaa; tx[511] = 0x55;
+    m.onRpmb = [] (bool toDev, uint32_t frames, uint8_t *slotData) {
+      assert (frames == 1);
+      if (!toDev) { memset (slotData, 0, 512); slotData[0] = 0x5a; slotData[511] = 0xa5; }
+    };
+    assert (hostRpmbTransfer (true, tx.data (), 1) == kIOReturnSuccess && m.written.size () == 512 && m.written[0] == 0xaa && m.written[511] == 0x55);
+    m.rpmbAttentionOnce = 1;
+    assert (hostRpmbTransfer (false, rx.data (), 1) == kIOReturnSuccess && rx[0] == 0x5a && rx[511] == 0xa5 && gRpmbState == 0);
+    // Descriptor / protocol / check-condition faults never poison the root host.
+    reset ();
+    gRpmbState = 0;
+    m.queryRefused = 1ULL << 0x02;
+    assert (hostRpmbInfo (&sectors, &rel) != kIOReturnSuccess && !gHost.poisoned && gHost.ready && gRpmbState == 0);
+    assert (hostRead4k (0, 1, 1, out.data ()) == kIOReturnSuccess);
+    reset (Fault::CheckCondition);
+    gRpmbState = 0;
+    assert (hostRpmbTransfer (false, rx.data (), 1) == kIOReturnNotReady && !gHost.poisoned && gHost.ready && gRpmbState == 0);
+    // A timed-out RPMB command keeps only its stuck slot out via gRpmbState == 2, without poisoning gHost.
+    reset (Fault::Timeout);
+    gRpmbState = 0;
+    assert (hostRpmbTransfer (false, rx.data (), 1) == kIOReturnTimeout && !gHost.poisoned && gHost.ready && gRpmbState == 2);
+    assert (hostRpmbInfo (&sectors, &rel) == kIOReturnNotReady);
+    m.fault = Fault::None;
+    assert (hostRead4k (0, 1, 1, out.data ()) == kIOReturnSuccess);
+    gRpmbState = 0;
+  }
   puts ("PASS: command slots: per-slot entry, descriptor, tag and data; pool; busy and task-set-full retries; panic slot; one-slot fallback");
   puts ("PASS: command/queue path; malformed responses, bounds, short reads, sense, quarantine, queue refusal, MCQ guard, the SM8750 "
         "link (auto-hibernate off, Hibern8 exit and its faults, aggregation off): unchanged with the hold and Hibern8 enter compiled in");
