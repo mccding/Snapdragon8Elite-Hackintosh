@@ -367,6 +367,7 @@ struct SetupOptions {
   const uint8_t *address = nullptr;     // the unit's public address, display order, from a private source; never logged
   unsigned commandMs = 3000, finalSegmentMs = 10000;
   int stopAfter = 0;                    // return after this step (debugging)
+  uint16_t boardIdOverride = 0;         // non-zero fallback when hardware board id reads 0 / 0xffff
 };
 enum SetupStep : int {
   kStepReset0 = 400, kStepVersion = 401, kStepPeriBaud = 402, kStepBaud = 403, kStepRampatch = 404, kStepBoardId = 405,
@@ -399,7 +400,7 @@ struct SetupResult {
   QcaVersion version, versionAtSpeed;
   uint32_t baud = 115200;
   uint16_t boardId = 0;
-  bool boardIdRead = false, nvmFallback = false;
+  bool boardIdRead = false, nvmFallback = false, nvmByOverride = false;
   char rampatch[24] = {}, nvm[24] = {}, build[64] = {};
   DownloadPlan rampatchPlan, nvmPlan;
   unsigned acks = 0, unmatched = 0;
@@ -569,10 +570,14 @@ inline int qcaSetup(const SetupIo &io, const SetupOptions &o, SetupResult &r, ui
   if (s.stopHere(kStepBoardId)) return r.error = kSetupStopped;
 
   s.announce(kStepNvm, "the NVM, read from the firmware partition and patched");
-  if (!nvmName(r.nvm, sizeof r.nvm, r.version.romCode, r.boardId)) return s.fail(kStepNvm, kSetupArgument);
+  const bool hwMissing = (r.boardId == 0 || r.boardId == 0xffffu);
+  const uint16_t effectiveBid = !hwMissing ? r.boardId : o.boardIdOverride;
+  r.nvmByOverride = hwMissing && o.boardIdOverride != 0;
+  if (!nvmName(r.nvm, sizeof r.nvm, r.version.romCode, effectiveBid)) return s.fail(kStepNvm, kSetupArgument);
   if (io.fwSize(io.ctx, r.nvm, &bytes)) {
     if (!nvmName(r.nvm, sizeof r.nvm, r.version.romCode, 0)) return s.fail(kStepNvm, kSetupArgument);
     r.nvmFallback = true;
+    r.nvmByOverride = false;
     if (io.fwSize(io.ctx, r.nvm, &bytes)) return s.fail(kStepNvm, kSetupNoFile);
   }
   if (bytes > nvmCap || !bytes) return s.fail(kStepNvm, kSetupBadFile);
