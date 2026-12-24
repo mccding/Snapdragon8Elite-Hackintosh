@@ -4435,6 +4435,30 @@ static nmv2_status_t emit_rp_begin_internal(nmv2_pm4_stream_t *stream,
         if (st != NMV2_OK) return st;
         st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_SU_DEPTH_BUFFER_INFO, (uint32_t)hw_dfmt);
         if (st != NMV2_OK) return st;
+    } else if (stencil_present) {
+        /* Mesa Turnip (tu_util.h:378, tu_cmd_buffer.cc:777-835) & pm4-a740 (sysmem_3d.cpp:1395-1410):
+         * standalone S8_UINT must program RB/GRAS depth buffer format = DEPTH6_32 + TILE6_3;
+         * leaving DEPTH6_NONE disables the Z/S unit (including separate stencil) on A830. */
+        enum nmv2_a6xx_tile_mode dtile = NMV2_TILE6_3;
+        enum nmv2_a6xx_depth_format hw_dfmt = NMV2_DEPTH6_32;
+        uint64_t sva = stencil_has_backing ? surface_iova(&desc->stencil_surface) : 0ULL;
+        uint32_t s_pitch = stencil_has_backing ? ((desc->stencil_surface.stride_bytes >> 6) & 0x3FFFu) : 0u;
+        uint32_t s_ah = (desc->stencil_surface.height + 31u) & ~31u;
+        uint32_t s_arr = stencil_has_backing
+                             ? (uint32_t)(((uint64_t)desc->stencil_surface.stride_bytes * (uint64_t)s_ah) >> 6)
+                             : 0u;
+        uint32_t d_regs[6] = {
+            (uint32_t)hw_dfmt | (((uint32_t)dtile & 0x3u) << 5),
+            s_pitch,
+            s_arr,
+            (uint32_t)(sva & 0xFFFFFFFFu),
+            (uint32_t)(sva >> 32),
+            use_gmem ? plan->stencil_gmem_offset : 0u
+        };
+        st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_RB_DEPTH_BUFFER_INFO, d_regs, 6u);
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_SU_DEPTH_BUFFER_INFO, (uint32_t)hw_dfmt);
+        if (st != NMV2_OK) return st;
     } else {
         uint32_t dz[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
         st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_RB_DEPTH_BUFFER_INFO, dz, 6u);

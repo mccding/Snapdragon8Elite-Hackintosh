@@ -3795,7 +3795,8 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                     }
                     std::memcpy(&sep_stencil_desc, payload_base + cmd.payload_offset + resolve_off,
                                 sizeof(sep_stencil_desc));
-                    if (sep_stencil_desc.pixel_format != NM_FMT_NONE && sep_stencil_desc.va != 0ULL) {
+                    if (sep_stencil_desc.pixel_format != NM_FMT_NONE &&
+                        (sep_stencil_desc.va != 0ULL || (sep_stencil_desc.flags & NM_ATT_FLAG_MEMORYLESS) != 0u)) {
                         has_sep_stencil_desc = true;
                     }
                 }
@@ -3813,10 +3814,19 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                     if (rp_pl.depth_stencil.pixel_format == NM_FMT_STENCIL8) {
                         sbo = dbo;
                         rp.stencil_surface = rp.depth_surface;
-                        rp.stencil_surface.bo = &sbo;
+                        rp.stencil_surface.bo = (rp.depth_surface.bo != nullptr) ? &sbo : nullptr;
                         rp.depth_surface = {};
-                        rp.stencil_load_action = rp.depth_load_action;
-                        rp.stencil_store_action = rp.depth_store_action;
+                        rp.depth_load_action = NMV2_LOAD_DONT_CARE;
+                        rp.depth_store_action = NMV2_STORE_DONT_CARE;
+                        if ((rp_pl.depth_stencil.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS) != 0u) {
+                            rp.stencil_load_action = static_cast<nmv2_load_action_t>(
+                                (rp_pl.depth_stencil.flags >> NM_ATT_FLAG_STENCIL_LOAD_SHIFT) & NM_ATT_FLAG_STENCIL_LOAD_MASK);
+                            rp.stencil_store_action = static_cast<nmv2_store_action_t>(
+                                (rp_pl.depth_stencil.flags >> NM_ATT_FLAG_STENCIL_STORE_SHIFT) & NM_ATT_FLAG_STENCIL_STORE_MASK);
+                        } else {
+                            rp.stencil_load_action = static_cast<nmv2_load_action_t>(rp_pl.depth_stencil.load_action);
+                            rp.stencil_store_action = static_cast<nmv2_store_action_t>(rp_pl.depth_stencil.store_action);
+                        }
                         rp.clear_stencil = rp_pl.stencil_clear_value;
                     } else if (has_sep_stencil_desc) {
                         if (sep_stencil_desc.layout == NM_LAYOUT_UBWC_4) {

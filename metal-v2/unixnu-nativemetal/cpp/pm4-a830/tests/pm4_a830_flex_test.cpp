@@ -1441,6 +1441,249 @@ static int run_case_maps_b1_stencil_unpack() {
     return failures;
 }
 
+static int run_case_stencil8_standalone_and_memoryless() {
+    int failures = 0;
+    auto check = [&](const char *what, long long got, long long want) {
+        if (got != want) {
+            std::fprintf(stderr, "[FAIL] stencil8_standalone_and_memoryless: %s = %lld (want %lld)%s\n",
+                         what, got, want,
+                         nm_pm4_a830_last_error_detail() ? nm_pm4_a830_last_error_detail() : "");
+            ++failures;
+        }
+    };
+
+    auto add_simple_draw = [](BatchBuilder &bb, uint32_t ref_val) {
+        NmDepthStencilPayload ds{};
+        ds.stencil_enable = 1u;
+        ds.stencil_front_word = (1u << 16u) | (2u << 8u) | 2u; /* valid | zpass=REPLACE | cmp=EQUAL */
+        ds.stencil_back_word = ds.stencil_front_word;
+        ds.stencil_read_write_mask = 0xFFFFFFFFu;
+        ds.stencil_ref = ref_val;
+        const uint32_t ds_off = append_payload(bb.payload, ds);
+        bb.add_cmd(NM_CMD_SET_DEPTH_STENCIL_STATE, ds_off, static_cast<uint32_t>(sizeof(ds)));
+
+        NmRenderPipelinePayload pl{};
+        pl.vs_va = 0x100000ULL;
+        pl.fs_va = 0x200000ULL;
+        pl.vs_instrlen = 1u;
+        pl.fs_instrlen = 1u;
+        pl.vs_full_regs = 16u;
+        pl.fs_full_regs = 16u;
+        pl.vs_out_count = 1u;
+        pl.color_write_mask = 0xFu;
+        pl.mrt0_format = NM_FMT_BGRA8_UNORM;
+        pl.ps_output_regid = 0u;
+        pl.sample_count = 1u;
+        const uint32_t pl_off = append_payload(bb.payload, pl);
+        bb.add_cmd(NM_CMD_BIND_RENDER_PIPELINE, pl_off, static_cast<uint32_t>(sizeof(pl)));
+
+        bb.add_cmd(NM_CMD_DRAW_PRIMITIVES, 0u, 0u, NM_PRIM_TRIANGLE_LIST, (uint64_t)3ULL << 32u, 1ULL);
+        bb.add_cmd(NM_CMD_END_PASS, 0u, 0u);
+    };
+
+    /* Subcase 1: Standalone backed TILE6_3 Stencil8 with encoded stencil actions in flags
+     * (exact RenderBox Even-Odd path): must program DEPTH6_32 + TILE6_3 on RB/GRAS depth
+     * buffer info alongside SEPARATE_STENCIL, and honour NM_ATT_FLAG_HAS_STENCIL_ACTIONS. */
+    {
+        BatchBuilder bb;
+        const uint32_t c_stride = 64u * 4u;
+        const uint64_t c_size = static_cast<uint64_t>(c_stride) * 64u;
+        const uint32_t s_stride = 128u;
+        const uint64_t s_size = static_cast<uint64_t>(s_stride) * 64u;
+        bb.add_resource(0x10000000ULL, c_size, NM_FMT_BGRA8_UNORM, 64u, 64u, c_stride);
+        bb.add_resource(0x20000000ULL, s_size, NM_FMT_STENCIL8, 64u, 64u, s_stride);
+
+        NmRenderPassBeginPayload rp{};
+        rp.color_count = 1u;
+        rp.render_width = 64u;
+        rp.render_height = 64u;
+        rp.sample_count = 1u;
+        rp.has_depth_stencil = 1u;
+        rp.stencil_clear_value = 0x5Au;
+        rp.colors[0].va = 0x10000000ULL;
+        rp.colors[0].size_bytes = c_size;
+        rp.colors[0].width = 64u;
+        rp.colors[0].height = 64u;
+        rp.colors[0].stride_bytes = c_stride;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_LINEAR;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        rp.colors[0].sample_count = 1u;
+        rp.depth_stencil.va = 0x20000000ULL;
+        rp.depth_stencil.size_bytes = s_size;
+        rp.depth_stencil.width = 64u;
+        rp.depth_stencil.height = 64u;
+        rp.depth_stencil.stride_bytes = s_stride;
+        rp.depth_stencil.pixel_format = NM_FMT_STENCIL8;
+        rp.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
+        /* Frontend sets depth load/store DONT_CARE and packs real stencil CLEAR/STORE in flags. */
+        rp.depth_stencil.load_action = NM_LOAD_ACTION_DONT_CARE;
+        rp.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
+        rp.depth_stencil.sample_count = 1u;
+        rp.depth_stencil.flags = NM_ATT_FLAG_HAS_STENCIL_ACTIONS |
+                                 ((NM_LOAD_ACTION_CLEAR & NM_ATT_FLAG_STENCIL_LOAD_MASK) << NM_ATT_FLAG_STENCIL_LOAD_SHIFT) |
+                                 ((NM_STORE_ACTION_STORE & NM_ATT_FLAG_STENCIL_STORE_MASK) << NM_ATT_FLAG_STENCIL_STORE_SHIFT);
+        const uint32_t rp_off = append_payload(bb.payload, rp);
+        bb.add_cmd(NM_CMD_BEGIN_PASS, rp_off, static_cast<uint32_t>(sizeof(rp)));
+        add_simple_draw(bb, 0x0202u);
+
+        auto bytes = bb.finalize();
+        NmPm4SegmentedResult res{};
+        const NmEmitStatus rc = nm_pm4_a830_emit_batch_inprocess(bytes.data(), bytes.size(), 0u, nullptr, &res);
+        check("s8_private rc", rc, NM_EMIT_OK);
+
+        uint32_t dregs[6] = {};
+        const int di = find_type4_pkt(res.words, res.word_count, NMV2_REG_A6XX_RB_DEPTH_BUFFER_INFO, 6u, dregs);
+        check("s8_private RB_DEPTH_BUFFER_INFO present", di >= 0 ? 1 : 0, 1);
+        if (di >= 0) {
+            check("s8_private RB_DEPTH_BUFFER_INFO DEPTH6_32|TILE6_3",
+                  dregs[0], static_cast<long long>(NMV2_DEPTH6_32 | (NMV2_TILE6_3 << 5)));
+            check("s8_private RB_DEPTH_BUFFER_BASE lo", dregs[3], 0x20000000u);
+        }
+        uint32_t gd = 0u;
+        const int gdi = find_type4_pkt(res.words, res.word_count, NMV2_REG_A8XX_GRAS_SU_DEPTH_BUFFER_INFO, 1u, &gd);
+        check("s8_private GRAS_SU_DEPTH_BUFFER_INFO present", gdi >= 0 ? 1 : 0, 1);
+        if (gdi >= 0) {
+            check("s8_private GRAS_SU_DEPTH_BUFFER_INFO DEPTH6_32", gd, static_cast<long long>(NMV2_DEPTH6_32));
+        }
+        uint32_t sregs[6] = {};
+        const int si = find_type4_pkt(res.words, res.word_count, NMV2_REG_A6XX_RB_STENCIL_BUFFER_INFO, 6u, sregs);
+        check("s8_private RB_STENCIL_BUFFER_INFO present", si >= 0 ? 1 : 0, 1);
+        if (si >= 0) {
+            check("s8_private RB_STENCIL_BUFFER_INFO sep|tile6_3",
+                  sregs[0], static_cast<long long>(1u | (NMV2_TILE6_3 << 2)));
+        }
+        /* Verify stencil CLEAR was actually emitted (clear_value 0x5A in RB_RESOLVE_CLEAR_COLOR_DW0 or A2D clear). */
+        bool saw_stencil_clear = false;
+        for (uint32_t i = 0; i + 1u < res.word_count; ++i) {
+            if (res.words[i] == 0x5Au) {
+                saw_stencil_clear = true;
+                break;
+            }
+        }
+        check("s8_private stencil clear value 0x5A emitted", saw_stencil_clear ? 1 : 0, 1);
+        nm_pm4_a830_result_free(&res);
+    }
+
+    /* Subcase 2: Standalone Memoryless Stencil8 (va == 0, NM_ATT_FLAG_MEMORYLESS):
+     * must not fail plan_gmem_pass and must enable stencil test + DEPTH6_32. */
+    {
+        BatchBuilder bb;
+        const uint32_t c_stride = 64u * 4u;
+        const uint64_t c_size = static_cast<uint64_t>(c_stride) * 64u;
+        bb.add_resource(0x10000000ULL, c_size, NM_FMT_BGRA8_UNORM, 64u, 64u, c_stride);
+
+        NmRenderPassBeginPayload rp{};
+        rp.color_count = 1u;
+        rp.render_width = 64u;
+        rp.render_height = 64u;
+        rp.sample_count = 1u;
+        rp.has_depth_stencil = 1u;
+        rp.stencil_clear_value = 0u;
+        rp.colors[0].va = 0x10000000ULL;
+        rp.colors[0].size_bytes = c_size;
+        rp.colors[0].width = 64u;
+        rp.colors[0].height = 64u;
+        rp.colors[0].stride_bytes = c_stride;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_LINEAR;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        rp.colors[0].sample_count = 1u;
+        rp.depth_stencil.va = 0ULL;
+        rp.depth_stencil.width = 64u;
+        rp.depth_stencil.height = 64u;
+        rp.depth_stencil.pixel_format = NM_FMT_STENCIL8;
+        rp.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
+        rp.depth_stencil.load_action = NM_LOAD_ACTION_DONT_CARE;
+        rp.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
+        rp.depth_stencil.sample_count = 1u;
+        rp.depth_stencil.flags = NM_ATT_FLAG_MEMORYLESS | NM_ATT_FLAG_HAS_STENCIL_ACTIONS |
+                                 ((NM_LOAD_ACTION_CLEAR & NM_ATT_FLAG_STENCIL_LOAD_MASK) << NM_ATT_FLAG_STENCIL_LOAD_SHIFT) |
+                                 ((NM_STORE_ACTION_DONT_CARE & NM_ATT_FLAG_STENCIL_STORE_MASK) << NM_ATT_FLAG_STENCIL_STORE_SHIFT);
+        const uint32_t rp_off = append_payload(bb.payload, rp);
+        bb.add_cmd(NM_CMD_BEGIN_PASS, rp_off, static_cast<uint32_t>(sizeof(rp)));
+        add_simple_draw(bb, 0x0101u);
+
+        auto bytes = bb.finalize();
+        NmPm4SegmentedResult res{};
+        const NmEmitStatus rc = nm_pm4_a830_emit_batch_inprocess(bytes.data(), bytes.size(), 0u, nullptr, &res);
+        check("s8_memoryless rc", rc, NM_EMIT_OK);
+        uint32_t sc = 0u;
+        const int sci = find_type4_pkt(res.words, res.word_count, NMV2_REG_A6XX_RB_STENCIL_CNTL, 1u, &sc);
+        check("s8_memoryless RB_STENCIL_CNTL enabled", (sci >= 0 && (sc & 1u) != 0u) ? 1 : 0, 1);
+        uint32_t gd = 0u;
+        const int gdi = find_type4_pkt(res.words, res.word_count, NMV2_REG_A8XX_GRAS_SU_DEPTH_BUFFER_INFO, 1u, &gd);
+        check("s8_memoryless GRAS_SU_DEPTH_BUFFER_INFO DEPTH6_32", (gdi >= 0 && gd == NMV2_DEPTH6_32) ? 1 : 0, 1);
+        nm_pm4_a830_result_free(&res);
+    }
+
+    /* Subcase 3: Memoryless combined D32S8 with memoryless separate stencil plane (va == 0):
+     * must preserve stencil attachment and keep RB_STENCIL_CNTL enabled. */
+    {
+        BatchBuilder bb;
+        const uint32_t c_stride = 64u * 4u;
+        const uint64_t c_size = static_cast<uint64_t>(c_stride) * 64u;
+        bb.add_resource(0x10000000ULL, c_size, NM_FMT_BGRA8_UNORM, 64u, 64u, c_stride);
+
+        NmRenderPassBeginPayload rp{};
+        rp.color_count = 1u;
+        rp.render_width = 64u;
+        rp.render_height = 64u;
+        rp.sample_count = 1u;
+        rp.has_depth_stencil = 1u;
+        rp.colors[0].va = 0x10000000ULL;
+        rp.colors[0].size_bytes = c_size;
+        rp.colors[0].width = 64u;
+        rp.colors[0].height = 64u;
+        rp.colors[0].stride_bytes = c_stride;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_LINEAR;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        rp.colors[0].sample_count = 1u;
+        rp.depth_stencil.va = 0ULL;
+        rp.depth_stencil.width = 64u;
+        rp.depth_stencil.height = 64u;
+        rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT_STENCIL8;
+        rp.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
+        rp.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+        rp.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
+        rp.depth_stencil.sample_count = 1u;
+        rp.depth_stencil.flags = NM_ATT_FLAG_MEMORYLESS | NM_ATT_FLAG_HAS_SEPARATE_STENCIL;
+        const uint32_t rp_off = append_payload(bb.payload, rp);
+
+        NmRenderPassAttachmentDesc sdesc{};
+        sdesc.va = 0ULL;
+        sdesc.width = 64u;
+        sdesc.height = 64u;
+        sdesc.pixel_format = NM_FMT_STENCIL8;
+        sdesc.layout = NM_LAYOUT_TILED_6_3;
+        sdesc.load_action = NM_LOAD_ACTION_CLEAR;
+        sdesc.store_action = NM_STORE_ACTION_DONT_CARE;
+        sdesc.sample_count = 1u;
+        sdesc.flags = NM_ATT_FLAG_MEMORYLESS;
+        (void)append_payload(bb.payload, sdesc);
+        bb.add_cmd(NM_CMD_BEGIN_PASS, rp_off, static_cast<uint32_t>(sizeof(rp) + sizeof(sdesc)));
+        add_simple_draw(bb, 0x0303u);
+
+        auto bytes = bb.finalize();
+        NmPm4SegmentedResult res{};
+        const NmEmitStatus rc = nm_pm4_a830_emit_batch_inprocess(bytes.data(), bytes.size(), 0u, nullptr, &res);
+        check("d32s8_memoryless rc", rc, NM_EMIT_OK);
+        uint32_t sc = 0u;
+        const int sci = find_type4_pkt(res.words, res.word_count, NMV2_REG_A6XX_RB_STENCIL_CNTL, 1u, &sc);
+        check("d32s8_memoryless RB_STENCIL_CNTL enabled", (sci >= 0 && (sc & 1u) != 0u) ? 1 : 0, 1);
+        nm_pm4_a830_result_free(&res);
+    }
+
+    if (failures == 0) {
+        std::printf("[PASS] stencil8_standalone_and_memoryless: S8 private/memoryless + D32S8 memoryless verified\n");
+    }
+    return failures;
+}
+
 static int run_case_src1_dual_src_blend() {
     int failures = 0;
     auto check = [&](const char *what, long long got, long long want) {
@@ -2245,6 +2488,7 @@ int main() {
     failures += run_case_depth_only_pso_switch();
     failures += run_case_large_sysmem_indexed_sequence();
     failures += run_case_maps_b1_stencil_unpack();
+    failures += run_case_stencil8_standalone_and_memoryless();
     failures += run_case_maps_b2_sysmem_msaa_resolve();
     failures += run_case_maps_b3_sysmem_msaa_clear();
     failures += run_case_maps_b5_clip_and_indirect();
