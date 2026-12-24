@@ -75,6 +75,10 @@ if [[ $layout == *CONFLICT* ]]; then
   echo "layout CONFLICT: run k27/kc27-layout.py $KC_BASE $KERNEL --write k27/segaddrs.sh and link again" >&2; exit 1
 fi
 DI="com.apple.driver.DiskImages com.apple.driver.DiskImages.FileBackingStore com.apple.driver.DiskImages.KernelBacked com.apple.driver.DiskImages.RAMBackingStore com.apple.driver.DiskImages.ReadWriteDiskImage com.apple.driver.DiskImages.UDIFDiskImage"
+# Real-Mac alignment: com.apple.filesystems.lifs (Local-Root, pure KPI deps, stock IOResourceMatch=IOBSD) must start at boot
+# unconditionally. macOS 27.3 fskitd requires AppleLIFSUserClient at boot; without it fskitd crash-loops every 10s, deadlocking
+# storagekitd (diskutil hangs) and timing out appstoreagent ASFVolumeMonitor (App Store hides installed apps).
+LIFS="com.apple.filesystems.lifs"
 # The native kext rule: only this repository's kexts in a native collection (tooling/k27/check-native-kexts.py, which first
 # proves on synthetic descriptors that it still refuses the VM-era kexts; docs/bringup-debugging.md §5).
 python3 "$PIANO_REPO/tooling/k27/check-native-kexts.py" --self-test >&2 || exit 2
@@ -87,7 +91,7 @@ export KC_NATIVE_PLACEMENT=${KC_NATIVE_PLACEMENT:-best-fit}
 KC_LINK_INPUT="$OUT.input.bin"
 python3 "$PIANO_REPO/tooling/k27/normalize-bluetooth-codeless.py" "$KC_BASE" "$KC_LINK_INPUT"
 # shellcheck disable=SC2046,SC2086
-python3 "${KC_BUILDER:-k27/kc-build27-piano.py}" "$KC_LINK_INPUT" "$KERNEL" "$OUT" --keep $(cat configs/kc-keep.txt) $DI --native "$@" > "${OUT%.bin}.log" 2>&1 \
+python3 "${KC_BUILDER:-k27/kc-build27-piano.py}" "$KC_LINK_INPUT" "$KERNEL" "$OUT" --keep $(cat configs/kc-keep.txt) $DI $LIFS --native "$@" > "${OUT%.bin}.log" 2>&1 \
   || { tail -20 "${OUT%.bin}.log"; exit 1; }
 grep -E "problem|wrote" "${OUT%.bin}.log" | cut -c1-120
 grep -q "^native placement ($KC_NATIVE_PLACEMENT)" "${OUT%.bin}.log" \

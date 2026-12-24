@@ -10,8 +10,7 @@
     "bundles this collection does not carry; stock macOS serves other HID interfaces with driver extensions, untested on this port.",
     "So the kernel path here: IOUSBHostHIDDevice on any HID interface (class 3, subclass 0 or 1) and IOHIDFamily's IOHIDEventDriver",
     "(the class our own HID devices use) for a USB keyboard, mouse or consumer control (Transport USB). All three matches require",
-    "an ancestor of class PianoUsbHostNub. That waits for the host handoff and excludes PianoDwc3's USB-transport input devices.",
-    "Also keeps com.apple.filesystems.lifs (gated behind PianoUsbHostStack) so external USB NTFS/exFAT/FAT32 volumes mount via UserFS/FSKit."
+    "an ancestor of class PianoUsbHostNub. That waits for the host handoff and excludes PianoDwc3's USB-transport input devices."
   ],
   "libraries": {
     "com.apple.driver.usb.AppleUSBXHCI": "1.2",
@@ -25,8 +24,7 @@
     "com.apple.driver.usb.ethernet.asix": "5.0.0",
     "com.apple.iokit.IOSCSIBlockCommandsDevice": "1.0.0",
     "com.apple.driver.usb.realtek8153patcher": "5.0.0",
-    "com.apple.iokit.IOHIDFamily": "2.0.0",
-    "com.apple.filesystems.lifs": "1"
+    "com.apple.iokit.IOHIDFamily": "2.0.0"
   },
   "personalities": {
     "USB HID interface, subclass 0 (fallback)": {
@@ -101,11 +99,6 @@
     },
     "com.apple.iokit.IOUSBMassStorageDriver": {
       "IOUSBMassStorageResource": {
-        "IOResourceMatch": "PianoUsbHostStack"
-      }
-    },
-    "com.apple.filesystems.lifs": {
-      "com.apple.filesystems.lifs": {
         "IOResourceMatch": "PianoUsbHostStack"
       }
     }
