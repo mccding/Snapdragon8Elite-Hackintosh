@@ -16,9 +16,10 @@ Adds SM8750 hardware deep-sleep support on top of k27 0061..0082 and k273 0001..
 
 ---
 diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 3c29881..22c0a4e 100644
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
-@@ -1225,6 +1225,74 @@ piano_arm_user_restart_reason(uint8_t reason)
+@@ -1268,6 +1268,75 @@ piano_arm_user_restart_reason(uint8_t reason)
  	return 0;
  }
  
@@ -94,7 +95,6 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  uint8_t
  piano_get_user_restart_reason(void)
  {
-
 diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
 index a384a94..4af34a5 100644
 --- a/osfmk/arm64/piano_pm.c
