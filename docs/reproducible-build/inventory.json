@@ -3306,8 +3306,8 @@
     },
     {
       "path": "firmware/patches/unixnu/0005-UniXNULib-silk-4item-boot-menu-ui.patch",
-      "old_sha256": "e056472b6ab90111467d6842d571dfb3aa5eac994f2811cff578145c3188b53a",
-      "new_sha256": "622d22de14ac1b3efd48f42e2cf4a42b5ee5b9e350097b173d5f41fe2a2c4246",
+      "old_sha256": "622d22de14ac1b3efd48f42e2cf4a42b5ee5b9e350097b173d5f41fe2a2c4246",
+      "new_sha256": "3fea2969ec5c4b7d7cf539261d848ad877b51ec784283e7de6ff6c89681963ef",
       "source": "feat/v075-silk-multiboot",
       "class": "A",
       "status": "committed"

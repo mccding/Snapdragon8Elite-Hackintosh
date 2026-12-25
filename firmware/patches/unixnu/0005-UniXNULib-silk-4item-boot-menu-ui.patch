@@ -2140,10 +2140,10 @@ index 0000000..7eba36d
 +#endif
 diff --git a/package/UniXNUPkg/Library/UniXNULib/SilkMenu.c b/package/UniXNUPkg/Library/UniXNULib/SilkMenu.c
 new file mode 100644
-index 0000000..044d9ad
+index 0000000..3bb928a
 --- /dev/null
 +++ b/package/UniXNUPkg/Library/UniXNULib/SilkMenu.c
-@@ -0,0 +1,1109 @@
+@@ -0,0 +1,1132 @@
 +/** @file
 +  UniXNU Silk. No input, boot service timers, persistent storage or boot actions.
 +  The caller owns Ui and GOP. The menu owns its private software surfaces.
@@ -2350,7 +2350,7 @@ index 0000000..044d9ad
 +  UINTN                              Blocks;
 +  UINTN                              I;
 +
-+  if ((Top + Height > SILK_H) || (Height == 0)) {
++  if ((Height == 0) || (Top > SILK_H) || (Height > (SILK_H - Top))) {
 +    return EFI_INVALID_PARAMETER;
 +  }
 +  Mode = M->Gop->Mode;
@@ -2383,6 +2383,9 @@ index 0000000..044d9ad
 +      Dst[7] = Q7;
 +      Src += 8;
 +      Dst += 8;
++#if defined (__clang__) || defined (__GNUC__)
++      __asm__ volatile ("" : "+r" (Src), "+r" (Dst));
++#endif
 +    }
 +#if defined (__aarch64__)
 +    __asm__ volatile ("dsb sy" ::: "memory");
@@ -2677,6 +2680,9 @@ index 0000000..044d9ad
 +SILK_INLINE UINT32
 +SilkSkyAt (CONST SILK_MENU *M, INT32 X, INT32 Y)
 +{
++  if (Y >= (INT32)M->ColSkyLimit[X]) {
++    return SILK_DARK;
++  }
 +  if (Y < 1408) {
 +    return M->SkyBuf[(UINTN)(Y - SILK_DYN_TOP) * SILK_W + (UINTN)X];
 +  }
@@ -2775,6 +2781,23 @@ index 0000000..044d9ad
 +      Top = (INT32)M->ColTop[I][X];
 +      if ((Top < SILK_DYN_TOP) || (Top >= SILK_END) || (Top >= (INT32)M->ColEnd[I][X])) {
 +        continue;
++      }
++      if (((X & 1) != 0) && ((Top & 1) != 0) && (Top > SILK_DYN_TOP) &&
++          ((INT32)M->ColTop[I][X - 1] < Top) &&
++          ((I >= 2) || ((Top - 1) <= (INT32)M->ColTop[2][X])) &&
++          ((I >= 1) || ((Top - 1) <= (INT32)M->ColTop[1][X]))) {
++        INT32   PrevY   = Top - 1;
++        UINT32  PrevPix = SilkSkyAt (M, X, PrevY);
++        for (P = 0; P < I; ++P) {
++          if ((PrevY >= (INT32)M->ColTop[P][X]) && (PrevY < (INT32)M->ColEnd[P][X])) {
++            UINT32  LayerCol = SilkEvalLayer (M, P, X, PrevY);
++            PrevPix = (PrevY == (INT32)M->ColTop[P][X]) ? SilkMix (LayerCol, PrevPix, M->ColFrac[P][X]) : LayerCol;
++          }
++        }
++        if (PrevY >= 1376) {
++          PrevPix = SilkMix (PrevPix, SILK_DARK, (UINT32)((PrevY - 1376) * 256 / (SILK_END - 1377)));
++        }
++        M->Pixels[(UINTN)PrevY * SILK_W + (UINTN)X] = PrevPix;
 +      }
 +      Under = SilkSkyAt (M, X, Top);
 +      for (P = 0; P < I; ++P) {
