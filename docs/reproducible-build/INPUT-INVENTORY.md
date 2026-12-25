@@ -1014,3 +1014,6 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 - `firmware/patches/mu-silicium/0003-silicium-quiet-boot-logo.patch`: `None` -> `ef812406cdca4e9b1c7073a016047a6063f5578a93c48d178ab3b033c09b3a78` (2375 bytes, Class A, `committed`)
 - `firmware/patches/unixnu/0004-UniXNULib-v6-multiboot-splash.patch`: `None` -> `697aad52fdcd4751a0f8801741e7686ef3a9965a2cf4fa681483a2a28b6e4037` (64045 bytes, Class A, `committed`)
 - `firmware/patches/unixnu/0005-UniXNULib-silk-4item-boot-menu-ui.patch`: `None` -> `745837d9082d1c370cf6ef441f1eed502909cf953cabb0f9fbd6949cf0020ed1` (221036 bytes, Class A, `committed`)
+
+### 2026-12-25 v0.7.5 R2 Live 3-Layer Silk Parallax, Zero-Ghost 282x282 Icons & Menu F-01
+- `firmware/patches/unixnu/0005-UniXNULib-silk-4item-boot-menu-ui.patch`: `745837d9082d1c370cf6ef441f1eed502909cf953cabb0f9fbd6949cf0020ed1` -> `e056472b6ab90111467d6842d571dfb3aa5eac994f2811cff578145c3188b53a` (220521 bytes, Class A, `committed`)
