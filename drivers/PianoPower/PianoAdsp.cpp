@@ -49,6 +49,11 @@
 extern "C" {
 void piano_a830_llcc_audit_wait(bool island3);
 void piano_a830_llcc_island4_run(bool ownsStart);
+struct sm8750_rpmh_cmd { uint32_t addr; uint32_t data; uint32_t wait; };
+int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, uint32_t count);
+void sm8750_rpmh_adsp_handover(void);
+uint32_t sm8750_soccp_dstate(void);
+kern_return_t sm8750_rpmh_proxy_arc(uint32_t addr, uint32_t level);
 #include "QcomGlink.h"
 #include "QcomMdt.h"
 #include "QcomQmp.h"
@@ -443,17 +448,24 @@ bool lockSmem() {
     return false;
 }
 void unlockSmem() {wr(gMutex, 0, 0);}
-int allocItem(uint16_t item, uint32_t size) {
+int allocItemIn(const QcomSmemPartition &part, uint16_t item, uint32_t size) {
     if (!lockSmem()) return -16;
-    const int rc = qcom_smem_alloc(&gSmem, &gPart, item, size);
+    const int rc = qcom_smem_alloc(&gSmem, &part, item, size);
     unlockSmem();
     return rc == QcomSmemExists ? 0 : rc;
 }
-volatile uint8_t *item(uint16_t id, uint32_t *size) {
+int allocItem(uint16_t item, uint32_t size) {
+    return allocItemIn(gPart, item, size);
+}
+volatile uint8_t *itemIn(const QcomSmemPartition &part, uint16_t id, uint32_t *size) {
     uint32_t at = 0, bytes = 0;
-    if (!gHavePart || qcom_smem_find(&gSmem, &gPart, id, &at, &bytes)) return nullptr;
+    if (qcom_smem_find(&gSmem, &part, id, &at, &bytes)) return nullptr;
     if (size) *size = bytes;
     return gSmemW.va + at;
+}
+volatile uint8_t *item(uint16_t id, uint32_t *size) {
+    if (!gHavePart) return nullptr;
+    return itemIn(gPart, id, size);
 }
 
 void readCrashReason(char *out, size_t capacity) {
@@ -641,18 +653,15 @@ int voteLocked(uint32_t lcx, uint32_t lmx, const char *why) {
     return completed ? 0 : -60;
 }
 
-// Every vote of ours runs with PianoA830's DRV-2 owner word held, so a GPU vote cannot be programming the same TCS.
+// Apps RSC DRV-2 writes go through XNU's unified RPMh transport (sm8750_rpmh_write_batch).
 int vote(uint32_t lcx, uint32_t lmx, const char *why) {
-    uint32_t waits = 0;
-    const uint32_t held = __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE);
-    if (held) say("rsc: the DRV-2 lock is held by %#x; waiting", held);
-    if (!drv2Acquire(&waits)) {
-        say("rsc: the DRV-2 lock stayed held by %#x for 2 s: no vote sent", __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE));
-        return -16;
-    }
-    if (waits) say("rsc: DRV-2 lock taken after %u waits of %u us", waits, kDrv2StepUs);
-    const int rc = voteLocked(lcx, lmx, why);
-    drv2Release();
+    (void)voteLocked;
+    (void)drv2Acquire;
+    (void)drv2Release;
+    const sm8750_rpmh_cmd batch[2] = {{gLcx.address, lcx, 1u}, {gLmx.address, lmx, 1u}};
+    const int kr = sm8750_rpmh_write_batch(0u, batch, 2u);
+    const int rc = kr == 0 ? 0 : kr == 6 ? -16 : kr == 49 ? -60 : -5;
+    say("rsc: %s lcx=%u lmx=%u via sm8750_rpmh_write_batch rc %d (kr %d)", why, lcx, lmx, rc, kr);
     return rc;
 }
 
@@ -815,42 +824,48 @@ int loadSegments(Image &image, uint64_t base, uint64_t size) {
 
 // One image: metadata, init_image, mem_setup (relocatable images), segments, auth_and_reset, each its own step (firstStep .. +4).
 // Returns 0 when started, 1 when piano-power-stop ended it, negative on a failure. startImage holds the secure-call lock across it.
+bool beginOf(int first, int offset, const char *name) {
+    if (first < 0) return true;
+    return begin(first + offset, name);
+}
+void stageOf(int first, int offset) { if (first >= 0) stage(first + offset); }
 int startImageHeld(Image &image, const char *name, uint32_t pas, uint64_t base, uint64_t size, int firstStep) {
     char what[64];
     uint64_t phys = 0;
     int rc;
-    if (!begin(firstStep, name)) return 1;
+    if (!size || base % 4096 || size % 4096 || qcom_mdt_span(&image.mdt) > size) return -22;
+    if (!beginOf(firstStep, 0, name)) return 1;
     if ((rc = prepareMetadata(image, &phys))) return rc;
     probeCarveout("before init_image", base);
-    stage(firstStep);
+    stageOf(firstStep, 0);
     if (gKnobs.loadFirst) {   // piano-power-load-first: the segments before init_image and mem_setup
-        if (!begin(firstStep + 3, name)) return 1;
+        if (!beginOf(firstStep, 3, name)) return 1;
         if ((rc = loadSegments(image, base, size))) return rc;
-        stage(firstStep + 3);
+        stageOf(firstStep, 3);
     }
-    if (!begin(firstStep + 1, name)) return 1;
+    if (!beginOf(firstStep, 1, name)) return 1;
     snprintf(what, sizeof what, "PAS init_image (%s, PAS %u)", name, pas);
     if (!secure(what, [&](Sm8750SmcResult *r) {return Sm8750ScmPasInitImage(&gScm, pas, phys, r);})) return -1;
-    stage(firstStep + 1);
+    stageOf(firstStep, 1);
     if (image.mdt.relocatable) {
-        if (!begin(firstStep + 2, name)) return 1;
+        if (!beginOf(firstStep, 2, name)) return 1;
         const uint64_t span = qcom_mdt_span(&image.mdt);
         snprintf(what, sizeof what, "PAS mem_setup (%s, %#llx + %#llx)", name, (unsigned long long)base, (unsigned long long)span);
         if (!secure(what, [&](Sm8750SmcResult *r) {return Sm8750ScmPasMemSetup(&gScm, pas, base, span, r);})) return -2;
-        stage(firstStep + 2);
-    } else {
+        stageOf(firstStep, 2);
+    } else if (firstStep >= 0) {
         say("step %d (%s): not needed, a fixed image", firstStep + 2, piano_adsp_stage_name(firstStep + 2));
     }
     if (!gKnobs.loadFirst) {
-        if (!begin(firstStep + 3, name)) return 1;
+        if (!beginOf(firstStep, 3, name)) return 1;
         probeCarveout("after mem_setup", base);
         if ((rc = loadSegments(image, base, size))) return rc;
-        stage(firstStep + 3);
+        stageOf(firstStep, 3);
     }
-    if (!begin(firstStep + 4, name)) return 1;
+    if (!beginOf(firstStep, 4, name)) return 1;
     snprintf(what, sizeof what, "PAS auth_and_reset (%s, PAS %u)", name, pas);
     if (!secure(what, [&](Sm8750SmcResult *r) {return Sm8750ScmPasAuthAndReset(&gScm, pas, r);})) return -3;
-    stage(firstStep + 4);
+    stageOf(firstStep, 4);
     return 0;
 }
 int startImage(Image &image, const char *name, uint32_t pas, uint64_t base, uint64_t size, int firstStep) {
@@ -890,6 +905,7 @@ void serviceSmp2p() {
         gHandedOver = true;
         say("handover: the DSP holds its own votes now");
         if (gVoted) {vote(0, 0, "proxy votes off at handover"); gVoted = false;}
+        sm8750_rpmh_adsp_handover();
     }
 }
 
@@ -937,10 +953,11 @@ void serviceGlink() {
     for (unsigned i = 0; i < gClientCount; ++i) if (gClients[i].glink && gClients[i].glink->up) up |= 1u << i;
     if (up && gStage >= PianoAdspGlink && gStage < PianoAdspChannelUp) stage(PianoAdspChannelUp);
 }
+void watchSoccp();
 void service(uint32_t bits) {
     ObserveWrite observing;
     if (bits & kEvAop) qcom_qmp_step(&gQmp);
-    if (bits & (kEvSmp2p | kEvGlink)) serviceSmp2p();
+    if (bits & (kEvSmp2p | kEvGlink)) {serviceSmp2p(); watchSoccp();}
     if (bits & (kEvGlink | kEvSend)) {applyClients(); serviceGlink();}
     piano_qrtr_poll();   // server changes a client's open asked for (PianoQrtr.c)
 }
@@ -1248,6 +1265,116 @@ bool startGlink() {
     return true;
 }
 
+// ---- the SoCCP (Xiaomi Pad 8 Pro piano-boot.dtb soccp_mem: 0x9ec00000 + 0x180000, PAS 51) ----
+constexpr uint32_t kPasSoccp = 51, kSoccpPid = 19, kSoccpItemIn = 617, kSoccpItemOut = 616, kClientSoccp = 46;
+constexpr uint32_t kSoccpD3 = 1u << 3, kSoccpStartMs = 5000, kSoccpPollMs = 10;
+constexpr uint64_t kSoccpBase = 0x9ec00000ULL, kSoccpSize = 0x180000ULL;
+Image gSoccpImage;
+QcomSmp2p gSoccpP2p;
+QcomSmemPartition gSoccpPart;
+bool gSoccpWatch;
+uint32_t gSoccpBits;
+QcomRpmhResource gCx, gMx;
+const char *soccpDstateName(uint32_t v) {
+    return v == 0xffffffffu ? "not read" : v & kSoccpD3 ? "D3" : v & 4u ? "D1" : v & 2u ? "D0" : "unknown";
+}
+bool soccpProxy(bool on) {
+    if (!on) {
+        if (!gCx.address) return true;
+        const kern_return_t cx = sm8750_rpmh_proxy_arc(gCx.address, 0xffffffffu), mx = sm8750_rpmh_proxy_arc(gMx.address, 0xffffffffu);
+        say("soccp: CX/MX proxy votes taken back (kr %d, %d)", cx, mx);
+        gCx = {}; gMx = {};
+        return !cx && !mx;
+    }
+    struct CmdDbCopy {uint8_t *bytes = static_cast<uint8_t *>(IOMallocData(kCmdDbSize)); ~CmdDbCopy() {if (bytes) IOFreeData(bytes, kCmdDbSize);}} copy;
+    uint32_t cx = 0, mx = 0;
+    if (!copy.bytes || !readCmdDb(copy.bytes) || qcom_cmd_db_find(copy.bytes, kCmdDbSize, "cx.lvl", &gCx) ||
+        qcom_cmd_db_find(copy.bytes, kCmdDbSize, "mx.lvl", &gMx) || qcom_rpmh_level_index(&gCx, 0xffffffffu, &cx) ||
+        qcom_rpmh_level_index(&gMx, 0xffffffffu, &mx)) {
+        gCx = {}; gMx = {};
+        say("soccp: cx.lvl/mx.lvl not found in cmd-db: no proxy votes");
+        return false;
+    }
+    const kern_return_t krc = sm8750_rpmh_proxy_arc(gCx.address, cx), krm = sm8750_rpmh_proxy_arc(gMx.address, mx);
+    say("soccp: CX/MX proxy votes for the start: cx.lvl %#x level %u (kr %d), mx.lvl %#x level %u (kr %d)", gCx.address, cx, krc,
+        gMx.address, mx, krm);
+    return !krc && !krm;
+}
+uint32_t serviceSoccpSmp2p(const QcomSmemPartition &part) {
+    if (!gSoccpP2p.out) return 0;
+    if (!gSoccpP2p.in) {
+        if (volatile uint8_t *in = itemIn(part, kSoccpItemIn, nullptr)) gSoccpP2p.in = reinterpret_cast<volatile uint32_t *>(in);
+        else return 0;
+    }
+    uint32_t value = 0, changed = 0;
+    if (qcom_smp2p_service(&gSoccpP2p, "slave-kernel", &value, &changed)) ring(kClientSoccp, kSignalSmp2p);
+    return value;
+}
+void watchSoccp() {
+    if (!gSoccpWatch) return;
+    const uint32_t bits = serviceSoccpSmp2p(gSoccpPart);
+    if (bits == gSoccpBits) return;
+    const uint32_t now = sm8750_soccp_dstate();
+    say("soccp: slave-kernel %#x -> %#x, D-state %#x (%s)%s", gSoccpBits, bits, now, soccpDstateName(now),
+        bits & ~gSoccpBits & kFatal ? ": FATAL" : "");
+    gSoccpBits = bits;
+}
+void startSoccp(bool serviceDsp) {
+    const uint32_t before = sm8750_soccp_dstate();
+    if (before != 0xffffffffu && (before & kSoccpD3)) {
+        say("soccp: result: already in D3 (D-state %#x), nothing loaded; the kernel withdraws its votes asleep", before);
+        return;
+    }
+    Image &image = gSoccpImage;
+    int rc = openImage(image, "modem:soccp");
+    if (rc) {
+        release(image);
+        say("soccp: result: image/soccp.mbn not readable (%d), nothing loaded; early image stays in %s (D-state %#x)", rc,
+            soccpDstateName(before), before);
+        return;
+    }
+    say("soccp: image/soccp.mbn, %llu bytes, %u segments (%s); early image is in %s (D-state %#x)", (unsigned long long)image.size,
+        image.mdt.count, image.mdt.relocatable ? "relocatable" : "fixed", soccpDstateName(before), before);
+    QcomSmemPartition &part = gSoccpPart;
+    const bool smp2p = !qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_APPS, kSoccpPid, &part) &&
+        !allocItemIn(part, kSoccpItemOut, QCOM_SMP2P_ITEM_BYTES);
+    if (volatile uint8_t *out = smp2p ? itemIn(part, kSoccpItemOut, nullptr) : nullptr) {
+        qcom_smp2p_init_out(&gSoccpP2p, reinterpret_cast<volatile uint32_t *>(out), 0, kSoccpPid);
+        (void)qcom_smp2p_add_entry(&gSoccpP2p, "master-kernel");
+        ring(kClientSoccp, kSignalSmp2p);
+        say("soccp: SMP2P item %u (master-kernel) made for pid %u", kSoccpItemOut, kSoccpPid);
+    } else {
+        say("soccp: no SMEM partition or item for SMP2P with pid %u: starting without it", kSoccpPid);
+    }
+    (void)soccpProxy(true);
+    rc = startImage(image, "SoCCP", kPasSoccp, kSoccpBase, kSoccpSize, -1);
+    release(image);
+    if (rc) {
+        (void)soccpProxy(false);
+        const uint32_t now = sm8750_soccp_dstate();
+        say("soccp: result: PAS %u start FAILED (%d); D-state %#x (%s)", kPasSoccp, rc, now, soccpDstateName(now));
+        return;
+    }
+    const uint64_t started = nowMs();
+    uint32_t now = sm8750_soccp_dstate(), bits = serviceSoccpSmp2p(part);
+    while (!(now & kSoccpD3) && !(bits & kFatal) && nowMs() - started < kSoccpStartMs) {
+        if (serviceDsp) service(waitEvents(kSoccpPollMs));
+        else IOSleep(kSoccpPollMs);
+        bits = serviceSoccpSmp2p(part);
+        now = sm8750_soccp_dstate();
+    }
+    const uint64_t took = nowMs() - started;
+    gSoccpBits = bits;
+    gSoccpWatch = true;
+    (void)soccpProxy(false);
+    if (now & kSoccpD3)
+        say("soccp: result: started through PAS %u, in D3 %llu ms after auth_and_reset (D-state %#x, SMP2P slave-kernel %#x)",
+            kPasSoccp, (unsigned long long)took, now, bits);
+    else
+        say("soccp: result: started through PAS %u but %s %llu ms after auth_and_reset (D-state %#x, SMP2P slave-kernel %#x%s)",
+            kPasSoccp, soccpDstateName(now), (unsigned long long)took, now, bits, bits & kFatal ? ", FATAL" : "");
+}
+
 void adspThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "piano-adsp");
     __atomic_store_n(&gThread, current_thread(), __ATOMIC_RELEASE);
@@ -1262,7 +1389,9 @@ void adspThread(void *, wait_result_t) {
         say("waiting %u s before the bring-up (piano-power-delay)", gKnobs.delay);
         IOSleep(gKnobs.delay * 1000);
     }
-    if (!start() || !startGlink()) return;
+    const bool dsp = start() && startGlink();
+    startSoccp(dsp);
+    if (!dsp) return;
     gSliceMs = kSteadySliceMs;
     // From here on the thread only answers doorbells and client sends; while a send waits for an intent or FIFO room it looks again
     // every second.

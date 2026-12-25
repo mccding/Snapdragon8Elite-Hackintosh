@@ -21,6 +21,7 @@ constexpr uint64_t kDsi[2] = {0x0ae94000, 0x0ae96000};   // DT dsi@ae94000 (mast
 constexpr uint32_t kDsiBytes = 0x400;
 constexpr uint64_t kDsiPhy[2] = {0x0ae95000, 0x0ae97000}; // DT phy@ae95000/ae97000 (qcom,sm8750-dsi-phy-3nm), dsi_phy resources
 constexpr uint32_t kDsiPhyBytes = 0x200;                 // PHY common only; lane and PLL resources are separate
+constexpr uint32_t kDsiPhyLanes = 0x200, kDsiPhyLaneStride = 0x80; // DT dsi_phy_lane (len 0x280): five lanes, 4 data and clock
 constexpr uint64_t kDsiPll[2] = {0x0ae95500, 0x0ae97500}; // DT dsi_pll resources for the same PHYs
 constexpr uint32_t kDsiPllBytes = 0x400;
 constexpr uint64_t kDispCc = 0x0af00000;      // DT clock-controller@af00000 (qcom,sm8750-dispcc, len 0x20000)
@@ -28,6 +29,13 @@ constexpr uint64_t kSmmu = 0x15000000, kSmmuBytes = 0x100000;   // apps SMMU (qc
 constexpr uint64_t kTlmm = 0x0f100000;        // main TLMM, pin n at + n * 0x1000 (CFG +0, IO +4)
 constexpr uint32_t kTlmmStride = 0x1000;
 constexpr unsigned kPanelIdGpio = 100;        // DT panel id-gpios: low = p81 42-02-0a, high = p81 35-02-0b (panel nt36532_variants)
+// Xiaomi Pad 8 Pro (piano) BOE/CSOT NT36532 cold panel power rails & GPIOs (piano-boot.dtb + panel-novatek-nt36532.c):
+// vddio = vreg_l12b_1p9 ("ldob12"), avdd/VSP = gpio117, avee/VSN = gpio118, reset = gpio98 (4-step reset: 0 10ms, 1 3ms, 0 3ms, 1 15ms).
+constexpr const char *kPanelVddio = "ldob12";
+constexpr unsigned kPanelResetGpio = 98, kPanelVspGpio = 117, kPanelVsnGpio = 118;
+constexpr uint32_t kPanelDisplayOffMs = 20, kPanelSleepInMs = 100, kPanelSleepOutMs = 120, kPanelDisplayOnMs = 10;
+constexpr uint32_t kPanelOnMs[3] = {3, 3, 3};     // after vddio, VSP, VSN
+constexpr uint32_t kPanelOffMs[3] = {2, 3, 2};    // after reset low, VSN off, VSP off
 
 // The GOP / splash framebuffer the boot loader left scanning out (DT splash_region@fc800000 no-map, chosen/framebuffer
 // x8r8g8b8 3200x2136 stride 0x3200; NativeGopDisplay's PE_state.video).
@@ -85,8 +93,9 @@ constexpr unsigned kPipeCount = sizeof kPipes / sizeof kPipes[0];
 // Registers (msm dpu_hw_sspp.c). Sizes and positions are height << 16 | width, y << 16 | x. Rect 1 (multirect) has its own copies.
 constexpr uint32_t kSrcSize = 0x00, kSrcXy = 0x08, kOutSize = 0x0c, kOutXy = 0x10, kSrc0Addr = 0x14, kSrc1Addr = 0x18,
                    kSrc2Addr = 0x1c, kSrc3Addr = 0x20, kYStride0 = 0x24, kYStride1 = 0x28, kSrcFormat = 0x30, kUnpack = 0x34,
-                   kOpMode = 0x38, kConstColor = 0x3c, kUbwcStatic = 0x44, kFetchConfig = 0x48, kQosCtrl = 0x6c,
-                   kAddrSwStatus = 0x70, kUbwcError = 0x138, kOutSizeRec1 = 0x160, kOutXyRec1 = 0x164, kSrcXyRec1 = 0x168,
+                   kOpMode = 0x38, kConstColor = 0x3c, kUbwcStatic = 0x44, kFetchConfig = 0x48, kDangerLut = 0x60,
+                   kSafeLut = 0x64, kQosCtrl = 0x6c, kAddrSwStatus = 0x70, kCreqLut0 = 0x74, kCreqLut1 = 0x78,
+                   kCdpCntl = 0x134, kUbwcError = 0x138, kOutSizeRec1 = 0x160, kOutXyRec1 = 0x164, kSrcXyRec1 = 0x168,
                    kSrcSizeRec1 = 0x16c, kMultirect = 0x170, kSrcFormatRec1 = 0x174, kUnpackRec1 = 0x178, kOpModeRec1 = 0x17c;
 // Multirect (MULTIRECT_OPMODE): bit 0 rect 1 enabled (as written by msm: the rect index ORed in), bit 2 time-multiplexed (else
 // parallel). Rect 0 fetches from SRC0 (plane 0) / SRC2, rect 1 from SRC1 / SRC3; YSTRIDE0 = rect 1 pitch << 16 | rect 0 pitch.

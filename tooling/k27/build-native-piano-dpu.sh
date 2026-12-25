@@ -85,6 +85,7 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoDpu "$P/PianoDpu.cpp" "$P/Dpu
 KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}
 # The AHB lock and RPMh helpers come from PianoA830, a library of PianoDpu.json.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _sm8750_gcc_vote_owner \
+  --library-prefix _piano_mm_votes \
   --library-prefix _Sm8750CmdDbCopy --library-prefix _Sm8750CmdDbBcm --library-prefix _Sm8750BcmCommand --library-prefix _Sm8750RpmhWriteActive \
   --library-prefix _Sm8750CmdDbArc --library-prefix _Sm8750RpmhReadActive \
   --library-prefix __ZNK9IOSurface12getCacheModeEv \

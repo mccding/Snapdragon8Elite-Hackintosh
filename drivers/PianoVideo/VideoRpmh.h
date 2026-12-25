@@ -26,6 +26,11 @@
 #include <PianoMmVotes.h>
 #include "VideoOps.h"
 
+#ifdef KERNEL
+struct sm8750_rpmh_cmd { uint32_t addr; uint32_t data; uint32_t wait; };
+extern "C" int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, uint32_t count);
+#endif
+
 
 namespace pianovideo {
 namespace rpmh {
@@ -242,11 +247,25 @@ int send(O &ops, const Cmd *cmds, unsigned n, uint32_t waitMask, bool stuck[kRsc
   if (!n || n > kMaxCommands || !waitMask || (waitMask & ~((1u << n) - 1))) return kErrArgument;
   for (unsigned i = 0; i < n; ++i)
     if (!commandOk(cmds[i])) return kErrArgument;
+#ifdef KERNEL
+  (void)ops;
+  (void)stuck;
+  sm8750_rpmh_cmd batch[kMaxCommands];
+  for (unsigned i = 0; i < n; ++i) batch[i] = {cmds[i].addr, cmds[i].data, (waitMask >> i) & 1u};
+  r->step = kTcsProgram;
+  const int kr = sm8750_rpmh_write_batch(0u, batch, n);
+  if (kr == 0) {
+    r->step = kTcsDone;
+    return kOk;
+  }
+  return kErrRpmh;
+#else
   r->step = kTcsLock;
   if (!ops.hw.drv2Take(&r->lockWaits)) return kErrRpmh;
   const int rc = transactLocked(ops, cmds, n, waitMask, stuck, r);
   ops.hw.drv2Give();
   return rc;
+#endif
 }
 
 // -------------------------------------------------------------------------------------------------------- the video's votes

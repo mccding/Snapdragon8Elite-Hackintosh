@@ -557,6 +557,8 @@ void hwStep(void *, int step, const char *what)
 extern "C" {
 extern volatile uint32_t sm8750_gcc_vote_owner;
 extern volatile uint32_t sm8750_rpmh_drv2_owner;
+struct sm8750_rpmh_cmd { uint32_t addr; uint32_t data; uint32_t wait; };
+int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, uint32_t count);
 }
 constexpr uint32_t kTag = PianoWcnTagBt;   // "BTH1" in every lock word
 constexpr unsigned kLockStepUs = 10;
@@ -674,27 +676,20 @@ bool mapRsc()
 
 int wcnVrm(void *, const char *resource, const PianoWcnVrmCmd *cmds, unsigned count)
 {
+  (void)gRscIo;
   uint32_t base = 0;
   for (unsigned i = 0; i < PIANO_WCN_VOTED_RAILS; ++i)
     if (!strncmp(piano_wcn_rail_table[i].cmd_db, resource, 8)) base = gRailAddress[i];
-  if (!base || !gRscVa) {
-    note("rsc: %s: no RPMh resource of that name (or no DRV-2 mapping), nothing sent", resource);
+  if (!base || !count || count > 3) {
+    note("rsc: %s: no RPMh resource of that name (or invalid count %u), nothing sent", resource, count);
     return -19;
   }
-  uint32_t waits = 0;
-  const uint32_t held = __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE);
-  if (held) note("rsc: the DRV-2 lock is held by %#x; waiting (at most 2 s)", held);
-  if (!lockAcquire(&sm8750_rpmh_drv2_owner, &waits, 200000)) {
-    note("rsc: the DRV-2 lock stayed held by %#x for 2 s: %s not voted", __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE),
-         resource);
-    return -16;
-  }
-  VrmResult res;
-  const int rc = vrmSend(gRsc, gRscIo, base, cmds, count, res);
-  lockRelease(&sm8750_rpmh_drv2_owner);
-  note("rsc: %s (%#x): %u commands through TCS %d %s after %u us (status %#x %#x %#x)", resource, base, count, res.tcs,
-       res.done ? "completed" : rc == -16 ? "NOT sent (no idle TCS)" : "NOT completed (left in flight, not used again)", res.waitedUs,
-       res.status[0], res.status[1], res.status[2]);
+  sm8750_rpmh_cmd batch[3];
+  for (unsigned i = 0; i < count; ++i) batch[i] = {base + cmds[i].reg, cmds[i].value, 1u};
+  const int kr = sm8750_rpmh_write_batch(0u, batch, count);
+  const int rc = kr == 0 ? 0 : kr == 6 ? -16 : kr == 49 ? -60 : -5;
+  note("rsc: %s (%#x): %u commands via sm8750_rpmh_write_batch %s (kr %d)", resource, base, count,
+       rc == 0 ? "completed" : rc == -16 ? "NOT sent (busy)" : "NOT completed", kr);
   return rc;
 }
 

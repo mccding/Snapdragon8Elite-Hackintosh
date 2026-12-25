@@ -43,6 +43,28 @@ struct DscRegs {
   uint32_t mainCnf;
   uint32_t dfCtrl[2], mainConf[2], picSize[2], sliceSize[2], ctl[2], cfg[2];
 };
+constexpr uint32_t kPhyCtrl0 = 0x024;
+constexpr uint16_t kPhyCmnWords[] = {0x010, 0x014, 0x018, 0x01c, 0x020, 0x024, 0x028, 0x02c, 0x030, 0x034, 0x038, 0x03c, 0x040,
+                                     0x0a0, 0x0a4, 0x0a8, 0x0ac, 0x0b0, 0x0b4, 0x0b8, 0x0bc, 0x0c0, 0x0c4, 0x0c8, 0x0cc, 0x0d0,
+                                     0x0d4, 0x0d8, 0x0dc, 0x0e0, 0x0e4, 0x0e8, 0x0ec, 0x0f0, 0x0f4, 0x0f8, 0x0fc, 0x100, 0x104,
+                                     0x108, 0x10c, 0x110, 0x114, 0x128, 0x140, 0x148, 0x14c, 0x1ac, 0x1b0};
+constexpr unsigned kPhyCmnCount = sizeof kPhyCmnWords / sizeof kPhyCmnWords[0];
+constexpr unsigned kPhyLaneCount = 5, kPhyLaneWords = 7;
+constexpr uint16_t kPhyPllWords[] = {0x004, 0x010, 0x018, 0x020, 0x024, 0x028, 0x044, 0x068, 0x078, 0x090, 0x094, 0x0a8,
+                                     0x0b8, 0x0bc, 0x0c8, 0x0e0, 0x0e4, 0x0e8, 0x0ec, 0x150, 0x154, 0x158, 0x160, 0x168,
+                                     0x170, 0x178, 0x190, 0x194, 0x1b0, 0x240, 0x248, 0x250, 0x258, 0x260};
+constexpr unsigned kPhyPllCount = sizeof kPhyPllWords / sizeof kPhyPllWords[0];
+template <unsigned N>
+constexpr unsigned wordIndex(const uint16_t (&words)[N], uint32_t off)
+{
+  for (unsigned k = 0; k < N; ++k)
+    if (words[k] == off) return k;
+  return N;
+}
+struct PhyRegs {
+  uint32_t cmn[kPhyCmnCount], lane[kPhyLaneCount][kPhyLaneWords], pll[kPhyPllCount];
+  bool pllRead;
+};
 struct IntfRegs {
   uint32_t en, config, hsyncCtl, vsyncPeriod, vsyncWidth, dispVStart, dispVEnd, actVStart, actVEnd, dispHctl, actHctl, border,
       underflowColor, skew, polarity, config2, dataHctl, panelFormat, countEn, frameCount, lineCount, progFetch, mux, status, avr,
