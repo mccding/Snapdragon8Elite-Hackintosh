@@ -524,6 +524,20 @@ if not m or "\"('options')\"" not in m.group(1) or '"()"' in m.group(1):
 PYEOF
       build_src="$patch_src/ArmDTPlatform.cpp"
       src_dir="$patch_src"
+    elif [ "$name" = ArmCpu ] && [ -f "$M/patches/drivers/ArmCpu-arm64-assembly.patch" ]; then
+      # Darwin Mach-O arm64 assembler treats ';' as a comment delimiter, silently dropping
+      # everything after ';' (including 'msr icc_sgi1r_el1, %0; isb' in ArmCpu::signalCPU).
+      # Stage a patched copy so the pinned ArmCpu checkout stays clean.
+      patch_src="$WORK/platform/$name-src"
+      rm -rf "$patch_src"
+      mkdir -p "$patch_src"
+      cp -a "$src_dir"/. "$patch_src"/
+      git -C "$patch_src" init -q
+      git -C "$patch_src" apply "$M/patches/drivers/ArmCpu-arm64-assembly.patch" \
+        || { echo "Error: failed to apply ArmCpu-arm64-assembly.patch" >&2; rm -rf "$patch_src/.git"; return 1; }
+      rm -rf "$patch_src/.git"
+      build_src="$patch_src/ArmCpu.cpp"
+      src_dir="$patch_src"
     fi
     PIANO_K27_TREE="$M" python3 "$D/tooling/k27/build-native-kext.py" "$name" "$build_src" \
       --out "$WORK/platform/$name" -I "$src_dir"
