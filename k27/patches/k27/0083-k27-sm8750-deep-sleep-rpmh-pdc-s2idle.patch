@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: UniXNU-piano <noreply@unixnu-piano.invalid>
-Date: Fri, 25 Dec 2026 21:25:00 +0800
+Date: Fri, 25 Dec 2026 23:00:00 +0800
 Subject: [PATCH] k27: SM8750 deep sleep (RPMh DRV-2 batch/sleep TCS, PDC v3.2+ wake IRQs, SoCCP D3, SDAM2 forensics)
 
 Adds SM8750 hardware deep-sleep support on top of k27 0061..0082 and k273 0001..0031:
@@ -9,8 +9,9 @@ Adds SM8750 hardware deep-sleep support on top of k27 0061..0082 and k273 0001..
   D-state tracking, CAS-locked flush with error propagation, and IRQ-restoring lock wait.
 - PDC v3.2+ hardware wakeup IRQs (sm8750_pdc.h): Hall lid sensor (TLMM INTR_STATUS=0 clear
   after debounce), PMIC PON power key, and PMIC RTC alarm (ALARM_CTRL2 CLR bit=1), with
-  GICD_ISPENDR re-pending for non-target peripheral SPIs and EOI-safe power-key release wait.
-- Preserves k273/0015 quick-return WFI protection, residency_ticks, and 64-count breaker.
+  GICD_ISPENDR re-pending for non-target peripheral SPIs and 3s EOI-safe power-key wait.
+- Preserves k273/0015 quick-return WFI protection, residency_ticks, and 64-count breaker,
+  and keeps k27/0064 single-argument piano_s2idle_cancel_window(bool) C ABI intact.
 - PMIC SDAM2 sleep forensics helpers (piano_sdam_read8/write8/rmw8) built on k27 0081's
   single-map SPMI cache and s_sdam_write_lock, preserving the high nibble reset cause.
 - IPCC/blocker/stuck-CPU diagnostics (sm8750_ipcc.h, sm8750_pm_blockers.h,
@@ -18,9 +19,10 @@ Adds SM8750 hardware deep-sleep support on top of k27 0061..0082 and k273 0001..
 
 ---
 diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 65c00c8..6555a77 100644
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
-@@ -1268,6 +1268,119 @@ piano_arm_user_restart_reason(uint8_t reason)
+@@ -1269,6 +1269,119 @@
  	return 0;
  }
  
@@ -141,7 +143,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  piano_get_user_restart_reason(void)
  {
 diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
-index a384a94..9ae22f0 100644
+index a384a94..62a81ed 100644
 --- a/osfmk/arm64/piano_pm.c
 +++ b/osfmk/arm64/piano_pm.c
 @@ -1,7 +1,7 @@
@@ -443,7 +445,8 @@ index a384a94..9ae22f0 100644
 +	*(volatile uint32_t *)(volatile void *)(sm8750_rsc_drv2 + off) = val;
 +	__builtin_arm_dsb(DSB_SY);
 +}
-+
+ 
+-static volatile uint32_t *piano_rpmh_stats;
 +static uint32_t
 +sm8750_gcc_disp_ahb_rd32(void *ctx __unused, uint32_t off)
 +{
@@ -813,8 +816,7 @@ index a384a94..9ae22f0 100644
 +	sm8750_rpmh_lock_release(istate);
 +	return kr;
 +}
- 
--static volatile uint32_t *piano_rpmh_stats;
++
 +/*
 + * At a suspend's entry, with interrupts on, the one place the gate is set (sm8750_rpmh_soccp_gate): the SoCCP's D-state
 + * decides whether this sleep set holds its path vote and the boot chain's bus votes. One line says which.
@@ -1092,18 +1094,18 @@ index a384a94..9ae22f0 100644
 +#define SM8750_LLCC_BROADCAST    0x26800000ULL
 +#define SM8750_LLCC_TRP_ATTR     0x41000ULL
 +#define SM8750_LLCC_ISLAND1      12
-+
+ 
+-static int piano_llcc_island = -1;   /* -1 not read, 0 not reserved, 1 reserved */
+-static uint32_t piano_llcc_res, piano_llcc_bonus;
+-static uint32_t piano_llcc_override;  /* piano-llcc-island-ok=1: ss3 even so (an experiment that may reset the SoC) */
+-static volatile uint32_t *piano_llcc_trp;   /* k27 0064: the TRP_ATTR page, kept for the readings at each decision */
 +static int sm8750_llcc_island = -1;   /* -1 not read, 0 not reserved, 1 reserved */
 +static uint32_t sm8750_llcc_res, sm8750_llcc_bonus;
 +static uint32_t sm8750_llcc_override;  /* sm8750-llcc-island-ok=1: ss3 even so (an experiment that may reset the SoC) */
 +static uint32_t sm8750_llcc_early = 1; /* pre-ADSP SCID 12 reservation at EARLY_BOOT; sm8750-llcc-early=0 skips it */
 +static bool sm8750_llcc_early_programmed;
 +static volatile uint32_t *sm8750_llcc_trp;   /* k27 0064: the TRP_ATTR page, kept for the readings at each decision */
- 
--static int piano_llcc_island = -1;   /* -1 not read, 0 not reserved, 1 reserved */
--static uint32_t piano_llcc_res, piano_llcc_bonus;
--static uint32_t piano_llcc_override;  /* piano-llcc-island-ok=1: ss3 even so (an experiment that may reset the SoC) */
--static volatile uint32_t *piano_llcc_trp;   /* k27 0064: the TRP_ATTR page, kept for the readings at each decision */
++
 +/*
 + * Pre-ADSP LLCC ISLAND1 (SCID 12) reservation at EARLY_BOOT (unless sm8750-llcc-early=0), before any
 + * kext starts ADSP PAS, matching Linux CONFIG_QCOM_LLCC=y probe order (drivers/soc/qcom/llcc-qcom.c
@@ -2241,7 +2243,7 @@ index a384a94..9ae22f0 100644
  		return -1;
  	}
  	uint32_t lo = ch[6], hi = n > 4 ? ch[7] : 0;
-@@ -944,165 +1831,475 @@ piano_spmi_read(int apid, uint8_t reg, uint8_t *value, unsigned n)
+@@ -944,18 +1831,138 @@ piano_spmi_read(int apid, uint8_t reg, uint8_t *value, unsigned n)
  	return 0;
  }
  
@@ -2384,49 +2386,38 @@ index a384a94..9ae22f0 100644
  		if (found < 0 || (o == 0 && owner != 0)) {
  			found = (int)i;
  			owner = o;
- 		}
- 	}
--	return found;
--}
--
+@@ -964,16 +1971,16 @@ piano_spmi_apid(uint32_t ppid)
+ 	return found;
+ }
+ 
 -/* The charger PMIC's Type-C block (UniXNU-piano package/PianoPower/ChargerPmic.h): SID 7, the lowest TYPE 0x02 block with
-- * SUBTYPE 0x7f, 0xa8 or 0xba is the charger, Type-C is 0x600 above it (0x900 for SUBTYPE 0xba..0xc4); +0x0b bit 0 attached. */
--static int
++/* The charger PMIC's Type-C block (UniXNU-piano package/Sm8750Power/ChargerPmic.h): SID 7, the lowest TYPE 0x02 block with
+  * SUBTYPE 0x7f, 0xa8 or 0xba is the charger, Type-C is 0x600 above it (0x900 for SUBTYPE 0xba..0xc4); +0x0b bit 0 attached. */
+ static int
 -piano_typec_find(void)
--{
--	bool have = false;
--	uint16_t best = 0;
--	uint8_t subtype = 0;
++sm8750_typec_find(void)
+ {
+ 	bool have = false;
+ 	uint16_t best = 0;
+ 	uint8_t subtype = 0;
 -	for (uint32_t i = 0; i < piano_spmi_count; i++) {
 -		uint32_t map = piano_spmi_core[(0x2000 >> 2) + i];
--		uint32_t ppid = (map >> 8) & 0xfff;
--		if (map == 0 || (ppid >> 8) != 7) {
--			continue;
-+	return found;
-+}
-+
-+/* The charger PMIC's Type-C block (UniXNU-piano package/Sm8750Power/ChargerPmic.h): SID 7, the lowest TYPE 0x02 block with
-+ * SUBTYPE 0x7f, 0xa8 or 0xba is the charger, Type-C is 0x600 above it (0x900 for SUBTYPE 0xba..0xc4); +0x0b bit 0 attached. */
-+static int
-+sm8750_typec_find(void)
-+{
-+	bool have = false;
-+	uint16_t best = 0;
-+	uint8_t subtype = 0;
 +	for (uint32_t i = 0; i < sm8750_spmi_count; i++) {
 +		uint32_t map = sm8750_spmi_core[(0x2000 >> 2) + i];
-+		uint32_t ppid = (map >> 8) & 0xfff;
-+		if (map == 0 || (ppid >> 8) != 7) {
-+			continue;
-+		}
-+		uint16_t address = (uint16_t)((ppid & 0xff) << 8);
-+		if (have && address >= best) {
-+			continue;
-+		}
-+		uint8_t kind[2] = { 0, 0 };
+ 		uint32_t ppid = (map >> 8) & 0xfff;
+ 		if (map == 0 || (ppid >> 8) != 7) {
+ 			continue;
+@@ -983,126 +1990,316 @@ piano_typec_find(void)
+ 			continue;
+ 		}
+ 		uint8_t kind[2] = { 0, 0 };
+-		if (piano_spmi_read((int)i, 4, kind, 2) != 0 || !piano_pm_charger_kind(kind[0], kind[1])) {
 +		if (sm8750_spmi_read((int)i, 4, kind, 2) != 0 || !sm8750_pm_charger_kind(kind[0], kind[1])) {
-+			continue;
-+		}
+ 			continue;
+ 		}
+-		best = address;
+-		subtype = kind[1];
+-		have = true;
 +		best = address;
 +		subtype = kind[1];
 +		have = true;
@@ -2560,16 +2551,15 @@ index a384a94..9ae22f0 100644
 +		if (armcpu_spi_set_enabled(SM8750_PDC_HALL_INTID, true) == KERN_SUCCESS) {
 +			sm8750_pdc_hall_armed = true;
 +		}
-+	}
+ 	}
+-	if (!have) {
+-		return -1;
 +	if (sm8750_pdc_spmi_attached) {
 +		if ((b->src & SM8750_SRC_POWER) != 0u && sm8750_pon_chnl != NULL &&
 +		    sm8750_qpnpint_config_edge_rising(sm8750_pon_apid, sm8750_pon_chnl, SM8750_PON_PWRKEY_IRQ_BIT) == 0) {
 +			sm8750_qpnpint_unmask(sm8750_pon_apid, sm8750_pon_chnl, SM8750_PON_PWRKEY_IRQ_BIT);
 +			sm8750_pdc_pon_armed = true;
- 		}
--		uint16_t address = (uint16_t)((ppid & 0xff) << 8);
--		if (have && address >= best) {
--			continue;
++		}
 +		/*
 +		 * The PMIC RTC alarm through the PDC is the timed wake that survives CX collapse; the vtimer (a
 +		 * CPU timer PPI) does not reach a collapsed SoC. It is armed for sm8750-sleep-max and, while the
@@ -2585,10 +2575,7 @@ index a384a94..9ae22f0 100644
 +				sm8750_rtc_final_s = sm8750_sleep_max_s != 0u ? now_s + sm8750_sleep_max_s : 0u;
 +				sm8750_pdc_rtc_armed = sm8750_rtc_alarm_next(now_s);
 +			}
- 		}
--		uint8_t kind[2] = { 0, 0 };
--		if (piano_spmi_read((int)i, 4, kind, 2) != 0 || !piano_pm_charger_kind(kind[0], kind[1])) {
--			continue;
++		}
 +		if (sm8750_pdc_pon_armed || sm8750_pdc_rtc_armed) {
 +			uint32_t pcfg = sm8750_pdc_rd32(SM8750_PDC_IRQ_CFG_BASE + 4u * SM8750_PDC_SPMI_PIN);
 +			sm8750_pdc_wr32(SM8750_PDC_IRQ_CFG_BASE + 4u * SM8750_PDC_SPMI_PIN,
@@ -2598,13 +2585,7 @@ index a384a94..9ae22f0 100644
 +				sm8750_pdc_pon_armed = false;
 +				sm8750_pdc_rtc_armed = false;
 +			}
- 		}
--		best = address;
--		subtype = kind[1];
--		have = true;
--	}
--	if (!have) {
--		return -1;
++		}
  	}
 -	uint16_t typec = piano_pm_typec_address(best, subtype);
 -	return piano_spmi_apid((7u << 8) | (typec >> 8));
@@ -3108,7 +3089,7 @@ index a384a94..9ae22f0 100644
  {
  	__builtin_arm_wsr64("CNTV_TVAL_EL0", ticks);
  	__builtin_arm_wsr64("CNTV_CTL_EL0", CNTV_CTL_EL0_ENABLE);
-@@ -1261,287 +2588,599 @@ piano_timer_in(uint64_t ticks)
+@@ -1261,287 +2588,617 @@ piano_timer_in(uint64_t ticks)
  }
  
  static inline bool
@@ -3390,7 +3371,8 @@ index a384a94..9ae22f0 100644
  			pinged = now;
 +			sm8750_sdam2_write_forensics((uint32_t)((now - start) / frq), (uint32_t)sm8750_sleep_last_polls,
 +			    0u, 0, sm8750_sdam2_collapse_flags(rpmh0, false) | came_back);
-+		}
+ 		}
+-		piano_timer_in(poll);
 +		/* PDC-armed wakeups idle until the 10 s Gunyah WDT feed instead of polling every 100 ms. */
 +		uint64_t step_ticks = need_fast_poll ? poll : wdt_ticks - (now - pinged);
 +		if (limit != 0 && now - start + step_ticks > limit) {
@@ -3398,8 +3380,7 @@ index a384a94..9ae22f0 100644
 +		}
 +		if (step_ticks == 0u) {
 +			step_ticks = 1u;
- 		}
--		piano_timer_in(poll);
++		}
 +		uint64_t step_abs = 0;
 +		const uint64_t step_ns = (step_ticks * NSEC_PER_SEC) / frq;
 +		nanoseconds_to_absolutetime(step_ns ? step_ns : 1ULL, &step_abs);
@@ -3473,21 +3454,35 @@ index a384a94..9ae22f0 100644
 -piano_wait_power_release(bool *ipi)
 +sm8750_wait_power_release(bool *ipi)
  {
- 	const uint64_t step = __builtin_arm_rsr64("CNTFRQ_EL0") / 50;   /* 20 ms */
+-	const uint64_t step = __builtin_arm_rsr64("CNTFRQ_EL0") / 50;   /* 20 ms */
++	const uint64_t frq = __builtin_arm_rsr64("CNTFRQ_EL0");
++	const uint64_t step = (frq ? frq : 19200000ULL) / 50;   /* 20 ms */
  	for (int i = 0; i < 150; i++) {
  		uint8_t pon = 0;
 -		if (piano_spmi_read(piano_pon_apid, PIANO_PON_RT_STS, &pon, 1) != 0 || (pon & PIANO_PON_KPDPWR) == 0) {
+-			return;
 +		if (sm8750_spmi_read(sm8750_pon_apid, SM8750_PON_RT_STS, &pon, 1) != 0 || (pon & SM8750_PON_KPDPWR) == 0) {
- 			return;
++			break;
  		}
 -		piano_timer_in(step);
++		const uint64_t t0 = sm8750_counter();
 +		sm8750_timer_in(step);
  		__builtin_arm_dsb(DSB_SY);
  		__builtin_arm_wfi();
 -		(void)piano_take_pending(ipi);
 +		/* claim_wake_spis=false: only VTIMER and IPI are claimed here, and every claimed INTID is EOI'd immediately. */
 +		(void)sm8750_take_pending(ipi, false);
++		/* If an unmasked peripheral SPI (e.g. IPCC) woke WFI early, pad the remaining slice so 150 steps span ~3 s. */
++		const uint64_t elapsed = sm8750_counter() - t0;
++		if (elapsed < step) {
++			const uint64_t rem_us = ((step - elapsed) * 1000000ULL) / (frq ? frq : 19200000ULL);
++			if (rem_us > 0) {
++				delay((int)(rem_us > 20000ULL ? 20000ULL : rem_us));
++			}
++		}
  	}
++	__builtin_arm_wsr64("CNTV_CTL_EL0", CNTV_CTL_EL0_ENABLE | CNTV_CTL_EL0_IMASKED);
++	__builtin_arm_isb(ISB_SY);
  }
  
  /* ==== k27 0064 begin: a driver's cancel of the suspend in progress ==== */
@@ -3532,9 +3527,8 @@ index a384a94..9ae22f0 100644
  	ml_set_interrupts_enabled(istate);
  }
  
- void
--piano_s2idle_cancel_window(bool fresh)
-+piano_s2idle_cancel_window(bool fresh, bool lid_sleep)
++void
++piano_s2idle_cancel_window_ext(bool fresh, bool lid_sleep)
 +{
 +	if (!sm8750_sleep_on) {
 +		return;
@@ -3544,10 +3538,16 @@ index a384a94..9ae22f0 100644
 +	sm8750_cancel_lock_drop(istate);
 +}
 +
-+void
-+piano_s2idle_lid_opened(void)
+ void
+ piano_s2idle_cancel_window(bool fresh)
  {
 -	if (!piano_sleep_on) {
++	piano_s2idle_cancel_window_ext(fresh, false);
++}
++
++void
++piano_s2idle_lid_opened(void)
++{
 +	if (!sm8750_sleep_on) {
  		return;
  	}
@@ -3850,7 +3850,7 @@ index a384a94..9ae22f0 100644
  			abort_why = "did not park within 1 s";
  			break;
  		}
-@@ -1553,72 +3192,99 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+@@ -1553,72 +3210,99 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
  	boolean_t istate = ml_set_interrupts_enabled(FALSE);
  	const uint64_t frq = __builtin_arm_rsr64("CNTFRQ_EL0");
  	/* k27 0064: the cancel window shuts here; from now on no other thread runs before the wake */
@@ -3975,7 +3975,7 @@ index a384a94..9ae22f0 100644
  	rtclock_base_abstime = abs0 - ml_get_hwclock();             /* mach_absolute_time() resumes where it stopped */
  	for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
  		cpu_data_t *c = cpu_datap(cpu);
-@@ -1627,23 +3293,23 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+@@ -1627,23 +3311,23 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
  		}
  	}
  	commpage_update_timebase();
@@ -4007,7 +4007,7 @@ index a384a94..9ae22f0 100644
  	abandon_preemption_disable_measurement();
  	ml_set_interrupts_enabled(istate);
  	enable_preemption();
-@@ -1654,160 +3320,221 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+@@ -1654,160 +3338,221 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
  	thread_block(THREAD_CONTINUE_NULL);
  
  	const uint64_t ms = (cnt1 - cnt0) * 1000 / frq;
@@ -4314,7 +4314,7 @@ index a384a94..9ae22f0 100644
  size_t
  piano_cpuidle_format(char *buf, size_t len)
  {
-@@ -1884,11 +3611,16 @@ piano_sleep_system_up(void (*request_sleep)(void) __unused)
+@@ -1884,7 +3629,12 @@ piano_sleep_system_up(void (*request_sleep)(void) __unused)
  int
  piano_s2idle_cancel(const char *who __unused, const char *why __unused)
  {
@@ -4323,17 +4323,23 @@ index a384a94..9ae22f0 100644
 +}
 +
 +void
-+piano_s2idle_cancel_window(bool fresh __unused, bool lid_sleep __unused)
++piano_s2idle_cancel_window_ext(bool fresh __unused, bool lid_sleep __unused)
 +{
  }
  
  void
--piano_s2idle_cancel_window(bool fresh __unused)
-+piano_s2idle_lid_opened(void)
+@@ -1892,10 +3642,126 @@ piano_s2idle_cancel_window(bool fresh __unused)
  {
  }
  
-@@ -1898,4 +3630,115 @@ piano_s2idle_cancel_test_due(void)
++void
++piano_s2idle_lid_opened(void)
++{
++}
++
+ bool
+ piano_s2idle_cancel_test_due(void)
+ {
  	return false;
  }
  
@@ -4450,15 +4456,14 @@ index a384a94..9ae22f0 100644
 +	return (size_t)snprintf(buf, len, "off (unified PDC/RPMh s2idle)\n");
 +}
 diff --git a/osfmk/arm64/piano_pm.h b/osfmk/arm64/piano_pm.h
-index 66c6c8a..bc37975 100644
+index 66c6c8a..62b75fa 100644
 --- a/osfmk/arm64/piano_pm.h
 +++ b/osfmk/arm64/piano_pm.h
-@@ -56,9 +56,44 @@ void piano_sleep_system_up(void (*request_sleep)(void));
-  */
+@@ -57,8 +57,44 @@ void piano_sleep_system_up(void (*request_sleep)(void));
  int piano_s2idle_cancel(const char *who, const char *why);
  /* IOPMrootDomain (FRESH: the drivers about to go down) and IOCPUSleepKernel (before PreSleep): the window for the next suspend. */
--void piano_s2idle_cancel_window(bool fresh);
-+void piano_s2idle_cancel_window(bool fresh, bool lid_sleep);
+ void piano_s2idle_cancel_window(bool fresh);
++void piano_s2idle_cancel_window_ext(bool fresh, bool lid_sleep);
 +/* The root domain received a lid-open notification during the current attempt. */
 +void piano_s2idle_lid_opened(void);
  /* IOCPUSleepKernel: piano-sleep-cancel-test names the suspend about to happen. */
@@ -4499,7 +4504,7 @@ index 66c6c8a..bc37975 100644
  
  /*
   * k27 0063: the Gunyah watchdog's one owner (machine_routines.c). WHO is a PIANO_WDT_* of piano_guard_policy.h; the first holder
-@@ -80,9 +115,25 @@ size_t piano_boot_guard_format(char *buf, size_t len);
+@@ -80,9 +116,25 @@ size_t piano_boot_guard_format(char *buf, size_t len);
   */
  void piano_restart_begin(const char *who, int wait);
  int piano_restart_started(void);
@@ -4525,7 +4530,7 @@ index 66c6c8a..bc37975 100644
  __END_DECLS
  
  #define PIANO_WAKE_NONE         0
-@@ -94,6 +145,7 @@ __END_DECLS
+@@ -94,6 +146,7 @@ __END_DECLS
  #define PIANO_WAKE_TIMER        6   /* piano-sleep-max */
  #define PIANO_WAKE_IRQ          7   /* an interrupt other than the poll timer was pending */
  #define PIANO_WAKE_KEYBOARD     8   /* the keyboard's status line (gpio95, latched by PianoKeyboard) */

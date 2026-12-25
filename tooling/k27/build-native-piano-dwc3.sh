@@ -22,7 +22,7 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoDwc3 "$D/drivers/PianoDwc3/Pi
   -I "$D/drivers/PianoDwc3" -I "$D/drivers/PianoKeyboard" -I "$D/drivers/PianoBacklight" -I "$D/drivers/PianoBluetooth" -I "$D/drivers/PianoPower" \
   -I "$HID" -I "$NET" -I "$K/out/x12377/inc-gfx" -I "$K/out/x12377/storage-abi/include" \
   -D U:TARGET_OS_OSX -D TARGET_OS_OSX=1 --obj "${K27_OBJ:-k27-native-obj}"
-KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}
+KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-${K27_TREE_TOP:-0066}-native.macho}
 # IOHIDDevice's and IONetworkingFamily's symbols come from IOHIDFamily and IONetworkingFamily (libraries of the descriptor), PianoA830's
 # lock words from PianoA830 (a library too), resolved by the KC link.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$D/out/native-kexts/PianoDwc3/objects.json" "$KERNEL" \
@@ -31,7 +31,7 @@ KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}
   --library-prefix __ZN19IONetworkController --library-prefix __ZNK19IONetworkController --library-prefix __ZN15IONetworkMedium \
   --library-prefix __ZN18IONetworkInterface --library-prefix __ZN19IOEthernetInterface \
   --library-prefix __ZN18IOBasicOutputQueue \
-  --library-prefix _sm8750_gcc_vote_owner --library-prefix _sm8750_rpmh_ --library-prefix _piano_spmi_words \
+  --library-prefix _sm8750_gcc_vote_owner --library-prefix _piano_spmi_words \
   --library-prefix _sm8750_apps_smmu_owner --library-prefix _piano_usb_spi133_ | cut -c1-160
 # The KC builder checks one vtable per descriptor ("vtable": PianoUsbHID's, at every link). The descriptor's "extra_vtables"
 # (PianoUsbNet against IOEthernetController) are checked here, each by a link of PianoDwc3 with its library PianoA830 (a few seconds)

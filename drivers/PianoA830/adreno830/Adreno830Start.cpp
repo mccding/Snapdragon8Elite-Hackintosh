@@ -3387,6 +3387,7 @@ IOReturn runStages(const Adreno830Board *board)
              * and the failure is written. */
             if(stage>=A830SCp && stage<=A830SFence)drainHfiLate();
             rollbackStreams(stage);
+            if(g830.host.gx_on)(void)Sm8750RpmhHostGx(&g830.host,0);
             adreno830_status_fail(stage,failure.step,failure.reason,result,failure.reg,failure.value,failure.expect);
             return result;
         }

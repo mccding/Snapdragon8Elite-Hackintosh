@@ -7,7 +7,7 @@
  *
  * Cross-kext serialization:
  *   - Secure world (SMC64): PianoScmLock (sm8750_scm_owner, tag PianoScmTagCdsp)
- *   - RPMh RSC DRV-2 (0x16520000): sm8750_rpmh_drv2_owner (tag 0x43445350u)
+ *   - RPMh RSC DRV-2: centralized kernel transport (sm8750_rpmh_write_batch)
  *   - IPCC (0x00406000): WRITE-ONLY kIpccSend (0x000C); NEVER reads/clears
  *     kIpccRecvId (0x0010) so PianoPower's ADSP/AOP doorbells are untouched!
  */
@@ -39,7 +39,8 @@ extern "C" {
 #include "QcomSmp2p.h"
 #include "Sm8750Scm.h"
 #include "PianoCdspFirmware.h"
-extern volatile uint32_t sm8750_rpmh_drv2_owner;
+struct sm8750_rpmh_cmd { uint32_t addr; uint32_t data; uint32_t wait; };
+int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, uint32_t count);
 }
 
 namespace piano_cdsp_pas {
@@ -70,7 +71,6 @@ static constexpr uint32_t kPermRw         = 0x06u;
 
 static constexpr uint32_t kPasCdspMain    = 18u;
 static constexpr uint32_t kPasCdspDtb     = 37u;
-static constexpr uint32_t kDrv2TagCdsp    = 0x43445350u;            /* "CDSP" */
 
 static constexpr uint16_t kRemotePid      = 5u; /* SMEM host CDSP */
 static constexpr uint16_t kItemIn         = 94u;
@@ -347,27 +347,6 @@ static int openAndParseImage(Image &img, const char *path)
     return 0;
 }
 
-static bool drv2Acquire()
-{
-    for (unsigned step = 0; step < 200000u; ++step) {
-        uint32_t expected = 0u;
-        if (__atomic_compare_exchange_n(&sm8750_rpmh_drv2_owner, &expected, kDrv2TagCdsp,
-                                        false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-            return true;
-        IODelay(10);
-    }
-    IOLog("[piano-cdsp-pas] DRV-2 lock held by %#x for 2s\n",
-          __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE));
-    return false;
-}
-
-static void drv2Release()
-{
-    uint32_t expected = kDrv2TagCdsp;
-    (void)__atomic_compare_exchange_n(&sm8750_rpmh_drv2_owner, &expected, 0u,
-                                      false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
-}
-
 static bool lookupRails()
 {
     if (gRailsLookedUp) return true;
@@ -405,35 +384,15 @@ static bool lookupRails()
 
 static int rpmhSendLocked(const uint32_t *addrs, const uint32_t *vals, unsigned count, bool *outDone = nullptr)
 {
-    if (!gRscW.va || count == 0u || count > 4u) return -22;
-    if (!drv2Acquire()) return -16;
-    const QcomRscLayout layout = qcom_rsc_layout(gRscW.rd32(0));
-    constexpr unsigned kTcs = 1u;
-    const uint32_t irqBit = 1u << kTcs;
-    QcomRpmhWrite writes[20]{};
-    const unsigned n = qcom_rpmh_active_request(&layout, kTcs, addrs, vals, count, writes, 20u);
-    if (!n) {
-        drv2Release();
-        return -22;
+    if (count == 0u || count > 4u) return -22;
+    sm8750_rpmh_cmd batch[4]{};
+    for (unsigned i = 0; i < count; ++i) {
+        batch[i] = { addrs[i], vals[i], 1u };
     }
-
-    const uint32_t irqEn = gRscW.rd32(kRscTcsOff + 0u);
-    if ((irqEn & irqBit) == 0u) gRscW.wr32(kRscTcsOff + 0u, irqEn | irqBit);
-    gRscW.wr32(kRscTcsOff + layout.irq_clear, irqBit);
-    for (unsigned i = 0; i < n; ++i)
-        gRscW.wr32(kRscTcsOff + writes[i].offset, writes[i].value);
-
-    bool done = false;
-    for (unsigned t = 0; t < 200u; ++t) {
-        if (gRscW.rd32(kRscTcsOff + layout.irq_status) & irqBit) { done = true; break; }
-        IODelay(200);
-    }
-    const unsigned m = qcom_rpmh_finish(&layout, kTcs, writes, 20u);
-    for (unsigned i = 0; i < m; ++i)
-        gRscW.wr32(kRscTcsOff + writes[i].offset, writes[i].value);
-    drv2Release();
+    const int kr = sm8750_rpmh_write_batch(0u, batch, count);
+    const bool done = (kr == 0);
     if (outDone) *outDone = done;
-    return 0;
+    return done ? 0 : kr == 6 ? -16 : kr == 49 ? -60 : -5;
 }
 
 static int voteRails(uint32_t cxLvl, uint32_t mxLvl, uint32_t nspLvl)

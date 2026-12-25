@@ -83,9 +83,9 @@ fi
 python3 "$D/tooling/k27/build-native-kext.py" PianoDpu "$P/PianoDpu.cpp" "$P/DpuFlip.cpp" "$P/DpuSlices.cpp" "$P/DpuSnapshot.cpp" "$D/tooling/k27/NativeKextGlue.cpp" -I "$P" \
   -D "PIANO_DPU_IOSURFACE_CACHE_MODE=$IOSURFACE_CACHE_MODE" --obj "${K27_OBJ:-k27-native-obj}"
 KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-${K27_TREE_TOP:-0066}-native.macho}
-# The AHB lock and RPMh helpers come from PianoA830 (a library of PianoDpu.json) and k27/0083.
+# The AHB lock and RPMh helpers come from PianoA830 (a library of PianoDpu.json); _sm8750_rpmh_* come from k27/0083 kernel.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _sm8750_gcc_vote_owner \
-  --library-prefix _piano_mm_votes --library-prefix _sm8750_rpmh_ \
+  --library-prefix _piano_mm_votes \
   --library-prefix _Sm8750CmdDbCopy --library-prefix _Sm8750CmdDbBcm --library-prefix _Sm8750BcmCommand --library-prefix _Sm8750RpmhWriteActive \
   --library-prefix _Sm8750CmdDbArc --library-prefix _Sm8750RpmhReadActive \
   --library-prefix __ZNK9IOSurface12getCacheModeEv \

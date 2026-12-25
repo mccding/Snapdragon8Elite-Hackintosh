@@ -553,15 +553,18 @@ PYEOF
     xcrun libtool -static -o "$P/$name/lib$name.a" "$WORK/platform/$name"/*.o
     if [ "$name" = ArmCpu ]; then
       local objdump_bin=""
-      if [ -x "$TOOLCHAIN/bin/llvm-objdump" ]; then
+      if [ -x "$TOOLCHAIN/llvm/bin/llvm-objdump" ]; then
+        objdump_bin="$TOOLCHAIN/llvm/bin/llvm-objdump"
+      elif [ -x "$TOOLCHAIN/bin/llvm-objdump" ]; then
         objdump_bin="$TOOLCHAIN/bin/llvm-objdump"
       elif command -v llvm-objdump >/dev/null 2>&1; then
         objdump_bin="$(command -v llvm-objdump)"
+      else
+        echo "Error: llvm-objdump not found in $TOOLCHAIN/llvm/bin, $TOOLCHAIN/bin, or PATH (cannot verify ArmCpu SGI IPIs)" >&2
+        return 1
       fi
-      if [ -n "$objdump_bin" ]; then
-        "$objdump_bin" -d "$P/$name/lib$name.a" | grep -qi 'icc_sgi1r_el1' \
-          || { echo "Error: libArmCpu.a missing msr ICC_SGI1R_EL1 instruction in signalCPU" >&2; return 1; }
-      fi
+      "$objdump_bin" -d "$P/$name/lib$name.a" | grep -qi 'icc_sgi1r_el1' \
+        || { echo "Error: libArmCpu.a missing msr ICC_SGI1R_EL1 instruction in signalCPU" >&2; return 1; }
     fi
   done
 }
