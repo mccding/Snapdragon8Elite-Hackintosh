@@ -88,12 +88,16 @@ def adt_has_memory_adoption(adt_path):
 
 
 def boot_args(profile_path, root_part, data_store_lba, mem_mode='standard'):
-    """The macos entry's boot line: the profile's tokens with root part, memory mode, and store binding applied."""
+    """The macos entry's boot line: the profile's tokens with root part, memory mode, store binding, and quiet/keep defaults."""
     profile = tomllib.loads(Path(profile_path).read_text())
     args = [a for a in profile.get('args', [])
             if not a.startswith(('native-ufs-root-part=', 'data-persist=', 'data-store-lba=', 'piano-mem-mode='))]
     if mem_mode == 'adopted':
         args.append('piano-mem-mode=adopted')
+    if '-v' not in args and '-noprogress' not in args:
+        args.append('-noprogress')
+    if not any(a.startswith(('gop-keep=', 'native-gop-display-keep=')) for a in args):
+        args.append('gop-keep=1')
     args.append(f'native-ufs-root-part={root_part}')
     if data_store_lba is not None:
         args += ['data-persist=2', f'data-store-lba={data_store_lba}']

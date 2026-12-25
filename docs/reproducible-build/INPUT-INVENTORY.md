@@ -1017,3 +1017,8 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 
 ### 2026-12-25 v0.7.5 R2 Live 3-Layer Silk Parallax, Zero-Ghost 282x282 Icons & Menu F-01
 - `firmware/patches/unixnu/0005-UniXNULib-silk-4item-boot-menu-ui.patch`: `745837d9082d1c370cf6ef441f1eed502909cf953cabb0f9fbd6949cf0020ed1` -> `e056472b6ab90111467d6842d571dfb3aa5eac994f2811cff578145c3188b53a` (220521 bytes, Class A, `committed`)
+
+### 2026-12-25 v0.7.5 R3 True 60 FPS Silk (-O2/2x2/64B FB), 248x248 Logos & OSS Defaults
+- `firmware/patches/unixnu/0005-UniXNULib-silk-4item-boot-menu-ui.patch`: `e056472b6ab90111467d6842d571dfb3aa5eac994f2811cff578145c3188b53a` -> `622d22de14ac1b3efd48f42e2cf4a42b5ee5b9e350097b173d5f41fe2a2c4246` (211962 bytes, Class A, `committed`)
+- `tooling/linux/deploy-esp-multiboot.py`: `6c6ef40283a14196d06e7846a242531dfb6897444f7eb19acfff5faba819aac1` -> `f485d0e7e62c660d010f87ca8e6b73ae25b64defcbf06557ffe691dbdbb24b47` (21848 bytes, Class A, `committed`)
+- `tools/tests/test_full_parity_userland_and_esp.py`: `d699f9c436a2b93c32bebfa7828df80edfc7f00a923d37643b80aff0e74b3c10` -> `9441e15701f09d2435800388276b7917e7863f68f0fc2a10de2378d8e702ce72` (103123 bytes, Class A, `committed`)

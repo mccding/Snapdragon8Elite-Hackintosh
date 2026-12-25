@@ -376,6 +376,7 @@ class DeployEspTests(unittest.TestCase):
         r = run_deploy([*self.base_args(), '--root-part', 'linux_data', '--data-store-lba', '999', '--dry-run'])
         self.assertEqual(r.returncode, 0, r.stderr)
         for token in ('native-ufs-root-part=linux_data', 'data-persist=2 data-store-lba=999',
+                      '-noprogress', 'gop-keep=1',
                       'id = "macos"', 'id = "android"', 'title = "HyperOS"', 'action = "android"',
                       'id = "fastboot"', 'title = "Reboot to Bootloader"', 'action = "fastboot"',
                       'timeout = 5', 'default = "macos"', 'connect_all = true',
@@ -511,6 +512,30 @@ class DeployEspTests(unittest.TestCase):
             '--mem-mode', 'adopted', '--dry-run'])
         self.assertEqual(r_force_adopted.returncode, 0, r_force_adopted.stderr)
         self.assertIn('piano-mem-mode=adopted', r_force_adopted.stdout)
+
+    def test_boot_args_quiet_and_gop_keep_defaults(self):
+        p = self.base / 'custom.toml'
+        p.write_text('args = ["piano-dpu-modes=120"]\n')
+        tokens = deploy.boot_args(p, 'macos', 42).split()
+        self.assertIn('-noprogress', tokens)
+        self.assertIn('gop-keep=1', tokens)
+
+        p.write_text('args = ["-v", "piano-dpu-modes=120"]\n')
+        tokens = deploy.boot_args(p, 'macos', None).split()
+        self.assertNotIn('-noprogress', tokens)
+        self.assertIn('gop-keep=1', tokens)
+
+        p.write_text('args = ["-noprogress", "gop-keep=0"]\n')
+        tokens = deploy.boot_args(p, 'macos', None).split()
+        self.assertEqual(tokens.count('-noprogress'), 1)
+        self.assertIn('gop-keep=0', tokens)
+        self.assertNotIn('gop-keep=1', tokens)
+
+        p.write_text('args = ["native-gop-display-keep=0"]\n')
+        tokens = deploy.boot_args(p, 'macos', None).split()
+        self.assertIn('-noprogress', tokens)
+        self.assertIn('native-gop-display-keep=0', tokens)
+        self.assertNotIn('gop-keep=1', tokens)
 
     def test_script_source_carries_no_deprecated_naming(self):
         source = DEPLOY_ESP.read_text()
