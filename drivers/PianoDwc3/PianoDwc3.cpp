@@ -102,7 +102,6 @@ volatile int32_t piano_dwc3_cold = 0;
 // PianoDwc3 (configs/k27-native-kexts.txt) and is a library of PianoDwc3.json, so the KC resolves both to A830's single copy, as for
 // PianoTouch, PianoKeyboard, PianoWifi and PianoBluetooth. The protocol is A830's: 0 free, else the holder's tag, compare-exchange.
 extern volatile uint32_t sm8750_gcc_vote_owner;
-extern volatile uint32_t sm8750_rpmh_drv2_owner;
 // sys/conf.h's KERNEL_PRIVATE declaration (bsd_stubs.c, exported by the kernel): /dev/pianousb's cdevsw marked kqueue-capable.
 int cdevsw_setkqueueok(int, const struct cdevsw *, int);
 // The kernel's sysctl by name (bsd/kern/kern_newsysctl.c), as PianoPolicy uses it: k27 0069's machdep.piano_restart_started, by name,

@@ -55,7 +55,6 @@ volatile int32_t piano_camera_stage = 0;
 // PianoA830's lock words (Sm8750Rpmh.h, Sm8750GpuPower.c): PianoA830 is listed before this kext and named as a library in
 // PianoCamera.json, so the KC link resolves both to its one copy (as for PianoWifi, PianoTouch, PianoBluetooth).
 extern volatile uint32_t sm8750_gcc_vote_owner;
-extern volatile uint32_t sm8750_rpmh_drv2_owner;
 // The shared multimedia votes (package/include/PianoMmVotes.h: MXC, MMCX, MM1 with PianoVideo), PianoA830's words too.
 extern volatile uint32_t piano_mm_votes_owner;
 extern volatile uint32_t piano_mm_votes[32];

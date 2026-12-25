@@ -14,6 +14,7 @@ struct sm8750_rpmh_cmd {
     uint32_t wait;
 };
 int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, unsigned count);
+int sm8750_rpmh_read_active(uint32_t addr, uint32_t *response);
 
 static int send_via_kernel(const Sm8750RpmhCmd *cmds, unsigned n, uint32_t wait_mask, Sm8750RpmhResult *result)
 {
@@ -25,6 +26,21 @@ static int send_via_kernel(const Sm8750RpmhCmd *cmds, unsigned n, uint32_t wait_
     }
     result->step = Sm8750RpmhStepProgram;
     const int kr = sm8750_rpmh_write_batch(0u, batch, n);
+    if (kr == 0) {
+        result->step = Sm8750RpmhStepDone;
+        return Sm8750RpmhOk;
+    }
+    if (kr == 49)
+        return Sm8750RpmhTimeout;
+    if (kr == 6)
+        return Sm8750RpmhBusy;
+    return Sm8750RpmhIoError;
+}
+
+static int read_via_kernel(uint32_t addr, uint32_t *response, Sm8750RpmhResult *result)
+{
+    result->step = Sm8750RpmhStepProgram;
+    const int kr = sm8750_rpmh_read_active(addr, response);
     if (kr == 0) {
         result->step = Sm8750RpmhStepDone;
         return Sm8750RpmhOk;
@@ -745,8 +761,9 @@ static int run_active(const Sm8750RpmhIo *drv2, const Sm8750RpmhCmd *cmds, unsig
         if (!command_ok(&cmds[i]))
             return Sm8750RpmhArgument;
 #if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
-    if (!response)
-        return send_via_kernel(cmds, n, wait_mask, result);
+    if (response)
+        return n == 1 ? read_via_kernel(cmds[0].addr, response, result) : Sm8750RpmhArgument;
+    return send_via_kernel(cmds, n, wait_mask, result);
 #endif
     result->step = Sm8750RpmhStepLock;
     int rc = Sm8750RpmhDrv2Acquire(drv2, Sm8750RpmhLockOwnerGpu, &result->lock_waits);

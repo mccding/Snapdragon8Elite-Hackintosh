@@ -556,7 +556,6 @@ void hwStep(void *, int step, const char *what)
 // PianoBluetooth.json, so the KC linker resolves both to A830's single copy, as for PianoWifi, PianoTouch, PianoKeyboard).
 extern "C" {
 extern volatile uint32_t sm8750_gcc_vote_owner;
-extern volatile uint32_t sm8750_rpmh_drv2_owner;
 struct sm8750_rpmh_cmd { uint32_t addr; uint32_t data; uint32_t wait; };
 int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, uint32_t count);
 }

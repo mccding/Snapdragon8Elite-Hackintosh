@@ -449,13 +449,23 @@ IOReturn A830PowerState::bringUp(uint8_t level,uint8_t bus,bool powerOn,uint16_t
     if(!subStep)subStep=&sub;
     *subStep=0;
     auto at=[&](uint16_t value) {*step=value;if(progress)progress(progressContext,value);};
+    bool gxHeld=false;
+    auto rollbackGx=[&]() {
+        if(gxHeld && ops_.gxSupply) {
+            (void)ops_.gxSupply(ops_.context,false);
+            gxHeld=false;
+        }
+    };
     IOReturn result=kIOReturnSuccess;
     if(powerOn) {
         at(A830WakeStepPowerOn);
         if(!ops_.cxPowerOn)return kIOReturnUnsupported;
-        if(ops_.gxSupply && (result=ops_.gxSupply(ops_.context,true))!=kIOReturnSuccess)return result;
+        if(ops_.gxSupply) {
+            if((result=ops_.gxSupply(ops_.context,true))!=kIOReturnSuccess)return result;
+            gxHeld=true;
+        }
         result=ops_.cxPowerOn(ops_.context);
-        if(result!=kIOReturnSuccess)return result;
+        if(result!=kIOReturnSuccess) {rollbackGx();return result;}
         __atomic_store_n(&cxOn_,true,__ATOMIC_RELEASE);
         if(config_.ahbTimeout)armAhbTimeout();
         if(ops_.cxLostFound && ops_.cxLostFound(ops_.context) && !cxLost_) {
@@ -466,28 +476,31 @@ IOReturn A830PowerState::bringUp(uint8_t level,uint8_t bus,bool powerOn,uint16_t
         /* CX collapsed: the SMMU contexts and the CX timer are gone (4.4.2: re-seed only before the GMU reload, with
          * the GMU in reset). Done once per collapse: a retry of the bring-up does not repeat them. */
         at(A830WakeStepSmmu);
-        if(!ops_.smmuRestore || !ops_.cxTimerSeed)return kIOReturnUnsupported;
+        if(!ops_.smmuRestore || !ops_.cxTimerSeed) {rollbackGx();return kIOReturnUnsupported;}
         result=ops_.smmuRestore(ops_.context);
-        if(result!=kIOReturnSuccess)return result;
+        if(result!=kIOReturnSuccess) {rollbackGx();return result;}
         at(A830WakeStepTimer);
         ops_.cxTimerSeed(ops_.context);
         cxRestored_=true;
     }
     at(A830WakeStepGmu);
-    if(!ops_.gmuStart || !ops_.cpStart || !ops_.secureResume)return kIOReturnUnsupported;
+    if(!ops_.gmuStart || !ops_.cpStart || !ops_.secureResume) {rollbackGx();return kIOReturnUnsupported;}
     /* cxLost stays set until a GMU start succeeds: every attempt after a collapse reloads the whole firmware. */
     limitQualification(level,bus);
     const bool requireLow=__atomic_load_n(&qualificationLow_,__ATOMIC_ACQUIRE) && level==1 && bus==2;
     const A830GmuStartArgs args={level,bus,ifpcWanted_,rsccSlept_,cxLost_,&level,&bus};
     result=ops_.gmuStart(ops_.context,&args,subStep);
-    if(result!=kIOReturnSuccess)return result;
-    if(requireLow && (level!=1 || bus!=2))return kIOReturnIOError;
+    if(result!=kIOReturnSuccess) {rollbackGx();return result;}
+    if(requireLow && (level!=1 || bus!=2)) {rollbackGx();return kIOReturnIOError;}
     if(qualificationLowAtWake_ && level==1 && bus==2) {
         qualificationLowAtWake_=false;
         holdQualificationLow(false);
     }
     rsccSlept_=false;cxLost_=false;cxRestored_=false;
-    if(ops_.gxSupply && (result=ops_.gxSupply(ops_.context,false))!=kIOReturnSuccess)return result;
+    if(ops_.gxSupply) {
+        gxHeld=false;
+        if((result=ops_.gxSupply(ops_.context,false))!=kIOReturnSuccess)return result;
+    }
     __atomic_store_n(&ifpcActive_,ifpcWanted_,__ATOMIC_RELEASE);
     at(A830WakeStepCp);
     result=ops_.cpStart(ops_.context,restart?*restart:ops_.lastSubmitted(ops_.context),subStep);

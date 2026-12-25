@@ -330,6 +330,9 @@ bool capture(Io &io, unsigned depth, Snapshot &s, const char **why)
 {
   s = Snapshot();
   s.depth = depth;
+  const uint32_t panelId = io.rd(pinIo(kPanelIdGpio));
+  if (panelId == 0xffffffffu || (panelId & 1u) == 0u)
+    return *why = "panel ID GPIO 100 is not BOE 35-02-0b", false;
   for (unsigned i = 0; i < 3; ++i) {
     s.pinCfg[i] = io.rd(pinCfg(kPins[i]));
     if ((s.pinCfg[i] & (kPinFunc | kPinOe)) != kPinOe) return *why = "a panel pin (reset, VSP or VSN) is not a GPIO output", false;

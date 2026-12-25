@@ -94,6 +94,7 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoA830 "${SRC[@]}" -I "$A" -I "
   -I "$B" -I "$O/gen" -I "$GFX" -D ADRENO830_MACOS --obj "${K27_OBJ:-k27-native-obj}" --out "$O/obj"
 rm -f "$O"/*.o
 python3 "$D/tooling/k27/coalesce-weak.py" "$O/obj/objects.json" "$O"
-python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "${K27_KERNEL:-$K27/out/k27/kernel-k27-${K27_TREE_TOP:-0066}-native.macho}"
+python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "${K27_KERNEL:-$K27/out/k27/kernel-k27-${K27_TREE_TOP:-0066}-native.macho}" \
+  --library-prefix _sm8750_rpmh_
 sed "s#@OUT@#$D/out#" "$D/tooling/k27/kext/PianoA830.json" > "$D/out/k27/kext/PianoA830.json"
 echo "$D/out/k27/kext/PianoA830.json"

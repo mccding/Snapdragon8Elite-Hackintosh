@@ -1290,6 +1290,7 @@ struct ColdRegion {
   uintptr_t va;
 };
 ColdRegion gColdRegions[] = {
+  {cold::pinCfg(kPanelIdGpio), 0x1000, nullptr, 0},
   {cold::pinCfg(kPanelResetGpio), 0x1000, nullptr, 0}, {cold::pinCfg(kPanelVspGpio), 0x1000, nullptr, 0},
   {cold::pinCfg(kPanelVsnGpio), 0x1000, nullptr, 0},   {kGcc + 0x27000, 0x1000, nullptr, 0},
   {kDispCc, 0x10000, nullptr, 0},                      {kMdss, 0x98000, nullptr, 0},
@@ -1432,6 +1433,15 @@ void coldInit()
     if (!r.map) why = "display region map failed";
     else r.va = uintptr_t(r.map->getVirtualAddress());
   }
+  if (!why) {
+    // DpuPanelTables.h carries BOE 35-02-0b (NT36532) init & PPS tables only (kPanelIdGpio high = BOE, low = CSOT 42-02-0a).
+    const uint32_t panelId = gColdIo.rd(cold::pinIo(kPanelIdGpio));
+    if (panelId == 0xffffffffu || (panelId & 1u) == 0u) {
+      note("cold: panel ID gpio%u reads %#x (non-BOE / CSOT 42-02-0a): refusing DpuCold and keeping warm path",
+           kPanelIdGpio, panelId);
+      why = "unsupported non-BOE panel";
+    }
+  }
   gColdSnap = why ? nullptr : static_cast<cold::Snapshot *>(IOMallocZero(sizeof(cold::Snapshot)));
   if (!why && !gColdSnap) why = "snapshot alloc failed";
   if (!why) {
@@ -1525,17 +1535,17 @@ bool coldWake(unsigned seq, bool *rebuilt)
 {
   *rebuilt = false;
   if (!gColdConfigured) return true;
-  if (gColdConfigured >= cold::kMdssDepth && gColdMmcx.addr) {
+  if (gColdSleepVote && gColdMmcx.addr) {
     uint32_t held = 0;
     const int rc = coldMmcx(false, &held);
-    if (rc && (rc != PianoMmNoLevel || gColdSleepVote)) {
+    gColdSleepVote = false;
+    if (rc) {
       note("cold #%u: MMCX ACTIVE vote (hlvl %u) FAILED (%d)", seq, held, rc);
-      gColdOff = gColdSleepVote = false;
+      gColdOff = false;
       gColdDepth = 0;
       gColdFailed = true;
       return false;
     }
-    gColdSleepVote = false;
   }
   if (gColdOff) {
     gColdOff = false;
@@ -1549,6 +1559,7 @@ bool coldWake(unsigned seq, bool *rebuilt)
            on.lastDcs, on.dcsWhy, on.dcsSent, (unsigned long long)(on.us / 1000));
       gColdDepth = 0;
       gColdFailed = true;
+      return false;
     }
   }
   const char *why = "";

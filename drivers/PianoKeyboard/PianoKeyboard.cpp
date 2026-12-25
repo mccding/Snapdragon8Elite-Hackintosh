@@ -443,42 +443,9 @@ void rscWr(uint32_t at, uint32_t v) { wr32(gRsc.va + kRscTcs + at, v); }
 // the KC linker (no weak imports) resolves this to A830's single copy; PianoKeyboard.json names PianoA830 as a library. The protocol
 // is A830's: compare-exchange 0 for our tag, 10 us between tries, at most 2 s, store 0 to release.
 extern "C" {
-extern volatile uint32_t sm8750_rpmh_drv2_owner;
 struct sm8750_rpmh_cmd { uint32_t addr; uint32_t data; uint32_t wait; };
 int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, uint32_t count);
 }
-constexpr uint32_t kDrv2Tag = 0x4b425244;   // "KBRD"
-constexpr unsigned kDrv2Steps = 200000, kDrv2StepUs = 10;
-
-// The owner tag as four characters when it is printable ('A830', 'POWR'), else "?".
-const char *tagName(uint32_t tag, char out[5])
-{
-  for (unsigned i = 0; i < 4; ++i) {
-    const char c = char(tag >> (24 - 8 * i));
-    if (c < 0x20 || c > 0x7e) return "?";
-    out[i] = c;
-  }
-  out[4] = 0;
-  return out;
-}
-
-// Takes the lock; *waits gets the 10 us waits. false: someone held it for 2 s (then nothing is programmed).
-bool drv2Acquire(uint32_t *waits)
-{
-  for (uint32_t n = 0;; ++n) {
-    uint32_t expected = 0;
-    if (__atomic_compare_exchange_n(&sm8750_rpmh_drv2_owner, &expected, kDrv2Tag, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-      *waits = n;
-      return true;
-    }
-    if (n == kDrv2Steps) {
-      *waits = n;
-      return false;
-    }
-    IODelay(kDrv2StepUs);
-  }
-}
-void drv2Release() { __atomic_store_n(&sm8750_rpmh_drv2_owner, 0, __ATOMIC_RELEASE); }
 
 bool readRails()
 {
@@ -558,9 +525,6 @@ bool voteLocked(const Rail &r)
 bool vote(const Rail &r)
 {
   (void)voteLocked;
-  (void)drv2Acquire;
-  (void)drv2Release;
-  (void)tagName;
   const sm8750_rpmh_cmd batch[3] = {
     {r.address + 8u, 7u, 1u},
     {r.address, r.mv, 1u},

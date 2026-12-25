@@ -556,29 +556,6 @@ constexpr uint32_t kAmcEnable = 1u << 16, kAmcTrigger = 1u << 24, kMsgidWriteRes
 constexpr uint32_t kCmdIssued = 1u << 8, kCmdCompleted = 1u << 16;
 bool gTcsStuck[kActiveTcs];
 
-// The DRV-2 owner word of PianoA830 (package/PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.h §4.3.4): one 32-bit word, 0 = free,
-// any other value = its owner's tag. The A830 driver holds it around its own TCS transactions, so the installed system (piano-gpu=2)
-// and this driver cannot program the same TCS at once. PianoA830 is listed before PianoPower in configs/k27-native-kexts.txt, so the
-// KC linker (which has no weak imports) resolves this to A830's single copy; PianoPower.json names PianoA830 as a library. The
-// protocol is A830's: compare-exchange 0 for our tag, 10 us between tries, at most 2 s, and store 0 to release.
-extern "C" volatile uint32_t sm8750_rpmh_drv2_owner;
-constexpr uint32_t kDrv2Tag = 0x504f5752;   // "POWR"
-constexpr unsigned kDrv2Steps = 200000, kDrv2StepUs = 10;
-
-// Takes the lock; *waits gets the 10 us waits. false: someone held it for 2 s (then nothing is programmed).
-bool drv2Acquire(uint32_t *waits) {
-    for (uint32_t n = 0;; ++n) {
-        uint32_t expected = 0;
-        if (__atomic_compare_exchange_n(&sm8750_rpmh_drv2_owner, &expected, kDrv2Tag, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-            *waits = n;
-            return true;
-        }
-        if (n == kDrv2Steps) {*waits = n; return false;}
-        IODelay(kDrv2StepUs);
-    }
-}
-void drv2Release() {__atomic_store_n(&sm8750_rpmh_drv2_owner, 0, __ATOMIC_RELEASE);}
-
 uint32_t rscRead(uint64_t at) {return rd(gRsc, kRscTcs + at);}
 void rscWrite(uint64_t at, uint32_t value, const char *what) {
     if (gKnobs.trace) say("rsc: write %s (+%#llx) = %#x", what, (unsigned long long)(kRscTcs + at), value);
@@ -656,8 +633,6 @@ int voteLocked(uint32_t lcx, uint32_t lmx, const char *why) {
 // Apps RSC DRV-2 writes go through XNU's unified RPMh transport (sm8750_rpmh_write_batch).
 int vote(uint32_t lcx, uint32_t lmx, const char *why) {
     (void)voteLocked;
-    (void)drv2Acquire;
-    (void)drv2Release;
     const sm8750_rpmh_cmd batch[2] = {{gLcx.address, lcx, 1u}, {gLmx.address, lmx, 1u}};
     const int kr = sm8750_rpmh_write_batch(0u, batch, 2u);
     const int rc = kr == 0 ? 0 : kr == 6 ? -16 : kr == 49 ? -60 : -5;
@@ -1358,8 +1333,15 @@ void startSoccp(bool serviceDsp) {
     const uint64_t started = nowMs();
     uint32_t now = sm8750_soccp_dstate(), bits = serviceSoccpSmp2p(part);
     while (!(now & kSoccpD3) && !(bits & kFatal) && nowMs() - started < kSoccpStartMs) {
-        if (serviceDsp) service(waitEvents(kSoccpPollMs));
-        else IOSleep(kSoccpPollMs);
+        if (serviceDsp) {
+            const uint64_t t0 = nowMs();
+            const uint32_t ev = waitEvents(kSoccpPollMs);
+            service(ev);
+            // Guard against busy-spin if waitEvents returns 0 immediately (e.g. during sleep quiesce).
+            if (!ev && nowMs() - t0 < 2) IOSleep(kSoccpPollMs);
+        } else {
+            IOSleep(kSoccpPollMs);
+        }
         bits = serviceSoccpSmp2p(part);
         now = sm8750_soccp_dstate();
     }
