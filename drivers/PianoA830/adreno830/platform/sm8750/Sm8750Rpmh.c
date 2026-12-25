@@ -5,7 +5,7 @@
 /* The DRV-2 lock word (ARCHITECTURE 4.3.4). Every DRV-2 user defines it weak with this exact
  * name and type; the static kernel link coalesces the definitions into one word. */
 extern volatile uint32_t sm8750_rpmh_drv2_owner;
-#if !defined(ADRENO830_MACOS) || defined(ADRENO830_HOST_TEST)
+#if !defined(ADRENO830_MACOS) || !defined(KERNEL)
 __attribute__((weak)) volatile uint32_t sm8750_rpmh_drv2_owner;
 #else
 struct sm8750_rpmh_cmd {
@@ -760,7 +760,7 @@ static int run_active(const Sm8750RpmhIo *drv2, const Sm8750RpmhCmd *cmds, unsig
     for (unsigned i = 0; i < n; i++)
         if (!command_ok(&cmds[i]))
             return Sm8750RpmhArgument;
-#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
+#if defined(ADRENO830_MACOS) && defined(KERNEL)
     if (response)
         return n == 1 ? read_via_kernel(cmds[0].addr, response, result) : Sm8750RpmhArgument;
     return send_via_kernel(cmds, n, wait_mask, result);
