@@ -1834,8 +1834,8 @@
     },
     {
       "path": "tooling/k27/build-native-piano-dpu.sh",
-      "old_sha256": "fa12af9a1e7234348b6f9f91f9cfb966b922a8f734ed8048cba1ae1f8ea4eda9",
-      "new_sha256": "b837e94e82de6824c567cb9ddc0d0c3dfb90c561e52492d369ab29fb8b7b5491",
+      "old_sha256": "b837e94e82de6824c567cb9ddc0d0c3dfb90c561e52492d369ab29fb8b7b5491",
+      "new_sha256": "f96945ca9f7fa807aa3960518b8ab8f24cb1bbba88dd199fb5d0a6356ab3f55b",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"
@@ -2629,8 +2629,8 @@
       "class": "A",
       "status": "committed",
       "source": "first-party Linux bootstrap & CI artifact pipeline",
-      "old_sha256": "a489e2cedf96d91714da4b3b7b13d33edd502b742abfc77b0aa263d19369ba12",
-      "new_sha256": "4f7fd8ce1a692a206e87fe22703e816ad1dc342f50a30b7f6d7420665a905ee1"
+      "old_sha256": "4f7fd8ce1a692a206e87fe22703e816ad1dc342f50a30b7f6d7420665a905ee1",
+      "new_sha256": "46b919ff5e4be6b7849740c368a58bf7c1a3fa7fef0153236010b855a67318ac"
     },
     {
       "path": "container/Containerfile",
@@ -3178,8 +3178,8 @@
     },
     {
       "path": "drivers/PianoCamera/PianoCamera.cpp",
-      "old_sha256": "ca62978512bd7c9ec8c7383ab3e16a529c84866c4b6e7b32cbdc3f5c2cea756f",
-      "new_sha256": "a4606bde7c2a0d37200d535e826b35bcef63bfeb6b49209cca354dbb1b2dc988",
+      "old_sha256": "a4606bde7c2a0d37200d535e826b35bcef63bfeb6b49209cca354dbb1b2dc988",
+      "new_sha256": "4531fb751d2af5f4045bf5145e39fe5e880500166149fab995668593d983a505",
       "source": "public-main",
       "class": "A",
       "status": "committed"
