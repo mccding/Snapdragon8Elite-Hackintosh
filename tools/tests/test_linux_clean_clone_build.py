@@ -66,6 +66,13 @@ class TestFirmwareSubmodulesAreRecursive(unittest.TestCase):
         text = (REPO / "tooling" / "firmware" / "setup-mu.sh").read_text()
         self.assertRegex(text, r"submodule update[^\n]*--init --recursive")
 
+    def test_setup_mu_fetches_piano_uefi_by_pinned_commit(self):
+        text = (REPO / "tooling" / "firmware" / "setup-mu.sh").read_text()
+        self.assertNotIn("git clone -q -b", text)
+        self.assertNotIn("branch unixnu", text)
+        self.assertIn('worktree add -q --detach "$P" "$piano_commit"', text)
+        self.assertIn('[ -e "$repo/.git" ]', text)
+
 
 class TestLinuxCommonCryptoShim(unittest.TestCase):
     SHIM = REPO / "drivers" / "include" / "linux-host" / "CommonCrypto" / "CommonDigest.h"

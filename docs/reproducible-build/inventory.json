@@ -1754,8 +1754,8 @@
     },
     {
       "path": "tooling/firmware/setup-mu.sh",
-      "old_sha256": "ed0a9738517b2210661007ee4bf4b264aec948bc006c969a0d0372f59b3f73ba",
-      "new_sha256": "18409641ef30fc01a93e82fd80349c4c7639237a9fd7a1ec98503fec6ca512cf",
+      "old_sha256": "18409641ef30fc01a93e82fd80349c4c7639237a9fd7a1ec98503fec6ca512cf",
+      "new_sha256": "a39bd620a7478d9d12a659a429663be43d308da2e883e84b3a84dd5a4292f7aa",
       "source": "feat/v075-silk-multiboot",
       "class": "A",
       "status": "committed"
@@ -2578,9 +2578,9 @@
     },
     {
       "path": "tools/tests/test_linux_clean_clone_build.py",
-      "old_sha256": "752e2fe9c5a1d9a69b5ee39ba36ebe07971600ce9ebff6585c5f52911666f2d8",
-      "new_sha256": "20dffe06cec4ff02331616ca5608977eab6a1e745ae97b1f65277c49bb83e483",
-      "source": "fix/oss-linux-build-and-ci",
+      "old_sha256": "20dffe06cec4ff02331616ca5608977eab6a1e745ae97b1f65277c49bb83e483",
+      "new_sha256": "def5dbd7a48e1597ad3873494baf4098b0106b2448761da9b3501130f2509a96",
+      "source": "feat/v075-silk-multiboot",
       "class": "A",
       "status": "committed"
     },

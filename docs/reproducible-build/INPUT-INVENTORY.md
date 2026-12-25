@@ -1025,3 +1025,7 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 
 ### 2026-12-25 v0.7.5 R3 Review Fixes (SilkSkyAt guard, odd-slope AA, PresentBand asm barrier)
 - `firmware/patches/unixnu/0005-UniXNULib-silk-4item-boot-menu-ui.patch`: `622d22de14ac1b3efd48f42e2cf4a42b5ee5b9e350097b173d5f41fe2a2c4246` -> `3fea2969ec5c4b7d7cf539261d848ad877b51ec784283e7de6ff6c89681963ef` (213047 bytes, Class A, `committed`)
+
+### 2026-12-25 Fetch piano-uefi strictly by pinned commit SHA & apply_queue guard
+- `tooling/firmware/setup-mu.sh`: `18409641ef30fc01a93e82fd80349c4c7639237a9fd7a1ec98503fec6ca512cf` -> `a39bd620a7478d9d12a659a429663be43d308da2e883e84b3a84dd5a4292f7aa` (4893 bytes, Class A, `committed`)
+- `tools/tests/test_linux_clean_clone_build.py`: `20dffe06cec4ff02331616ca5608977eab6a1e745ae97b1f65277c49bb83e483` -> `def5dbd7a48e1597ad3873494baf4098b0106b2448761da9b3501130f2509a96` (31745 bytes, Class A, `committed`)
