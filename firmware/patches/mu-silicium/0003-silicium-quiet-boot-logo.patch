@@ -1,0 +1,71 @@
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
+index 9b18ddb..7e14270 100644
+--- a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
++++ b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
+@@ -24,15 +24,8 @@
+ #include "BootManager.h"
+ 
+ //
+-// Global Variables
++// Quiet boot: BDS combo text prompt suppressed from the Silicium logo screen.
+ //
+-STATIC UINTN XPos = 0;
+-STATIC UINTN YPos = 0;
+-
+-//
+-// BDS Combo Message
+-//
+-STATIC CONST CHAR8 *ComboMessage = "[Volume Up] Boot Manager";
+ 
+ VOID
+ EFIAPI
+@@ -110,17 +103,8 @@ PlatformBootManagerAfterConsole ()
+     DEBUG ((EFI_D_ERROR, "%a: Failed to Display Boot Logo! Status = %r\n", __FUNCTION__, Status));
+   }
+ 
+-  // Register Key Callback
+-  Status = RegisterKeyCallback ((EFI_DEVICE_PATH_PROTOCOL *)&KeypadDevicePath);
+-  if (!EFI_ERROR (Status) && GopProtocol != NULL) {
+-    // Set Screen Resolution
+-    UINT32 ScreenWidth  = GopProtocol->Mode->Info->HorizontalResolution;
+-    UINT32 ScreenHeight = GopProtocol->Mode->Info->VerticalResolution;
+-
+-    // Set Combo Message Position
+-    XPos = (ScreenWidth - AsciiStrLen (ComboMessage) * EFI_GLYPH_WIDTH) / 2;
+-    YPos = ScreenHeight * 48 / 50;
+-  }
++  // Register Key Callback (silent: do not paint [Volume Up] Boot Manager over logo)
++  (VOID)RegisterKeyCallback ((EFI_DEVICE_PATH_PROTOCOL *)&KeypadDevicePath);
+ 
+   // Execute Secondary After Console
+   DeviceBootManagerAfterConsole ();
+@@ -174,27 +158,8 @@ VOID
+ EFIAPI
+ PlatformBootManagerWaitCallback (IN UINT16 TimeoutRemain)
+ {
+-  EFI_GRAPHICS_OUTPUT_BLT_PIXEL Color;
+-
+-  // Verify Combo Message Position
+-  if (XPos == 0 && YPos == 0) {
+-    return;
+-  }
+-
+-  // Get Timeout Time
+-  UINT16 Timeout = PcdGet16 (PcdPlatformBootTimeOut);
+-
+-  // Check Remaining Timeout
+-  if (TimeoutRemain == Timeout || TimeoutRemain == 0) {
+-    // Set Draw Color
+-    UINT8 DrawColor = (TimeoutRemain == Timeout) ? 0xFF : 0x00;
+-
+-    // Set GOP Draw Color
+-    Color.Red = Color.Green = Color.Blue = DrawColor;
+-
+-    // Print Combo Message
+-    AsciiPrintXY (XPos, YPos, &Color, NULL, ComboMessage);
+-  }
++  // Quiet boot: keep the Silicium boot logo clean without bottom-center text.
++  (VOID)TimeoutRemain;
+ }
+ 
+ VOID

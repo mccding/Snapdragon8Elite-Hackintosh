@@ -1,0 +1,1846 @@
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Boot.c b/package/UniXNUPkg/Library/UniXNULib/Boot.c
+old mode 100644
+new mode 100755
+index b59b305..15b831a
+--- a/package/UniXNUPkg/Library/UniXNULib/Boot.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Boot.c
+@@ -42,6 +42,9 @@ RunAction (
+     case UniXNUActionMacosDefault:
+       UniXNULog ("action: macos-default");
+       return PianoBootFlagAction (PIANO_REQ_DEFAULT_MACOS_VALUE);
++    case UniXNUActionFastboot:
++      UniXNULog ("action: fastboot");
++      return PianoBootFlagFastboot ();
+     default:
+       break;
+   }
+@@ -128,6 +131,9 @@ UniXNUBootEntry (
+   UINTN                      ExitDataSize;
+   CHAR16                     *ExitData;
+   VOID                       *FirmwareFdt;
++  VOID                       *KBuf;
++  UINTN                      KSize;
++  UINTN                      BufSize;
+ 
+   UniXNULog ("boot: entry '%a' (%s)", (Entry->Id != NULL) ? Entry->Id : "?", Entry->Title);
+ 
+@@ -154,16 +160,27 @@ UniXNUBootEntry (
+ 
+   Status = UniXNUPrepareDeviceTree (Config, Entry, &Fdt, &FdtSize);
+   if (EFI_ERROR (Status)) {
++    //
++    // UniXNU-piano v6: this used to return silently; the ESP log now shows why.
++    //
++    UniXNULog ("boot: PrepareDeviceTree: %r", Status);
+     return Status;
+   }
+ 
+   if (Entry->Initrd != NULL) {
+     Status = UniXNUReadFile (Entry->Volume, Entry->Initrd, &Initrd, &InitrdSize);
+     if (EFI_ERROR (Status)) {
+-      UniXNULog ("boot: cannot read initrd %s: %r", Entry->Initrd, Status);
++      //
++      // UniXNU-piano v6: log via the CHAR8 entry id -- Entry->Initrd is CHAR16 and
++      // the ASCII log path would truncate it at the first null (same for the old
++      // "starting/returned" lines, now StartImage-labelled).
++      //
++      UniXNULog ("boot: cannot read initrd '%a': %r", (Entry->Id != NULL) ? Entry->Id : "?", Status);
+       goto Done;
+     }
+ 
++    UniXNULog ("boot: initrd '%a' read, %u bytes", (Entry->Id != NULL) ? Entry->Id : "?", (UINT32)InitrdSize);
++
+     if (Entry->Type != UniXNUEntryXnu) {
+       Status = UniXNUInstallInitrd (Initrd, InitrdSize, &InitrdHandle);
+       if (EFI_ERROR (Status)) {
+@@ -171,7 +188,7 @@ UniXNUBootEntry (
+         goto Done;
+       }
+ 
+-      UniXNULog ("boot: initrd %s, %u bytes on LoadFile2 initrd media", Entry->Initrd, (UINT32)InitrdSize);
++      UniXNULog ("boot: initrd published on LoadFile2 initrd media");
+     }
+   }
+ 
+@@ -184,22 +201,49 @@ UniXNUBootEntry (
+   // efi and linux: a Linux kernel with the EFI stub is an EFI image whose
+   // command line is its LoadOptions; initrd and DTB are published above.
+   //
++  // UniXNU-piano v6 (issue 2): the kernel image is read into a memory buffer with
++  // the same UniXNUReadFile path that already loads the macOS kernel and the
++  // initrd, and the buffer is what LoadImage consumes (DxeCore loads the image
++  // from Buffer when it is non-NULL). The resolved device path is still passed --
++  // it labels the loaded image -- but the image bytes no longer travel through
++  // DevicePath -> file-open parsing, where the '/' vs '\' and FAT path differences
++  // used to bite: Linux was the only entry type that ever loaded through a device
++  // path. A resolve failure is no longer fatal; the buffer load proceeds without
++  // a device path.
++  //
+   Path = UniXNUResolveImagePath (Entry->Volume, Entry->Path);
+   if (Path == NULL) {
+-    UniXNULog ("boot: cannot resolve %s", Entry->Path);
+-    Status = EFI_NOT_FOUND;
++    UniXNULog ("boot: cannot resolve '%a'; loading from the memory buffer", (Entry->Id != NULL) ? Entry->Id : "?");
++  }
++
++  KBuf  = NULL;
++  KSize = 0;
++  Status = UniXNUReadFile (Entry->Volume, Entry->Path, &KBuf, &KSize);
++  if (EFI_ERROR (Status)) {
++    UniXNULog ("boot: cannot read kernel '%a': %r", (Entry->Id != NULL) ? Entry->Id : "?", Status);
++    if (Path != NULL) {
++      FreePool (Path);
++    }
++
+     goto Done;
+   }
+ 
+-  Image  = NULL;
+-  Status = gBS->LoadImage (FALSE, ImageHandle, Path, NULL, 0, &Image);
+-  FreePool (Path);
++  UniXNULog ("boot: kernel '%a' read into buffer, %u bytes", (Entry->Id != NULL) ? Entry->Id : "?", (UINT32)KSize);
++
++  BufSize = KSize;
++  Image   = NULL;
++  Status  = gBS->LoadImage (FALSE, ImageHandle, Path, KBuf, BufSize, &Image);
++  FreePool (KBuf);
++  if (Path != NULL) {
++    FreePool (Path);
++  }
++
++  UniXNULog ("boot: LoadImage '%a' from %u-byte buffer: %r", (Entry->Id != NULL) ? Entry->Id : "?", (UINT32)KSize, Status);
+   if (EFI_ERROR (Status)) {
+     if ((Status == EFI_SECURITY_VIOLATION) && (Image != NULL)) {
+       gBS->UnloadImage (Image);
+     }
+ 
+-    UniXNULog ("boot: LoadImage %s: %r", Entry->Path, Status);
+     goto Done;
+   }
+ 
+@@ -210,11 +254,11 @@ UniXNUBootEntry (
+     Loaded->LoadOptionsSize = (UINT32)StrSize (Entry->Args);
+   }
+ 
+-  UniXNULog ("boot: starting %s", Entry->Path);
++  UniXNULog ("boot: StartImage '%a'", (Entry->Id != NULL) ? Entry->Id : "?");
+   ExitData     = NULL;
+   ExitDataSize = 0;
+   Status       = gBS->StartImage (Image, &ExitDataSize, &ExitData);
+-  UniXNULog ("boot: %s returned %r", Entry->Path, Status);
++  UniXNULog ("boot: StartImage '%a' returned %r", (Entry->Id != NULL) ? Entry->Id : "?", Status);
+   if (ExitData != NULL) {
+     FreePool (ExitData);
+   }
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Config.c b/package/UniXNUPkg/Library/UniXNULib/Config.c
+old mode 100644
+new mode 100755
+index ce46e98..be86831
+--- a/package/UniXNUPkg/Library/UniXNULib/Config.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Config.c
+@@ -8,6 +8,7 @@
+ **/
+ 
+ #include "Internal.h"
++#include "PianoBootFlag.h"
+ 
+ #include <Library/FdtLib.h>
+ 
+@@ -1154,6 +1155,8 @@ AddEntry (
+       Entry->Action = UniXNUActionAndroidDefault;
+     } else if (AsciiStrCmp (Action, "macos-default") == 0) {
+       Entry->Action = UniXNUActionMacosDefault;
++    } else if (AsciiStrCmp (Action, "fastboot") == 0) {
++      Entry->Action = UniXNUActionFastboot;
+     } else if (AsciiStrCmp (Action, "tools") == 0) {
+       Entry->Action = UniXNUActionTools;
+     } else {
+@@ -1384,6 +1387,7 @@ ApplyRoot (
+   TOML_NODE    *Default;
+   CONST CHAR8  *Console;
+   CONST CHAR8  *Layout;
++  CONST CHAR8  *LogoBmp;         ///< UniXNU-piano: [ui] logo_bmp (normalized).
+   UINTN        Index;
+ 
+   if (TomlGetInteger (Root, "version", 0) != UNIXNU_SCHEMA_VERSION) {
+@@ -1400,6 +1404,21 @@ ApplyRoot (
+   Config->Title   = UniXNUAsciiToUnicode (TomlGetString (Ui, "title", "UniXNU"));
+   Config->Scale   = (UINTN)MAX (0, TomlGetInteger (Ui, "scale", 0));
+   Config->ShowLogo = TomlGetBoolean (Ui, "logo", TRUE);
++  LogoBmp = TomlGetString (Ui, "logo_bmp", "");
++  if ((LogoBmp != NULL) && (LogoBmp[0] != '\0')) {
++    Config->LogoBmp = UniXNUNormalizePath (UNIXNU_CONFIG_DIR, LogoBmp);
++  }
++  Config->BootSplash = TomlGetBoolean (Ui, "boot_splash", FALSE);
++  // UniXNU-piano v5: how long the boot splash stays on screen before the
++  // payload takes over (milliseconds). v6 assessment: the splash survives the
++  // whole payload load anyway (nothing in the UEFI chain clears the
++  // framebuffer), and the display is only taken over by the kernel's first
++  // frame once the NativeGopDisplay keep proposal (native-gop-display-keep=1)
++  // is in the running kernel; with that in place a hold only delays the boot
++  // by the same amount it adds to the splash, so the default drops to 0.
++  // [ui] splash_hold_ms still overrides; keep 2500 for A/B until the kernel
++  // side is verified on the real machine.
++  Config->SplashHoldMs = (UINTN)MAX (0, TomlGetInteger (Ui, "splash_hold_ms", 0));
+   Layout          = TomlGetString (Ui, "layout", "auto");
+   if (AsciiStrCmp (Layout, "landscape") == 0) {
+     Config->Layout = UniXNULayoutLandscape;
+@@ -1545,6 +1564,116 @@ LogVolume (
+   }
+ }
+ 
++//
++// UniXNU-piano Stage-2 #3.6: consume a one-shot "\EFI\UniXNU\nextboot" file (written by macOS sysctl / Debian / the menu).
++// Opened READ|WRITE so the FAT Delete() works -- a read-only handle returns EFI_WARN_DELETE_FAILURE and the file would stick
++// on every reboot. The file is deleted FIRST; only after a successful delete is the named entry selected (DefaultIndex,
++// Timeout=0), so a failing delete can never lock the device to one system. No file / no match / delete failure = normal menu.
++//
++STATIC
++VOID
++ConsumeNextBootFile (
++  IN UNIXNU_CONFIG  *Config
++  )
++{
++  EFI_STATUS                       Status;
++  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs;
++  EFI_FILE_PROTOCOL                *Root;
++  EFI_FILE_PROTOCOL                *File;
++  CHAR8                            Target[64];
++  CHAR8                            *P;
++  UINTN                            Size;
++  UINTN                            Len;
++  UINTN                            I;
++
++  if (Config->Volume == NULL) {
++    return;
++  }
++  Status = gBS->HandleProtocol (Config->Volume, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
++  if (EFI_ERROR (Status)) {
++    return;
++  }
++  Status = Fs->OpenVolume (Fs, &Root);
++  if (EFI_ERROR (Status)) {
++    return;
++  }
++  Status = Root->Open (Root, &File, L"\\EFI\\UniXNU\\nextboot", EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
++  if (EFI_ERROR (Status)) {
++    Root->Close (Root);
++    return;
++  }
++  Size = sizeof (Target) - 1;
++  Status = File->Read (File, &Size, Target);
++  if (EFI_ERROR (Status)) {
++    Size = 0;
++  }
++  Target[Size] = '\0';
++  Status = File->Delete (File);  // Delete closes the handle; never Close File again.
++  Root->Close (Root);
++  if (EFI_ERROR (Status) || (Status == EFI_WARN_DELETE_FAILURE)) {
++    UniXNULog ("nextboot: delete %r failed; entry not overridden", Status);
++    return;
++  }
++  Len = AsciiStrLen (Target);
++  while ((Len > 0) && ((Target[Len - 1] == '\r') || (Target[Len - 1] == '\n') || (Target[Len - 1] == ' ') ||
++         (Target[Len - 1] == '"') || (Target[Len - 1] == '\''))) {
++    Target[--Len] = '\0';
++  }
++  P = Target;
++  while ((*P == ' ') || (*P == '\t')) {
++    P++;
++  }
++  if (*P == '\0') {
++    UniXNULog ("nextboot: empty target; entry not overridden");
++    return;
++  }
++  for (I = 0; I < Config->EntryCount; I++) {
++    if ((Config->Entries[I].Id != NULL) && (AsciiStrCmp (P, Config->Entries[I].Id) == 0)) {
++      Config->DefaultIndex = I;
++      Config->Timeout      = 0;
++      UniXNULog ("nextboot: '%s' selects entry %u, timeout 0", P, (UINT32)I);
++      return;
++    }
++  }
++  UniXNULog ("nextboot: no entry matches '%s'", P);
++}
++
++//
++// UniXNU-piano Stage-2 #3.5: consume a UEFI-consumed bit3 one-shot (ONCE_LINUX 0xA8 / ONCE_FASTBOOT 0xA9) that the
++// pre-UEFI selector passed through. Hooked here (TryVolume, after the config is applied) -- not in UniXNURun/Main.c --
++// because the no-touch 0004 neon-ui patch rewrites Main.c; this region applies cleanly after it. 0xA9 -> ABL fastboot;
++// 0xA8 -> first linux entry, timeout 0. Erase/read-back failure -> stay in the menu (never auto-reset, no loop).
++//
++STATIC
++VOID
++ConsumePianoBootFlag (
++  IN UNIXNU_CONFIG  *Config
++  )
++{
++  UINT8   Pending;
++  EFI_STATUS  Status;
++  UINTN   I;
++
++  Status = PianoBootFlagConsumePending (&Pending);
++  if (Status == EFI_SUCCESS) {
++    if (Pending == (UINT8)(PIANO_BOOTFLAG_MAGIC | PIANO_BOOTFLAG_ONCE_FASTBOOT)) {
++      UniXNULog ("bootflag: 0xA9 ONCE_FASTBOOT consumed; entering ABL fastboot");
++      PianoBootFlagFastboot ();
++    } else if (Pending == (UINT8)(PIANO_BOOTFLAG_MAGIC | PIANO_BOOTFLAG_ONCE_LINUX)) {
++      for (I = 0; I < Config->EntryCount; I++) {
++        if (Config->Entries[I].Type == UniXNUEntryLinux) {
++          Config->DefaultIndex = I;
++          Config->Timeout      = 0;
++          UniXNULog ("bootflag: 0xA8 ONCE_LINUX consumed; booting linux entry %u, timeout 0", (UINT32)I);
++          break;
++        }
++      }
++    }
++  } else if (Status == EFI_DEVICE_ERROR) {
++    UniXNULog ("bootflag: 0x7149 erase/read-back failed; staying in the menu (no auto-boot)");
++  }
++}
++
+ STATIC
+ BOOLEAN
+ TryVolume (
+@@ -1575,6 +1704,8 @@ TryVolume (
+   LogVolume (Volume);
+   ApplyRoot (Config, Root);
+   TomlFree (Root);
++  ConsumeNextBootFile (Config);
++  ConsumePianoBootFlag (Config);
+   return TRUE;
+ }
+ 
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Inject.c b/package/UniXNUPkg/Library/UniXNULib/Inject.c
+old mode 100644
+new mode 100755
+index 08f07b8..59e059c
+--- a/package/UniXNUPkg/Library/UniXNULib/Inject.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Inject.c
+@@ -339,6 +339,113 @@ UniXNUApplyDtPatches (
+   return (Failed == 0) ? EFI_SUCCESS : EFI_PROTOCOL_ERROR;
+ }
+ 
++//
++// UniXNU-piano v6 (agy review): the property block FdtGetPropertyByOffset
++// returns -- tag, value length, the big-endian string-block offset of the
++// property name, then the value bytes. Same layout onepluspad's
++// LinuxFdtTransplant.h relies on against this FdtLib family.
++//
++typedef struct {
++  UINT32  Tag;
++  UINT32  Len;
++  UINT32  NameOff;
++  CHAR8   Data[];
++} UNIXNU_FDT_PROP;
++
++STATIC
++BOOLEAN
++UniXNUNameHasPrefix (
++  IN CONST CHAR8  *Name,
++  IN CONST CHAR8  *Prefix
++  )
++{
++  UINTN  I;
++
++  for (I = 0; Prefix[I] != '\0'; I++) {
++    if (Name[I] != Prefix[I]) {
++      return FALSE;
++    }
++  }
++
++  return TRUE;
++}
++
++//
++// A DTB exported from a running system -- or a downstream AblFdt derivative --
++// carries the boot-time leftovers of the boot that exported it under /chosen:
++// the linux,uefi-* family (system-table / memory-map handoff) and
++// linux,initrd-* (initrd range). The mainline EFI stub and kernel rebuild
++// /chosen for the boot at hand (the command line arrives through LoadOptions;
++// nothing is hand-written into /chosen here), so stale handoff properties can
++// only contradict it: they are deleted before the table is published.
++//
++STATIC
++BOOLEAN
++UniXNUChosenIsStale (
++  IN CONST CHAR8  *Name
++  )
++{
++  return UniXNUNameHasPrefix (Name, "linux,uefi-") || UniXNUNameHasPrefix (Name, "linux,initrd-");
++}
++
++//
++// Delete the stale /chosen families; returns how many properties were removed.
++// FdtDelProp rebuilds the node's property list, so the walk restarts from the
++// first property after every hit (/chosen holds a handful of properties; the
++// restart is O(n^2) at n < 30, i.e. free).
++//
++STATIC
++UINTN
++UniXNUCleanChosen (
++  IN OUT VOID  *Fdt
++  )
++{
++  CONST UNIXNU_FDT_PROP  *Prop;
++  CONST CHAR8             *Name;
++  INT32                    Node;
++  INT32                    Offset;
++  INT32                    ValueLen;
++  INT32                    Deleted;
++  BOOLEAN                  Restart;
++  UINTN                    Removed;
++
++  Removed = 0;
++  Node = FdtPathOffset (Fdt, "/chosen");
++  if (Node < 0) {
++    return 0;   // no /chosen node: nothing to clean
++  }
++
++  do {
++    Restart = FALSE;
++    Offset  = FdtFirstPropertyOffset (Fdt, Node);
++    while (Offset >= 0) {
++      ValueLen = 0;
++      Prop = (CONST UNIXNU_FDT_PROP *)FdtGetPropertyByOffset (Fdt, Offset, &ValueLen);
++      if ((Prop == NULL) || (ValueLen < 0)) {
++        UniXNULog ("dt: /chosen walk aborted at property offset %d", Offset);
++        break;
++      }
++
++      Name = FdtGetString (Fdt, (INT32)Fdt32ToCpu (Prop->NameOff), NULL);
++      if ((Name != NULL) && UniXNUChosenIsStale (Name)) {
++        Deleted = FdtDelProp (Fdt, Node, Name);
++        if (Deleted != 0) {
++          UniXNULog ("dt: /chosen: cannot delete %a: %a", Name, FdtStrerror (Deleted));
++        } else {
++          Removed++;
++        }
++
++        Restart = TRUE;
++        break;
++      }
++
++      Offset = FdtNextPropertyOffset (Fdt, Offset);
++    }
++  } while (Restart);
++
++  return Removed;
++}
++
+ EFI_STATUS
+ UniXNUPrepareDeviceTree (
+   IN  UNIXNU_CONFIG  *Config,
+@@ -355,6 +462,7 @@ UniXNUPrepareDeviceTree (
+   UINTN                 Index;
+   EFI_PHYSICAL_ADDRESS  Address;
+   VOID                  *Tree;
++  UINTN                 Removed;
+ 
+   if (Entry->Dtb == NULL) {
+     return EFI_SUCCESS;
+@@ -423,6 +531,18 @@ UniXNUPrepareDeviceTree (
+     //
+     UniXNUApplyDtPatches (Tree, Config->Patches, Config->PatchCount);
+     UniXNUApplyDtPatches (Tree, Entry->Patches, Entry->PatchCount);
++    //
++    // UniXNU-piano v6 (agy review): purge the previous boot's /chosen handoff
++    // leftovers (linux,uefi-* / linux,initrd-*) before publishing the table.
++    //
++    Removed = UniXNUCleanChosen (Tree);
++    if (Removed > 0) {
++      UniXNULog (
++        "dt: /chosen cleanup: %u stale linux,uefi-*/linux,initrd-* propertie(s) removed",
++        (UINT32)Removed
++        );
++    }
++
+     FdtPack (Tree);
+     Status = gBS->InstallConfigurationTable (&gFdtTableGuid, Tree);
+   }
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Internal.h b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+old mode 100644
+new mode 100755
+index 7894621..040ed49
+--- a/package/UniXNUPkg/Library/UniXNULib/Internal.h
++++ b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+@@ -47,12 +47,29 @@ UniXNULogInit (
+   VOID
+   );
+ 
++VOID
++UniXNUSetSplashActive (
++  IN BOOLEAN  Active
++  );
++
+ // UniXNU-piano: PianoBootFlag.c
+ EFI_STATUS
+ PianoBootFlagAction (
+   IN INT32  Request
+   );
+ 
++// UniXNU-piano Stage-2 #3.7: PianoBootFlag.c
++EFI_STATUS
++PianoBootFlagFastboot (
++  VOID
++  );
++
++// UniXNU-piano Stage-2 #3.5: PianoBootFlag.c
++EFI_STATUS
++PianoBootFlagConsumePending (
++  OUT UINT8  *OutOnceTarget
++  );
++
+ VOID
+ EFIAPI
+ UniXNULog (
+@@ -212,7 +229,8 @@ typedef enum {
+   UniXNUActionTools,
+   UniXNUActionAndroid,          ///< UniXNU-piano: boot flag once Android, restart
+   UniXNUActionAndroidDefault,   ///< UniXNU-piano: boot flag default Android, restart
+-  UniXNUActionMacosDefault      ///< UniXNU-piano: boot flag default macOS, restart
++  UniXNUActionMacosDefault,     ///< UniXNU-piano: boot flag default macOS, restart
++  UniXNUActionFastboot          ///< UniXNU-piano Stage-2 #3.7: software entry into ABL fastboot (SDAM 0x48 + cold reset)
+ } UNIXNU_ACTION;
+ 
+ typedef struct {
+@@ -274,6 +292,9 @@ typedef struct {
+   CHAR16         *Title;
+   UINTN          Scale;            ///< 0 = automatic.
+   BOOLEAN        ShowLogo;
++  CHAR16         *LogoBmp;         ///< Optional BMP logo path relative to EFI/UniXNU.
++  BOOLEAN        BootSplash;       ///< Show centered splash on black while booting.
++  UINTN          SplashHoldMs;     ///< UniXNU-piano: [ui] splash_hold_ms; hold the splash this long (ms) before booting the payload.
+   UNIXNU_LAYOUT      Layout;
+   UINTN          PortraitBelow;    ///< Auto threshold, width/height in thousandths.
+   //
+@@ -514,6 +535,9 @@ typedef struct {
+   UINT32                          Height;
+   UINTN                           Scale;
+   BOOLEAN                         Portrait;         ///< Column layout for a tall panel.
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL   *CustomLogo;      ///< UniXNU-piano: decoded [ui] logo_bmp.
++  UINTN                           CustomLogoWidth;
++  UINTN                           CustomLogoHeight;
+   UINTN                           Margin;           ///< Portrait side margin.
+   UINTN                           CardHeight;       ///< Portrait entry card height.
+   UINTN                           StatusLines;      ///< Portrait status lines in use.
+@@ -571,6 +595,12 @@ UniXNUUiDrawStatus (
+   IN CONST CHAR16  *Text
+   );
+ 
++VOID
++UniXNUUiDrawBootSplash (
++  IN OUT UNIXNU_UI      *Ui,
++  IN CONST UNIXNU_CONFIG  *Config
++  );
++
+ VOID
+ UniXNULogoRender (
+   OUT EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Buffer,
+@@ -578,6 +608,27 @@ UniXNULogoRender (
+   IN  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  Background
+   );
+ 
++EFI_STATUS
++UniXNULogoDecodeBmp (
++  IN  CONST UINT8                    *Data,
++  IN  UINTN                          Size,
++  OUT EFI_GRAPHICS_OUTPUT_BLT_PIXEL  **Pixels,
++  OUT UINTN                          *Width,
++  OUT UINTN                          *Height
++  );
++
++VOID
++UniXNULogoBlitScaled (
++  IN EFI_GRAPHICS_OUTPUT_PROTOCOL         *Gop,
++  IN CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Source,
++  IN UINTN                                SrcWidth,
++  IN UINTN                                SrcHeight,
++  IN UINTN                                DstX,
++  IN UINTN                                DstY,
++  IN UINTN                                DstWidth,
++  IN UINTN                                DstHeight
++  );
++
+ // ---------------------------------------------------------------------------
+ // Menu (Menu.c)
+ // ---------------------------------------------------------------------------
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Logo.c b/package/UniXNUPkg/Library/UniXNULib/Logo.c
+index 9aa0546..7172b62 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Logo.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Logo.c
+@@ -180,3 +180,186 @@ UniXNULogoRender (
+ 
+   FreePool (Mask);
+ }
++
++#define BMP_MAX_DIM  4096U
++
++EFI_STATUS
++UniXNULogoDecodeBmp (
++  IN  CONST UINT8                    *Data,
++  IN  UINTN                          Size,
++  OUT EFI_GRAPHICS_OUTPUT_BLT_PIXEL  **Pixels,
++  OUT UINTN                          *Width,
++  OUT UINTN                          *Height
++  )
++{
++  UINT32                         PixelOffset;
++  UINT32                         DibSize;
++  INT32                          RawW;
++  INT32                          RawH;
++  UINT16                         Planes;
++  UINT16                         Bpp;
++  UINT32                         Compression;
++  BOOLEAN                        TopDown;
++  UINTN                          W;
++  UINTN                          H;
++  UINTN                          BppBytes;
++  UINTN                          Stride;
++  UINT64                         TotalBytes;
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Out;
++  UINTN                          Y;
++  UINTN                          X;
++  UINTN                          SrcRow;
++  CONST UINT8                    *RowPtr;
++
++  if ((Data == NULL) || (Pixels == NULL) || (Width == NULL) || (Height == NULL) || (Size < 54)) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  if ((Data[0] != 'B') || (Data[1] != 'M')) {
++    return EFI_UNSUPPORTED;
++  }
++
++  PixelOffset = ReadUnaligned32 ((CONST UINT32 *)(CONST VOID *)(Data + 10));
++  DibSize     = ReadUnaligned32 ((CONST UINT32 *)(CONST VOID *)(Data + 14));
++  if ((DibSize < 40U) || ((UINT64)14U + DibSize > Size) || (PixelOffset > Size)) {
++    return EFI_UNSUPPORTED;
++  }
++
++  RawW        = (INT32)ReadUnaligned32 ((CONST UINT32 *)(CONST VOID *)(Data + 18));
++  RawH        = (INT32)ReadUnaligned32 ((CONST UINT32 *)(CONST VOID *)(Data + 22));
++  Planes      = ReadUnaligned16 ((CONST UINT16 *)(CONST VOID *)(Data + 26));
++  Bpp         = ReadUnaligned16 ((CONST UINT16 *)(CONST VOID *)(Data + 28));
++  Compression = ReadUnaligned32 ((CONST UINT32 *)(CONST VOID *)(Data + 30));
++
++  if ((Planes != 1U) || (Compression != 0U) || ((Bpp != 24U) && (Bpp != 32U)) || (RawW <= 0) || (RawH == 0)) {
++    return EFI_UNSUPPORTED;
++  }
++
++  TopDown = (RawH < 0);
++  W       = (UINTN)RawW;
++  H       = (UINTN)(TopDown ? -(INT64)RawH : (INT64)RawH);
++  if ((W > BMP_MAX_DIM) || (H > BMP_MAX_DIM)) {
++    return EFI_UNSUPPORTED;
++  }
++
++  BppBytes   = (UINTN)(Bpp / 8U);
++  Stride     = ((W * BppBytes) + 3U) & ~(UINTN)3U;
++  TotalBytes = (UINT64)Stride * (UINT64)H;
++  if (TotalBytes > (UINT64)Size - (UINT64)PixelOffset) {
++    return EFI_BAD_BUFFER_SIZE;
++  }
++
++  Out = AllocatePool (W * H * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL));
++  if (Out == NULL) {
++    return EFI_OUT_OF_RESOURCES;
++  }
++
++  for (Y = 0; Y < H; Y++) {
++    SrcRow = TopDown ? Y : (H - 1U - Y);
++    RowPtr = Data + PixelOffset + SrcRow * Stride;
++    for (X = 0; X < W; X++) {
++      EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Px = &Out[Y * W + X];
++      Px->Blue     = RowPtr[X * BppBytes + 0U];
++      Px->Green    = RowPtr[X * BppBytes + 1U];
++      Px->Red      = RowPtr[X * BppBytes + 2U];
++      Px->Reserved = 0U;
++    }
++  }
++
++  *Pixels = Out;
++  *Width  = W;
++  *Height = H;
++  return EFI_SUCCESS;
++}
++
++VOID
++UniXNULogoBlitScaled (
++  IN EFI_GRAPHICS_OUTPUT_PROTOCOL         *Gop,
++  IN CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Source,
++  IN UINTN                                SrcWidth,
++  IN UINTN                                SrcHeight,
++  IN UINTN                                DstX,
++  IN UINTN                                DstY,
++  IN UINTN                                DstWidth,
++  IN UINTN                                DstHeight
++  )
++{
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Scaled;
++  UINTN                          Dy;
++  UINTN                          Dx;
++  UINT64                         SyFp;
++  UINT64                         SxFp;
++  UINTN                          Y0;
++  UINTN                          Y1;
++  UINTN                          X0;
++  UINTN                          X1;
++  UINT64                         Fy;
++  UINT64                         Fx;
++  UINT64                         W00;
++  UINT64                         W10;
++  UINT64                         W01;
++  UINT64                         W11;
++  CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *P00;
++  CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *P10;
++  CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *P01;
++  CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *P11;
++
++  if ((Gop == NULL) || (Source == NULL) || (SrcWidth == 0) || (SrcHeight == 0) || (DstWidth == 0) || (DstHeight == 0)) {
++    return;
++  }
++
++  if ((DstWidth == SrcWidth) && (DstHeight == SrcHeight)) {
++    Gop->Blt (
++      Gop,
++      (EFI_GRAPHICS_OUTPUT_BLT_PIXEL *)(UINTN)Source,
++      EfiBltBufferToVideo,
++      0,
++      0,
++      DstX,
++      DstY,
++      DstWidth,
++      DstHeight,
++      0
++      );
++    return;
++  }
++
++  Scaled = AllocatePool (DstWidth * DstHeight * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL));
++  if (Scaled == NULL) {
++    return;
++  }
++
++  for (Dy = 0; Dy < DstHeight; Dy++) {
++    SyFp = (DstHeight > 1U) ? DivU64x32 (((UINT64)Dy * (UINT64)(SrcHeight - 1U)) << 8, (UINT32)(DstHeight - 1U)) : 0ULL;
++    Y0   = (UINTN)(SyFp >> 8);
++    Fy   = SyFp & 0xFFULL;
++    Y1   = (Y0 + 1U < SrcHeight) ? (Y0 + 1U) : Y0;
++
++    for (Dx = 0; Dx < DstWidth; Dx++) {
++      EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Dst = &Scaled[Dy * DstWidth + Dx];
++
++      SxFp = (DstWidth > 1U) ? DivU64x32 (((UINT64)Dx * (UINT64)(SrcWidth - 1U)) << 8, (UINT32)(DstWidth - 1U)) : 0ULL;
++      X0   = (UINTN)(SxFp >> 8);
++      Fx   = SxFp & 0xFFULL;
++      X1   = (X0 + 1U < SrcWidth) ? (X0 + 1U) : X0;
++
++      W00 = (256ULL - Fx) * (256ULL - Fy);
++      W10 = Fx * (256ULL - Fy);
++      W01 = (256ULL - Fx) * Fy;
++      W11 = Fx * Fy;
++
++      P00 = &Source[Y0 * SrcWidth + X0];
++      P10 = &Source[Y0 * SrcWidth + X1];
++      P01 = &Source[Y1 * SrcWidth + X0];
++      P11 = &Source[Y1 * SrcWidth + X1];
++
++      Dst->Blue     = (UINT8)((P00->Blue * W00 + P10->Blue * W10 + P01->Blue * W01 + P11->Blue * W11 + 32768ULL) >> 16);
++      Dst->Green    = (UINT8)((P00->Green * W00 + P10->Green * W10 + P01->Green * W01 + P11->Green * W11 + 32768ULL) >> 16);
++      Dst->Red      = (UINT8)((P00->Red * W00 + P10->Red * W10 + P01->Red * W01 + P11->Red * W11 + 32768ULL) >> 16);
++      Dst->Reserved = 0U;
++    }
++  }
++
++  Gop->Blt (Gop, Scaled, EfiBltBufferToVideo, 0, 0, DstX, DstY, DstWidth, DstHeight, 0);
++  FreePool (Scaled);
++}
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Main.c b/package/UniXNUPkg/Library/UniXNULib/Main.c
+old mode 100644
+new mode 100755
+index c54a57a..83ea91b
+--- a/package/UniXNUPkg/Library/UniXNULib/Main.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Main.c
+@@ -10,6 +10,261 @@
+ #include <Protocol/SerialIo.h>
+ 
+ STATIC EFI_SERIAL_IO_PROTOCOL  *mSerial;
++STATIC BOOLEAN                 mSplashActive = FALSE;
++
++//
++// UniXNU-piano v6: the ESP file log. The pad has no serial port, so the DEBUG() and
++// serial output below are a blind instrument on real hardware: every UniXNULog line
++// also lands in \EFI\UniXNU\unixnu.log (next to unixnu.toml), each line prefixed with
++// a millisecond stamp from the generic timer (CNTPCT_EL0 / CNTFRQ_EL0 -- monotonic
++// from power-on through UEFI, the counter the agy v5 plan's T0/T1 ledger reads).
++// The file is rebuilt fresh when it opens (delete-then-create, the pattern the v5
++// keyboard driver's kbd-debug.log uses on this same FAT volume) and every line is
++// Flushed, so a crash or a fastboot cycle still leaves the trail. Lines logged before
++// the ESP is reachable wait in a small RAM ring and are written when the log opens.
++// The file log is written unconditionally: mSplashActive suppresses DEBUG() and serial
++// output only (the splash must not be disturbed) -- it must never swallow the log,
++// because the Linux entry boots with the splash still active and its whole BootEntry
++// would otherwise be invisible.
++//
++#define UNIXNU_LOG_FILE         L"\\EFI\\UniXNU\\unixnu.log"
++#define UNIXNU_LOG_RING         8             ///< Lines buffered before the ESP is reachable.
++#define UNIXNU_LOG_LINE_MAX     288           ///< "[+nnnnnms] " + a UniXNULog line (256 B) + slack.
++#define UNIXNU_LOG_MAX_BYTES    (64 * 1024)   ///< Session write cap; the file stops growing beyond it.
++
++STATIC EFI_FILE_PROTOCOL  *mLogFile;
++STATIC UINTN               mLogPos;     ///< Current file offset (kept in step with the file).
++STATIC UINTN               mLogBytes;   ///< Bytes in the file (session cap bookkeeping).
++STATIC BOOLEAN             mLogDead;    ///< An I/O failed once: stop writing (the keyboard driver's "disabled" state).
++STATIC CHAR8               mLogRing[UNIXNU_LOG_RING][UNIXNU_LOG_LINE_MAX];
++STATIC UINTN               mLogRingN;
++STATIC UINT64              mLogT0;      ///< CNTPCT_EL0 at UniXNULogInit: the [+ms] origin.
++STATIC UINT64              mLogFreq;    ///< CNTFRQ_EL0.
++
++#if defined (__aarch64__)
++STATIC
++UINT64
++UniXNULogCounter (
++  VOID
++  )
++{
++  UINT64  Count;
++
++  __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (Count));
++  return Count;
++}
++
++STATIC
++UINT64
++UniXNULogCounterFreq (
++  VOID
++  )
++{
++  UINT64  Freq;
++
++  __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (Freq));
++  return Freq;
++}
++#else
++#define UniXNULogCounter()        0ULL
++#define UniXNULogCounterFreq()    0ULL
++#endif
++
++//
++// "[+nnnnnms] " from the generic timer; "[+------] " when no counter is available.
++//
++STATIC
++UINTN
++UniXNULogStamp (
++  OUT CHAR8  *Buffer,
++  IN  UINTN   BufferSize
++  )
++{
++  UINT64  Now;
++  UINT64  Ms;
++  UINT32  Ms32;
++
++  if (mLogFreq == 0) {
++    return AsciiSPrint (Buffer, BufferSize, "[+------] ");
++  }
++
++  Now  = UniXNULogCounter ();
++  Ms   = ((Now >= mLogT0) ? (Now - mLogT0) : 0) * 1000ULL / mLogFreq;
++  Ms32 = (Ms > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (UINT32)Ms;
++  return AsciiSPrint (Buffer, BufferSize, "[+%6ums] ", Ms32);
++}
++
++STATIC
++VOID
++UniXNULogFileWriteRaw (
++  IN CONST CHAR8  *Text
++  )
++{
++  UINTN  Len;
++  UINTN  W;
++
++  if (mLogDead || (mLogFile == NULL)) {
++    return;
++  }
++
++  Len = AsciiStrLen (Text);
++  if ((Len == 0) || ((mLogBytes + Len) > UNIXNU_LOG_MAX_BYTES)) {
++    //
++    // Empty line, or the session cap is reached: the file keeps what it has.
++    //
++    mLogDead = TRUE;
++    return;
++  }
++
++  if (EFI_ERROR (mLogFile->SetPosition (mLogFile, (UINT64)mLogPos))) {
++    mLogDead = TRUE;
++    return;
++  }
++
++  W = Len;
++  if (EFI_ERROR (mLogFile->Write (mLogFile, &W, (VOID *)Text))) {
++    mLogDead = TRUE;
++    return;
++  }
++
++  (VOID)mLogFile->Flush (mLogFile);   // the whole point: the trail survives a crash or a fastboot cycle
++  mLogPos   += Len;
++  mLogBytes += Len;
++}
++
++STATIC
++VOID
++UniXNULogFileOpen (
++  VOID
++  )
++{
++  EFI_STATUS                       Status;
++  EFI_HANDLE                       *Handles;
++  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs;
++  EFI_FILE_PROTOCOL                *Root;
++  EFI_FILE_PROTOCOL                *File;
++  UINTN                            Count;
++  UINTN                            Index;
++  UINTN                            Pass;
++  UINTN                            I;
++  CHAR8                            Line[96];
++  UINTN                            Len;
++
++  if ((mLogFile != NULL) || mLogDead) {
++    return;
++  }
++
++  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &Count, &Handles);
++  if (EFI_ERROR (Status) || (Handles == NULL)) {
++    //
++    // No file system yet (storage not connected): retry on the next log line.
++    //
++    return;
++  }
++
++  //
++  // Pass 0: the volumes that carry unixnu.toml -- TryVolume (Config.c) only succeeds
++  // where the toml reads, so the log lands next to the config it describes. Pass 1:
++  // any other volume that accepts the file (built-in fallback config, fastboot-boot
++  // ram payloads).
++  //
++  for (Pass = 0; (Pass < 2) && (mLogFile == NULL); Pass++) {
++    for (Index = 0; (Index < Count) && (mLogFile == NULL); Index++) {
++      if ((Pass == 0) && !UniXNUFileExists (Handles[Index], (CONST CHAR16 *)PcdGetPtr (PcdUniXNUConfigPath))) {
++        continue;
++      }
++
++      if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs))) {
++        continue;
++      }
++
++      if (EFI_ERROR (Fs->OpenVolume (Fs, &Root))) {
++        continue;
++      }
++
++      //
++      // Rebuild: delete a stale log from a previous run, then create fresh. Delete()
++      // closes the handle; never Close() it again (ConsumeNextBootFile, Config.c).
++      //
++      Status = Root->Open (Root, &File, UNIXNU_LOG_FILE, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
++      if (!EFI_ERROR (Status)) {
++        (VOID)File->Delete (File);
++        File = NULL;
++      }
++
++      Status = Root->Open (Root, &File, UNIXNU_LOG_FILE, EFI_FILE_MODE_CREATE | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_READ, 0);
++      if (EFI_ERROR (Status)) {
++        Root->Close (Root);
++        continue;
++      }
++
++      mLogFile  = File;
++      mLogPos   = 0;
++      mLogBytes = 0;
++      Root->Close (Root);
++    }
++  }
++
++  FreePool (Handles);
++
++  if (mLogFile != NULL) {
++    //
++    // Announce the log, then drain the lines that waited in the RAM ring.
++    //
++    Len = UniXNULogStamp (Line, sizeof (Line));
++    AsciiStrCatS (Line + Len, sizeof (Line) - Len, "log: \\EFI\\UniXNU\\unixnu.log active (fresh, cap 65536 B)");
++    UniXNULogFileWriteRaw (Line);
++    for (I = 0; I < mLogRingN; I++) {
++      UniXNULogFileWriteRaw (mLogRing[I]);
++    }
++
++    mLogRingN = 0;
++  }
++}
++
++STATIC
++VOID
++UniXNULogFileWrite (
++  IN CONST CHAR8  *Line
++  )
++{
++  CHAR8   Stamped[UNIXNU_LOG_LINE_MAX];
++  UINTN   Len;
++
++  if (mLogDead) {
++    return;
++  }
++
++  if (mLogFile == NULL) {
++    UniXNULogFileOpen ();
++    if (mLogFile == NULL) {
++      //
++      // The ESP is not reachable yet: keep the stamped line in the ring; it is
++      // written when the log opens.
++      //
++      if (mLogRingN < UNIXNU_LOG_RING) {
++        Len = UniXNULogStamp (Stamped, sizeof (Stamped));
++        AsciiStrCatS (Stamped + Len, UNIXNU_LOG_LINE_MAX - Len, Line);
++        AsciiStrCpyS (mLogRing[mLogRingN], UNIXNU_LOG_LINE_MAX, Stamped);
++        mLogRingN++;
++      }
++
++      return;
++    }
++  }
++
++  Len = UniXNULogStamp (Stamped, sizeof (Stamped));
++  AsciiStrCatS (Stamped + Len, UNIXNU_LOG_LINE_MAX - Len, Line);
++  UniXNULogFileWriteRaw (Stamped);
++}
++
++VOID
++UniXNUSetSplashActive (
++  IN BOOLEAN  Active
++  )
++{
++  mSplashActive = Active;
++}
+ 
+ VOID
+ UniXNULogInit (
+@@ -19,6 +274,14 @@ UniXNULogInit (
+   if (EFI_ERROR (gBS->LocateProtocol (&gEfiSerialIoProtocolGuid, NULL, (VOID **)&mSerial))) {
+     mSerial = NULL;
+   }
++
++  //
++  // UniXNU-piano v6: the [+ms] origin. CNTPCT_EL0 is the physical generic counter:
++  // monotonic from power-on, never reset by UEFI, and the same counter the agy v5
++  // plan's T0/T1 ledger reads later.
++  //
++  mLogT0   = UniXNULogCounter ();
++  mLogFreq = UniXNULogCounterFreq ();
+ }
+ 
+ VOID
+@@ -39,7 +302,18 @@ UniXNULog (
+   VA_END (Args);
+   AsciiStrCatS (Line, sizeof (Line), "\r\n");
+ 
+-  DEBUG ((PcdGet32 (PcdUniXNUDebugLevel), "%a", Line));
++  //
++  // UniXNU-piano v6: the ESP file log gets the line unconditionally -- mSplashActive
++  // suppresses DEBUG()/serial only (the splash must not be disturbed); it must never
++  // swallow the log, because the Linux entry boots with the splash still active and
++  // its whole BootEntry would otherwise be invisible. The file write goes first so
++  // the stamp reflects the moment of the event, not the (slower) serial output.
++  //
++  UniXNULogFileWrite (Line);
++
++  if (!mSplashActive) {
++    DEBUG ((PcdGet32 (PcdUniXNUDebugLevel), "%a", Line));
++  }
+   if (mSerial != NULL) {
+     Size = AsciiStrLen (Line);
+     mSerial->Write (mSerial, &Size, Line);
+@@ -84,6 +358,8 @@ UniXNURun (
+   //
+   UniXNUConnectAll ();
+ 
++  UniXNULog ("boot: controllers connected");
++
+   UniXNUConfigLoad (ImageHandle, &Config);
+   UniXNULog (
+     "config: %u entries, %u drivers, %u dt patches, %u acpi tables, %u slices, %u kits loaded, %u skipped",
+@@ -154,7 +430,21 @@ UniXNURun (
+       continue;
+     }
+ 
++    if (Entry->Type != UniXNUEntryAction) {
++      UniXNUUiDrawBootSplash (&Ui, &Config);
++      if (Config.BootSplash && (Config.SplashHoldMs > 0)) {
++        //
++        // UniXNU-piano v5: hold the splash on screen until the payload's own
++        // boot screen (the Apple logo) takes over the display. Configurable
++        // with [ui] splash_hold_ms (milliseconds; default 2500, 0 = off).
++        //
++        UniXNULog ("ui: splash hold %u ms", (UINT32)Config.SplashHoldMs);
++        gBS->Stall (Config.SplashHoldMs * 1000);
++      }
++    }
++
+     Status = UniXNUBootEntry (ImageHandle, &Config, &BootCopy);
++    UniXNUSetSplashActive (FALSE);
+     if ((Entry->Type == UniXNUEntryAction) && (Entry->Action == UniXNUActionExit)) {
+       return EFI_SUCCESS;
+     }
+diff --git a/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.c b/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.c
+old mode 100644
+new mode 100755
+index 811e001..c7c3bed
+--- a/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.c
++++ b/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.c
+@@ -19,6 +19,30 @@
+ STATIC UINT32 Rd (UINTN A) { return *(volatile UINT32 *)A; }
+ STATIC VOID Wr (UINTN A, UINT32 V) { *(volatile UINT32 *)A = V; __asm__ volatile ("dsb sy" ::: "memory"); }
+ 
++#if defined (__aarch64__)
++//
++// UniXNU-piano v6 (issue 1): bare PSCI SYSTEM_RESET -- the selector's proven convention
++// (selector.c restart_bootloader: x0 = 0x84000009, smc #0, real-hardware verified from
++// EL1). The 32-bit function id does not fit in one MOV, so MOVZ + MOVK build it
++// (0x0009 | 0x8400 << 16 = 0x84000009).
++//
++STATIC
++VOID
++PianoPsciSystemReset (
++  VOID
++  )
++{
++  __asm__ volatile (
++    "movz w0, #0x0009\n"
++    "movk w0, #0x8400, lsl #16\n"
++    "smc  #0\n"
++    ::: "x0", "x1", "x2", "x3", "memory"
++    );
++}
++#else
++#define PianoPsciSystemReset()  ((VOID)0)
++#endif
++
+ STATIC
+ INTN
+ Poll (
+@@ -47,17 +71,27 @@ FindSdam (
+   OUT BOOLEAN  *Ee0
+   )
+ {
+-  UINT32  N, I, Map;
++  UINT32  Core, N, I, Map;
+   INTN    Apid = -1;
+ 
+   *Ee0 = FALSE;
+-  if ((Rd (SPMI_CORE) >> 28) != 7) {
++  Core = Rd (SPMI_CORE);
++  if ((Core >> 28) != 7) {
++    //
++    // UniXNU-piano v6 (agy review): log the guard's specific cause instead of a
++    // bare failure code -- the SPMI arbiter identification word does not carry
++    // version 7.
++    //
++    UniXNULog ("bootflag: SPMI arbiter not v7 (core 0x%08x)", Core);
+     return -1;
+   }
++
+   N = Rd (SPMI_CORE + 4) & 0x7FF;
+   if ((N == 0) || (N > 1024)) {
++    UniXNULog ("bootflag: SPMI channel count implausible (%u)", N);
+     return -1;
+   }
++
+   for (I = 0; I < N; I++) {
+     Map = Rd (SPMI_CORE + 0x2000 + 4 * I);
+     if ((Map == 0) || (((Map >> 8) & 0xFFF) != PIANO_BOOTFLAG_PPID)) {
+@@ -68,6 +102,11 @@ FindSdam (
+       *Ee0 = (Rd (SPMI_CNFG + 4 * I) & 7) == 0;
+     }
+   }
++
++  if (Apid < 0) {
++    UniXNULog ("bootflag: no SPMI channel maps PPID 0x071 (%u channels scanned)", N);
++  }
++
+   return Apid;
+ }
+ 
+@@ -75,6 +114,7 @@ STATIC
+ INTN
+ Read8 (
+   IN  INTN   Apid,
++  IN  UINT8  Offset,
+   OUT UINT8  *Val
+   )
+ {
+@@ -82,7 +122,7 @@ Read8 (
+   UINTN  T;
+ 
+   for (T = 0; T < 5; T++) {
+-    Wr (Ch, 1U << 27 | (UINT32)PIANO_BOOTFLAG_OFFSET << 4);
++    Wr (Ch, 1U << 27 | (UINT32)Offset << 4);
+     if (Poll (Ch) == 0) {
+       *Val = (UINT8)Rd (Ch + 0x18);
+       return 0;
+@@ -96,18 +136,20 @@ STATIC
+ INTN
+ Write8 (
+   IN INTN   Apid,
++  IN UINT8  Offset,
+   IN UINT8  Val
+   )
+ {
+   UINTN  Ch = SPMI_CHNL + 0x1000 * (UINTN)Apid;
+ 
+   Wr (Ch + 0x10, Val);
+-  Wr (Ch, 0U << 27 | (UINT32)PIANO_BOOTFLAG_OFFSET << 4);
++  Wr (Ch, 0U << 27 | (UINT32)Offset << 4);
+   return Poll (Ch);
+ }
+ 
+ /**
+-  Apply a bootflag.h request and restart. Returns only when the flag could not be set (the caller stays in the menu).
++  Apply a bootflag.h request and restart. Returns only when the flag could not be set (the caller stays in the menu);
++  after a successful write it never returns (ResetSystem, or the v6 PSCI fallback, or a hold).
+ **/
+ EFI_STATUS
+ PianoBootFlagAction (
+@@ -116,14 +158,40 @@ PianoBootFlagAction (
+ {
+   BOOLEAN   Ee0;
+   INTN      Apid;
++  INTN      WrResult;
++  INTN      RdResult;
+   UINT8     Old = 0, Back = 0;
+   unsigned  New = 0;
+ 
++  UniXNULog ("android: request %d", (INT32)Request);
+   Apid = FindSdam (&Ee0);
+-  if ((Apid < 0) || (Read8 (Apid, &Old) != 0)) {
+-    UniXNULog ("android: cell 0x7149 unreadable (APID %d)", (INT32)Apid);
++  if (Apid < 0) {
++    //
++    // FindSdam logged the specific cause above (arbiter version / channel count /
++    // no PPID 0x071 match).
++    //
++    UniXNULog ("android: SDAM cell for PPID 0x071 not found");
++    return EFI_DEVICE_ERROR;
++  }
++
++  if (Read8 (Apid, PIANO_BOOTFLAG_OFFSET, &Old) != 0) {
++    UniXNULog ("android: cell 0x7149 read failed on APID %d (SPMI transfer error)", (INT32)Apid);
+     return EFI_DEVICE_ERROR;
+   }
++
++  UniXNULog ("android: SDAM APID %d (EE 0: %a), cell 0x7149 = 0x%02x", (INT32)Apid, Ee0 ? "yes" : "no", Old);
++  if (Old == 0) {
++    //
++    // UniXNU-piano v6 (issue 1): 0x00 is the surveyed baseline and piano_bootflag_ours()
++    // accepts it, so piano_bootflag_apply() initializes the cell (0x00 -> 0xA1 for
++    // ONCE_ANDROID; host-verified over all 256 byte values). This line proves on real
++    // hardware that the write path was reached at all -- agy v5 #1B (a non-ours initial
++    // value refusing the write with EFI_ACCESS_DENIED) now shows the actual byte in the
++    // ESP log instead of being a guess.
++    //
++    UniXNULog ("android: cell 0x7149 == 0x00 baseline: initializing");
++  }
++
+   if (piano_bootflag_apply (Old, Request, &New) != 0) {
+     UniXNULog ("android: cell 0x7149 0x%02x is not ours: untouched", Old);
+     return EFI_ACCESS_DENIED;
+@@ -133,14 +201,141 @@ PianoBootFlagAction (
+       UniXNULog ("android: SDAM APID %d is not EE 0's: no write", (INT32)Apid);
+       return EFI_ACCESS_DENIED;
+     }
+-    if ((Write8 (Apid, (UINT8)New) != 0) || (Read8 (Apid, &Back) != 0) || (Back != (UINT8)New)) {
+-      UniXNULog ("android: cell 0x7149 0x%02x -> 0x%02x failed, read back 0x%02x", Old, New, Back);
++
++    //
++    // UniXNU-piano v6 (agy review): write, then read back immediately; the failure
++    // line names the exact stage that broke. Codes: Write8 0=ok, -1=SPMI transfer
++    // error, -2=poll timeout; Read8 0=ok, -1=transfer error.
++    //
++    WrResult = Write8 (Apid, PIANO_BOOTFLAG_OFFSET, (UINT8)New);
++    RdResult = Read8 (Apid, PIANO_BOOTFLAG_OFFSET, &Back);
++    if ((WrResult != 0) || (RdResult != 0) || (Back != (UINT8)New)) {
++      UniXNULog (
++        "android: write failed: apid %d old=0x%02x want=0x%02x wr=%d rd=%d readback=0x%02x",
++        (INT32)Apid, Old, New, (INT32)WrResult, (INT32)RdResult, Back
++        );
+       return EFI_DEVICE_ERROR;
+     }
+   } else {
+     Back = Old;
+   }
++
++  //
++  // UniXNU-piano v6 (agy review): every line above went through UniXNULog ->
++  // UniXNULogFileWrite, which Flushed \EFI\UniXNU\unixnu.log before returning
++  // (Main.c) -- the trail, this last "restarting" line included, is on the ESP
++  // before the reset below fires.
++  //
+   UniXNULog ("android: cell 0x7149 0x%02x -> 0x%02x, read back 0x%02x; restarting", Old, New, Back);
+   gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
++
++  //
++  // UniXNU-piano v6 (issue 1): ResetSystem() must not return. On firmware whose
++  // ResetRuntimeDxe is not hooked it does (the menu would simply come back), so fall
++  // back to the selector's proven PSCI SYSTEM_RESET SMC. If even that returns, hold
++  // the machine: the flag is written and read back, and returning to the menu could
++  // only offer the same write again.
++  //
++  UniXNULog ("android: ResetSystem returned; PSCI SYSTEM_RESET (0x84000009) fallback");
++  PianoPsciSystemReset ();
++  UniXNULog ("android: PSCI SYSTEM_RESET returned; holding");
++  for (;;) {
++    gBS->Stall (1000000);
++  }
++}
++
++/**
++  UniXNU-piano Stage-2 #3.7: software entry into ABL fastboot. Write the ABL restart-reason cell SID 0 SDAM 0x7100
++  offset 0x48 (next to the boot flag at 0x49) to (old & 1) | 0x04 = REASON_BOOTLOADER over SPMI arbiter v7 as EE 0 -- the
++  exact byte the pre-UEFI selector's restart_bootloader() writes -- read it back, then cold-reset; ABL lands in fastboot.
++  A cell that will not take the write is left alone: on any failure the caller stays in the menu (no reset), so a failing
++  SDAM can never loop. Never touches the misc/BCB.
++**/
++EFI_STATUS
++PianoBootFlagFastboot (
++  VOID
++  )
++{
++  BOOLEAN   Ee0;
++  INTN      Apid;
++  INTN      WrResult;
++  INTN      RdResult;
++  UINT8     Old = 0, New, Back = 0;
++
++  Apid = FindSdam (&Ee0);
++  if (Apid < 0) {
++    //
++    // FindSdam logged the specific cause (arbiter version / channel count / no
++    // PPID 0x071 match).
++    //
++    UniXNULog ("fastboot: SDAM cell for PPID 0x071 not found");
++    return EFI_DEVICE_ERROR;
++  }
++
++  if (Read8 (Apid, 0x48, &Old) != 0) {
++    UniXNULog ("fastboot: restart-reason cell 0x48 read failed on APID %d (SPMI transfer error)", (INT32)Apid);
++    return EFI_DEVICE_ERROR;
++  }
++
++  New = (UINT8)((Old & 1u) | 0x04u);
++  if (!Ee0) {
++    UniXNULog ("fastboot: SDAM APID %d is not EE 0's: no write", (INT32)Apid);
++    return EFI_ACCESS_DENIED;
++  }
++
++  //
++  // UniXNU-piano v6 (agy review): same stage-split logging as the android path
++  // (codes: Write8 0=ok, -1=transfer error, -2=poll timeout; Read8 0=ok, -1=transfer).
++  //
++  WrResult = Write8 (Apid, 0x48, New);
++  RdResult = Read8 (Apid, 0x48, &Back);
++  if ((WrResult != 0) || (RdResult != 0) || (Back != New)) {
++    UniXNULog (
++      "fastboot: write failed: apid %d old=0x%02x want=0x%02x wr=%d rd=%d readback=0x%02x",
++      (INT32)Apid, Old, New, (INT32)WrResult, (INT32)RdResult, Back
++      );
++    return EFI_DEVICE_ERROR;
++  }
++
++  UniXNULog ("fastboot: cell 0x7148 0x%02x -> 0x%02x, read back 0x%02x; cold reset into ABL fastboot", Old, New, Back);
++  gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
++  return EFI_SUCCESS;
++}
++
++/**
++  UniXNU-piano Stage-2 #3.5: consume a UEFI-consumed bit3 one-shot (ONCE_LINUX 0xA8 / ONCE_FASTBOOT 0xA9) that the
++  pre-UEFI selector passed through (write_flag=0). Read 0x71:0x49; if it is 0xA8/0xA9, erase it (write the consumed
++  byte -- ONCE bits cleared, DEFAULT_ANDROID preserved -- and read it back) so the next boot does not re-trigger.
++  *OutOnceTarget gets the pending byte with EFI_SUCCESS; EFI_NOT_FOUND when nothing is pending; EFI_DEVICE_ERROR (or
++  EFI_ACCESS_DENIED) when the erase or its read-back fails -- the caller must then NOT reset or auto-boot (stay in the
++  menu), so a failing SDAM can never loop.
++**/
++EFI_STATUS
++PianoBootFlagConsumePending (
++  OUT UINT8  *OutOnceTarget
++  )
++{
++  BOOLEAN  Ee0;
++  INTN     Apid;
++  UINT8    Val = 0, Back = 0, New;
++
++  *OutOnceTarget = 0;
++  Apid = FindSdam (&Ee0);
++  if ((Apid < 0) || (Read8 (Apid, PIANO_BOOTFLAG_OFFSET, &Val) != 0)) {
++    return EFI_DEVICE_ERROR;
++  }
++  if ((Val != (UINT8)(PIANO_BOOTFLAG_MAGIC | PIANO_BOOTFLAG_ONCE_LINUX)) &&
++      (Val != (UINT8)(PIANO_BOOTFLAG_MAGIC | PIANO_BOOTFLAG_ONCE_FASTBOOT))) {
++    return EFI_NOT_FOUND;
++  }
++  New = (UINT8)piano_bootflag_encode (Val & PIANO_BOOTFLAG_DEFAULT_ANDROID);
++  if (!Ee0) {
++    return EFI_ACCESS_DENIED;
++  }
++  if ((Write8 (Apid, PIANO_BOOTFLAG_OFFSET, New) != 0) ||
++      (Read8 (Apid, PIANO_BOOTFLAG_OFFSET, &Back) != 0) || (Back != New)) {
++    return EFI_DEVICE_ERROR;
++  }
++  *OutOnceTarget = Val;
+   return EFI_SUCCESS;
+ }
+diff --git a/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.h b/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.h
+index 756c701..572c277 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.h
++++ b/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.h
+@@ -19,11 +19,13 @@
+ #define PIANO_BOOTFLAG_PPID		0x071u	/* SID 0, SDAM 0x7100 */
+ #define PIANO_BOOTFLAG_OFFSET		0x49u
+ #define PIANO_BOOTFLAG_MAGIC		0xA0u
+-#define PIANO_BOOTFLAG_MAGIC_MASK	0xF8u	/* magic nibble + reserved bit 3 */
++#define PIANO_BOOTFLAG_MAGIC_MASK	0xF0u	/* was 0xF8u; 0xF0u unlocks bit 3 for the UEFI-consumed one-shots (ONCE_LINUX / ONCE_FASTBOOT) */
+ #define PIANO_BOOTFLAG_ONCE_ANDROID	0x01u
+ #define PIANO_BOOTFLAG_ONCE_MACOS	0x02u
+ #define PIANO_BOOTFLAG_DEFAULT_ANDROID	0x04u
+ #define PIANO_BOOTFLAG_ONCE_MASK	0x03u
++#define PIANO_BOOTFLAG_ONCE_LINUX	0x08u	/* bit 3: UEFI-consumed one-shot, stored 0xA8; selector passes it through (write_flag=0), UniXNULib consumes + boots Slot 2 linux */
++#define PIANO_BOOTFLAG_ONCE_FASTBOOT	0x09u	/* bit 3|bit 0: UEFI-consumed one-shot, stored 0xA9; UniXNULib consumes + ResetSystem("bootloader") -> ABL fastboot */
+ 
+ /* What starts. */
+ enum piano_target {
+@@ -40,13 +42,15 @@ static inline int piano_bootflag_ours(unsigned v)
+ 		return 1;
+ 	if ((v & PIANO_BOOTFLAG_MAGIC_MASK) != PIANO_BOOTFLAG_MAGIC)
+ 		return 0;
++	if (v & PIANO_BOOTFLAG_ONCE_LINUX)
++		return 1;	/* bit 3 set: a UEFI-consumed one-shot (0xA8 linux / 0xA9 fastboot) is ours */
+ 	return (v & PIANO_BOOTFLAG_ONCE_MASK) != PIANO_BOOTFLAG_ONCE_MASK;
+ }
+ 
+ /* The stored form of a set of bits: 0x00 when nothing is set. */
+ static inline unsigned piano_bootflag_encode(unsigned bits)
+ {
+-	bits &= PIANO_BOOTFLAG_ONCE_MASK | PIANO_BOOTFLAG_DEFAULT_ANDROID;
++	bits &= PIANO_BOOTFLAG_ONCE_MASK | PIANO_BOOTFLAG_DEFAULT_ANDROID | PIANO_BOOTFLAG_ONCE_LINUX;
+ 	return bits ? (PIANO_BOOTFLAG_MAGIC | bits) : 0u;
+ }
+ 
+@@ -62,7 +66,9 @@ enum piano_bootflag_req {
+ 	PIANO_REQ_ONCE_CLEAR = 3,	/* drop a pending one-shot */
+ 	PIANO_REQ_DEFAULT_ANDROID = 4,	/* persistent default Android */
+ 	PIANO_REQ_DEFAULT_MACOS = 5,	/* persistent default macOS (the factory state) */
+-	PIANO_REQ_RESET = 6		/* everything back to 0x00 */
++	PIANO_REQ_RESET = 6,		/* everything back to 0x00 */
++	PIANO_REQ_ONCE_LINUX = 7,	/* next boot Debian: UEFI-consumed one-shot (0xA8); the selector passes it through */
++	PIANO_REQ_ONCE_FASTBOOT = 8	/* next boot ABL fastboot: UEFI-consumed one-shot (0xA9) */
+ };
+ 
+ /*
+@@ -95,6 +101,12 @@ static inline int piano_bootflag_apply(unsigned old, int req, unsigned *out)
+ 	case PIANO_REQ_RESET:
+ 		bits = 0;
+ 		break;
++	case PIANO_REQ_ONCE_LINUX:
++		bits = (bits & ~PIANO_BOOTFLAG_ONCE_MASK) | PIANO_BOOTFLAG_ONCE_LINUX;
++		break;
++	case PIANO_REQ_ONCE_FASTBOOT:
++		bits = (bits & ~PIANO_BOOTFLAG_ONCE_MASK) | PIANO_BOOTFLAG_ONCE_FASTBOOT;
++		break;
+ 	default:
+ 		return -1;
+ 	}
+@@ -152,6 +164,16 @@ static inline struct piano_sel_out piano_select(const struct piano_sel_in *in)
+ 		o.target = in->key_up ? PIANO_TARGET_ANDROID : PIANO_TARGET_MACOS;
+ 		return o;
+ 	}
++	if (v & PIANO_BOOTFLAG_ONCE_LINUX) {
++		/* bit 3 set: a UEFI-consumed one-shot (ONCE_LINUX 0xA8 / ONCE_FASTBOOT 0xA9). The selector does NOT
++		 * consume it (write_flag=0) and passes through to the UEFI; UniXNULib consumes + clears it, then boots
++		 * Slot 2 linux (timeout=0) or RunAction("fastboot"). Passing through also avoids the selector's
++		 * reset-before-consume ordering (a selector-consumed fastboot one-shot would loop).
++		 */
++		o.target = PIANO_TARGET_MACOS;
++		o.write_flag = 0;
++		return o;
++	}
+ 	if (v & PIANO_BOOTFLAG_ONCE_ANDROID)
+ 		android = 1;
+ 	else if (v & PIANO_BOOTFLAG_ONCE_MACOS)
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Ui.c b/package/UniXNUPkg/Library/UniXNULib/Ui.c
+old mode 100644
+new mode 100755
+index 4b06ab4..05c0735
+--- a/package/UniXNUPkg/Library/UniXNULib/Ui.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Ui.c
+@@ -14,6 +14,7 @@
+ #define PIXEL(r, g, b)  { (b), (g), (r), 0 }
+ 
+ STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mBackground  = PIXEL (0x0B, 0x0C, 0x0F);
++STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mPureBlack   = PIXEL (0x00, 0x00, 0x00);
+ STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mText        = PIXEL (0xF2, 0xF3, 0xF5);
+ STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mDim         = PIXEL (0x7C, 0x83, 0x8D);
+ STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mAccent      = PIXEL (0x2A, 0x5B, 0xD7);
+@@ -29,6 +30,56 @@ STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mBadgeOn     = PIXEL (0x1B, 0x44, 0x
+ //
+ #define STATUS_LINES  3
+ 
++STATIC
++EFI_GRAPHICS_OUTPUT_BLT_PIXEL
++MenuBg (
++  IN CONST UNIXNU_UI  *Ui
++  )
++{
++  return ((Ui != NULL) && (Ui->CustomLogo != NULL)) ? mPureBlack : mBackground;
++}
++
++STATIC
++VOID
++DrawLogoBox (
++  IN UNIXNU_UI  *Ui,
++  IN UINTN      Y,
++  IN UINTN      BoxSize
++  )
++{
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Buffer;
++  UINTN                          DstW;
++  UINTN                          DstH;
++
++  if (Ui->CustomLogo != NULL) {
++    if (Ui->CustomLogoWidth >= Ui->CustomLogoHeight) {
++      DstW = BoxSize;
++      DstH = MAX ((UINTN)1, (Ui->CustomLogoHeight * BoxSize) / Ui->CustomLogoWidth);
++    } else {
++      DstH = BoxSize;
++      DstW = MAX ((UINTN)1, (Ui->CustomLogoWidth * BoxSize) / Ui->CustomLogoHeight);
++    }
++
++    UniXNULogoBlitScaled (
++      Ui->Gop,
++      Ui->CustomLogo,
++      Ui->CustomLogoWidth,
++      Ui->CustomLogoHeight,
++      (Ui->Width - DstW) / 2,
++      Y + (BoxSize - DstH) / 2,
++      DstW,
++      DstH
++      );
++  } else {
++    Buffer = AllocatePool (BoxSize * BoxSize * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL));
++    if (Buffer != NULL) {
++      UniXNULogoRender (Buffer, BoxSize, MenuBg (Ui));
++      Ui->Gop->Blt (Ui->Gop, Buffer, EfiBltBufferToVideo, 0, 0, (Ui->Width - BoxSize) / 2, Y, BoxSize, BoxSize, 0);
++      FreePool (Buffer);
++    }
++  }
++}
++
+ STATIC
+ VOID
+ FillRect (
+@@ -143,7 +194,7 @@ DrawCentered (
+   UINTN  W;
+ 
+   W = MIN (StrLen (Text) * UNIXNU_GLYPH_WIDTH * Scale, Ui->Width);
+-  DrawText (Ui, (Ui->Width - W) / 2, Y, Text, Scale, Foreground, mBackground, Ui->Width);
++  DrawText (Ui, (Ui->Width - W) / 2, Y, Text, Scale, Foreground, MenuBg (Ui), Ui->Width);
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -318,7 +369,7 @@ DrawCenteredIn (
+   Cw = UNIXNU_GLYPH_WIDTH * Scale;
+   FitText (Text, Width / Cw, Fit);
+   W = StrLen (Fit) * Cw;
+-  DrawText (Ui, Left + (Width - W) / 2, Y, Fit, Scale, Foreground, mBackground, 0);
++  DrawText (Ui, Left + (Width - W) / 2, Y, Fit, Scale, Foreground, MenuBg (Ui), 0);
+ }
+ 
+ STATIC
+@@ -361,9 +412,8 @@ PortraitHeader (
+   UINTN                          Inner;
+   UINTN                          TitleScale;
+   UINTN                          Y;
+-  UINTN                          Rule;
+-  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Buffer;
+-  CHAR16                         Line[128];
++  UINTN   Rule;
++  CHAR16  Line[128];
+ 
+   Ch    = UNIXNU_GLYPH_HEIGHT * Ui->Scale;
+   Fch   = UNIXNU_GLYPH_HEIGHT * FooterScale (Ui);
+@@ -372,12 +422,7 @@ PortraitHeader (
+ 
+   if (Logo > 0) {
+     if (Draw) {
+-      Buffer = AllocatePool (Logo * Logo * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL));
+-      if (Buffer != NULL) {
+-        UniXNULogoRender (Buffer, Logo, mBackground);
+-        Ui->Gop->Blt (Ui->Gop, Buffer, EfiBltBufferToVideo, 0, 0, (Ui->Width - Logo) / 2, Y, Logo, Logo, 0);
+-        FreePool (Buffer);
+-      }
++      DrawLogoBox (Ui, Y, Logo);
+     }
+ 
+     Y += Logo + Ch;
+@@ -436,7 +481,7 @@ DrawPortraitStatusRow (
+   Pitch = FooterPitch (Ui);
+   Inner = Ui->Width - 2 * Ui->Margin;
+   Y     = Ui->FooterTop + Row * Pitch;
+-  FillRect (Ui, 0, Y, Ui->Width, PORTRAIT_STATUS_ROWS * Pitch, mBackground);
++  FillRect (Ui, 0, Y, Ui->Width, PORTRAIT_STATUS_ROWS * Pitch, MenuBg (Ui));
+   WrapText (Text, Inner / (UNIXNU_GLYPH_WIDTH * Fs), First, Second);
+   DrawCenteredIn (Ui, Ui->Margin, Inner, Y, First, Fs, Color);
+   if (Second[0] != L'\0') {
+@@ -471,7 +516,7 @@ DrawFramePortrait (
+   Ch    = UNIXNU_GLYPH_HEIGHT * Ui->Scale;
+   Fch   = UNIXNU_GLYPH_HEIGHT * FooterScale (Ui);
+   Inner = Ui->Width - 2 * Ui->Margin;
+-  FillRect (Ui, 0, 0, Ui->Width, Ui->Height, mBackground);
++  FillRect (Ui, 0, 0, Ui->Width, Ui->Height, MenuBg (Ui));
+ 
+   //
+   // Footer: the countdown and key help lines, the result of the last boot
+@@ -680,6 +725,27 @@ UniXNUUiInit (
+       } else {
+         Ui->Scale = (Config->Scale > 0) ? Config->Scale : MAX (1, Ui->Height / 540);
+       }
++
++      if ((Config->LogoBmp != NULL) && (Config->Volume != NULL)) {
++        VOID        *BmpData;
++        UINTN       BmpSize;
++        EFI_STATUS  BmpStatus;
++
++        BmpData   = NULL;
++        BmpSize   = 0;
++        BmpStatus = UniXNUReadFile (Config->Volume, Config->LogoBmp, &BmpData, &BmpSize);
++        if (!EFI_ERROR (BmpStatus) && (BmpData != NULL)) {
++          BmpStatus = UniXNULogoDecodeBmp (BmpData, BmpSize, &Ui->CustomLogo, &Ui->CustomLogoWidth, &Ui->CustomLogoHeight);
++          FreePool (BmpData);
++          if (!EFI_ERROR (BmpStatus)) {
++            UniXNULog ("ui: loaded %s (%ux%u)", Config->LogoBmp, (UINT32)Ui->CustomLogoWidth, (UINT32)Ui->CustomLogoHeight);
++          } else {
++            UniXNULog ("ui: decode %s failed: %r", Config->LogoBmp, BmpStatus);
++          }
++        } else {
++          UniXNULog ("ui: read %s failed: %r", Config->LogoBmp, BmpStatus);
++        }
++      }
+     }
+   }
+ 
+@@ -710,9 +776,8 @@ UniXNUUiDrawFrame (
+   UINTN                          Ch;
+   UINTN                          Index;
+   UINTN                          Longest;
+-  UINTN                          MaxRows;
+-  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Buffer;
+-  CHAR16                         Line[128];
++  UINTN   MaxRows;
++  CHAR16  Line[128];
+ 
+   if (Ui->Mode == UniXNUUiText) {
+     gST->ConOut->EnableCursor (gST->ConOut, FALSE);
+@@ -749,20 +814,15 @@ UniXNUUiDrawFrame (
+ 
+   Cw = UNIXNU_GLYPH_WIDTH * Ui->Scale;
+   Ch = UNIXNU_GLYPH_HEIGHT * Ui->Scale;
+-  FillRect (Ui, 0, 0, Ui->Width, Ui->Height, mBackground);
++  FillRect (Ui, 0, 0, Ui->Width, Ui->Height, MenuBg (Ui));
+ 
+   //
+   // Logo (it carries the UniXNU wordmark), title and provenance.
+   //
+   Y = Ui->Height / 18;
+   if (Config->ShowLogo) {
+-    Logo   = MAX (96, MIN (Ui->Width, Ui->Height) * 3 / 10);
+-    Buffer = AllocatePool (Logo * Logo * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL));
+-    if (Buffer != NULL) {
+-      UniXNULogoRender (Buffer, Logo, mBackground);
+-      Ui->Gop->Blt (Ui->Gop, Buffer, EfiBltBufferToVideo, 0, 0, (Ui->Width - Logo) / 2, Y, Logo, Logo, 0);
+-      FreePool (Buffer);
+-    }
++    Logo = MAX (96, MIN (Ui->Width, Ui->Height) * 3 / 10);
++    DrawLogoBox (Ui, Y, Logo);
+ 
+     Y += Logo + Ch / 2;
+   }
+@@ -913,6 +973,172 @@ UniXNUUiDrawStatus (
+ 
+   Ch = UNIXNU_GLYPH_HEIGHT * Ui->Scale;
+   Y  = Ui->FooterTop + Line * (Ch + Ch / 3);
+-  FillRect (Ui, 0, Y, Ui->Width, Ch, mBackground);
++  FillRect (Ui, 0, Y, Ui->Width, Ch, MenuBg (Ui));
+   DrawCentered (Ui, Y, Text, Ui->Scale, (Line == 0) ? mText : mDim);
+ }
++
++//
++// UniXNU-piano v6 (splash fix): the T0 timestamp bridge.
++//
++// CNTPCT_EL0 is the hardware monotonic counter: it runs from power-on through
++// UEFI, the payload loader and XNU and is never reset. Once the splash has
++// finished drawing, UniXNUUiDrawBootSplash stamps the counter into the UEFI
++// variable L"UniXNU,SplashTs"; the payload loader (DarwinBoot) stamps T1 next
++// to it just before ExitBootServices, so a real machine can measure the whole
++// "splash drawn -> kernel first frame" interval inside one CNTPCT epoch.
++// The struct, GUID and name below are mirrored independently in
++// DarwinBootPkg/Driver/DarwinBoot.c (the two repositories share no header);
++// keep the copies in sync.
++//
++#define UNIXNU_SPLASH_TS_NAME     L"UniXNU,SplashTs"
++#define UNIXNU_SPLASH_TS_MAGIC    0x50534E55u   // 'UNSP'
++#define UNIXNU_SPLASH_TS_VERSION  1u
++// {7E2A9C41-5D63-4B8A-9F1E-6C0D2A4B7E35}
++#define UNIXNU_SPLASH_TS_GUID     { 0x7E2A9C41, 0x5D63, 0x4B8A, { 0x9F, 0x1E, 0x6C, 0x0D, 0x2A, 0x4B, 0x7E, 0x35 } }
++
++typedef struct {
++  UINT32  Magic;      ///< UNIXNU_SPLASH_TS_MAGIC.
++  UINT32  Version;    ///< UNIXNU_SPLASH_TS_VERSION.
++  UINT64  Cntfrq;     ///< CNTFRQ_EL0 in Hz (0 = unknown).
++  UINT64  T0;         ///< CNTPCT_EL0 when the splash finished drawing (0 = never drawn).
++  UINT64  T1;         ///< CNTPCT_EL0 just before ExitBootServices (0 = the loader never stamped).
++  UINT64  DtUs;       ///< (T1 - T0) in microseconds, stamped by the loader (0 = unknown).
++} UNIXNU_SPLASH_TS;
++
++STATIC
++UINT64
++UniXNUCounterPct (
++  VOID
++  )
++{
++#if defined (__aarch64__)
++  UINT64  Value;
++
++  __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (Value));
++  return Value;
++#else
++  return 0;
++#endif
++}
++
++STATIC
++UINT64
++UniXNUCounterFrq (
++  VOID
++  )
++{
++#if defined (__aarch64__)
++  UINT64  Value;
++
++  __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (Value));
++  return Value;
++#else
++  return 0;
++#endif
++}
++
++STATIC
++VOID
++UniXNUUiSplashStampT0 (
++  VOID
++  )
++{
++  EFI_STATUS        Status;
++  EFI_GUID          Guid = UNIXNU_SPLASH_TS_GUID;
++  UNIXNU_SPLASH_TS  Ts;
++
++  ZeroMem (&Ts, sizeof (Ts));
++  Ts.Magic   = UNIXNU_SPLASH_TS_MAGIC;
++  Ts.Version = UNIXNU_SPLASH_TS_VERSION;
++  Ts.Cntfrq  = UniXNUCounterFrq ();
++  Ts.T0      = UniXNUCounterPct ();
++  Status = gRT->SetVariable (
++                 UNIXNU_SPLASH_TS_NAME,
++                 &Guid,
++                 EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS,
++                 sizeof (Ts),
++                 &Ts
++                 );
++  //
++  // UniXNULog still reaches the serial port while the splash is active (only
++  // the debug console is muted), so a headless tablet records the stamp too.
++  //
++  UniXNULog (
++    "splash: t0 stamped cntpct=%lu freq=%lu (%a)",
++    Ts.T0,
++    Ts.Cntfrq,
++    EFI_ERROR (Status) ? "variable write failed" : "ok"
++    );
++}
++
++VOID
++UniXNUUiDrawBootSplash (
++  IN OUT UNIXNU_UI        *Ui,
++  IN CONST UNIXNU_CONFIG  *Config
++  )
++{
++  UINTN                          MaxW;
++  UINTN                          MaxH;
++  UINTN                          DstW;
++  UINTN                          DstH;
++  UINTN                          Size;
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Buffer;
++
++  if ((Ui == NULL) || (Config == NULL) || !Config->BootSplash ||
++      (Ui->Mode != UniXNUUiGraphics) || (Ui->Gop == NULL))
++  {
++    return;
++  }
++
++  FillRect (Ui, 0, 0, Ui->Width, Ui->Height, mPureBlack);
++
++  if (Ui->CustomLogo != NULL) {
++    MaxW = MAX ((UINTN)1, (UINTN)Ui->Width * 70U / 100U);
++    MaxH = MAX ((UINTN)1, (UINTN)Ui->Height * 70U / 100U);
++    DstW = MIN (Ui->CustomLogoWidth, MaxW);
++    DstH = MAX ((UINTN)1, (DstW * Ui->CustomLogoHeight) / Ui->CustomLogoWidth);
++    if (DstH > MaxH) {
++      DstH = MaxH;
++      DstW = MAX ((UINTN)1, (DstH * Ui->CustomLogoWidth) / Ui->CustomLogoHeight);
++    }
++
++    UniXNULogoBlitScaled (
++      Ui->Gop,
++      Ui->CustomLogo,
++      Ui->CustomLogoWidth,
++      Ui->CustomLogoHeight,
++      (Ui->Width - DstW) / 2,
++      (Ui->Height - DstH) / 2,
++      DstW,
++      DstH
++      );
++  } else {
++    Size   = MAX ((UINTN)96, MIN ((UINTN)Ui->Width, (UINTN)Ui->Height) / 3);
++    Buffer = AllocatePool (Size * Size * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL));
++    if (Buffer != NULL) {
++      UniXNULogoRender (Buffer, Size, mPureBlack);
++      Ui->Gop->Blt (
++        Ui->Gop,
++        Buffer,
++        EfiBltBufferToVideo,
++        0,
++        0,
++        (Ui->Width - Size) / 2,
++        (Ui->Height - Size) / 2,
++        Size,
++        Size,
++        0
++        );
++      FreePool (Buffer);
++    }
++  }
++
++  //
++  // The splash is on the physical framebuffer (the linear GOP SimpleFbDxe
++  // scans out at 0xFC800000; nothing in the UEFI chain clears it again).
++  // Mute the debug console, then stamp T0 so the loader and the real machine
++  // can measure the splash -> kernel-first-frame interval.
++  //
++  UniXNUSetSplashActive (TRUE);
++  UniXNUUiSplashStampT0 ();
++}

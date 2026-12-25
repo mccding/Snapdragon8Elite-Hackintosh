@@ -1,0 +1,3077 @@
+diff --git a/uefi/pianoPkg/Drivers/PianoCoverKeyboardDxe/PianoCoverKeyboardDxe.c b/uefi/pianoPkg/Drivers/PianoCoverKeyboardDxe/PianoCoverKeyboardDxe.c
+new file mode 100644
+index 0000000..52f8bfc
+--- /dev/null
++++ b/uefi/pianoPkg/Drivers/PianoCoverKeyboardDxe/PianoCoverKeyboardDxe.c
+@@ -0,0 +1,1824 @@
++/** @file
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++
++  Nanosic WN8030 magnetic keyboard cover SimpleTextIn DXE driver for Xiaomi Pad 8 Pro
++  (piano, SM8750), a faithful UEFI port of the real-hardware-verified piano-multiboot
++  selector4 EarlyPogo.c (sha256 in UPSTREAM). Every register, offset, bit field, wire
++  layout and non-blocking STEP_* state machine below is copied unchanged from
++  EarlyPogo.c; line references "EP:NNN" point at that file. The four UEFI adaptations
++  (EP itself cannot run under UEFI) are:
++
++    1. MMIO: EarlyMmio.S is NOT built. Rd32/Wr32 use EDK2 MmioRead32/MmioWrite32
++       (MemoryMapLib already maps TLMM 0x0F100000, cmd-db 0x81C60000 and RSC
++       0x16520000; no hard-coded 0xC3240000 - the firmware lives in AllocateZeroPool).
++    2. Firmware source: instead of decompressing pogo_fw.lz4 into 0xC3240000, the
++       ESP \EFI\UniXNU\MCU_Upgrade.bin is read and FileBuf[0x7FC0 .. 0x8000+CodeBytes]
++       (64 B "NANO IC" header + 50,668 B code) is copied into a 64 KiB pool buffer
++       (EP:560-568 -> direct read). PianoEarlyPogoStart then runs EP:573-621 unchanged.
++    3. Key output: EP:178-186 single-event MapHidUsageToEvent is replaced by the full
++       EFI_INPUT_KEY state machine (pk_key_step_report / pk_key_tick_repeat in
++       PianoCoverKeymap.h) so arrows / Enter / Esc / Space / 1-9 / a-z and long-press
++       auto-repeat all work; the report-length table and the 0xA2 attach detection are
++       EP:146-211 verbatim.
++    4. Non-blocking: PianoEarlyPogoPoll is driven from a 5 ms (50,000 x 100 ns) periodic
++       EVT_TIMER at TPL_CALLBACK; v6 (agy v5-all5 Sec 5.2, lead-review revision) sends
++       4 x 513 B STEP_DATA blocks per tick with the EarlyPogo-original 3000 us between
++       blocks (a NACKed block ends the tick WITHOUT advancing Offset and is retried on
++       the next tick, 3 retries max), and replaces the bare 500 ms boot-ROM wait with an
++       adaptive {0x5C,0x04}/read-0xC8 probe inside a 500 ms window (12 attempts max; a
++       NACKed probe leaves the bus via I2cRecover, the first 0xC8 read settles 5 ms),
++       so the menu and other input devices are never blocked. The firmware is read inside
++       the SimpleFileSystem notify (2 s retry), not in a hot loop. Every PKDBG line
++       carries a [+Xms] stamp from the driver entry.
++
++  Critical SM8750 facts this port preserves (EP + PianoKeyboard, see UPSTREAM):
++    RSC_DRV2_BASE 0x16520000 (NOT sheng's 0x17A20000), DRV v3 dynamic register layout
++    (CmdStride 24, WaitCmpl 0x20, Control 0x24, Status 0x28, CmdEnable 0x2C, CmdMsgid 0x34,
++     EP:236, 325-337); TLMM MakePinCtl keeps CTL_EGPIO_PR -> sets CTL_EGPIO_EN (bit 12)
++    (EP:231-232, 412-415); pins SDA 56 / SCL 57 / RESET 188 / SLEEP 3 / IRQ 97 / HALL 80.
++**/
++
++#include <Uefi.h>
++#include <Library/BaseLib.h>
++#include <Library/BaseMemoryLib.h>
++#include <Library/DebugLib.h>
++#include <Library/DevicePathLib.h>
++#include <Library/IoLib.h>
++#include <Library/MemoryAllocationLib.h>
++#include <Library/PrintLib.h>
++#include <Library/UefiBootServicesTableLib.h>
++#include <Library/UefiDriverEntryPoint.h>
++#include <Library/UefiLib.h>
++#include <Library/UefiRuntimeServicesTableLib.h>
++#include <Protocol/DevicePath.h>
++#include <Protocol/SimpleFileSystem.h>
++#include <Protocol/SimpleTextIn.h>
++#include <Guid/EventGroup.h>
++#include <Guid/FileInfo.h>
++#include <Guid/GlobalVariable.h>
++
++#include "PianoCoverKeymap.h"
++#include "PianoEarlyPogo.h"
++
++/* ---------------------------------------------------------------------------
++ * Hardware constants - EarlyPogo.c:222-246, verbatim
++ * --------------------------------------------------------------------------- */
++#define TLMM_BASE     0x0F100000ULL
++#define TLMM_CTL(G)   (TLMM_BASE + (UINT64)(G) * 0x1000ULL)
++#define TLMM_IO(G)    (TLMM_CTL(G) + 4ULL)
++#define TLMM_ICFG(G)  (TLMM_CTL(G) + 8ULL)
++#define TLMM_ISTAT(G) (TLMM_CTL(G) + 0xCULL)
++#define CTL_FIELDS    0x3FFU
++#define CTL_PULL_DN   1U
++#define CTL_PULL_UP   3U
++#define CTL_OE        (1U << 9)
++#define CTL_EGPIO_PR  (1U << 11)
++#define CTL_EGPIO_EN  (1U << 12)
++
++#define CMD_DB_BASE   0x81C60000ULL
++#define CMD_DB_BYTES  0x20000U
++#define RSC_DRV2_BASE 0x16520000ULL
++#define RSC_TCS_OFF   0xD00U
++#define RSC_AMC_EN    (1U << 16)
++#define RSC_AMC_TRIG  (1U << 24)
++#define RSC_MSGID_WR  (8U | (1U << 8) | (1U << 16))
++#define RSC_CMD_DONE  (1U << 16)
++
++#define PIN_SDA   0
++#define PIN_SCL   1
++#define PIN_RESET 2
++#define PIN_SLEEP 3
++#define PIN_IRQ   4
++
++#define FW_RETRY_MS     2000U
++#define POLL_INTERVAL   50000U   /* 5 ms in 100 ns units */
++#define QUEUE_SIZE      32U
++#define REPEAT_EVERY    2U       /* 5 ms tick -> run key auto-repeat every 10 ms */
++
++STATIC POGO_STATE  mPogo;
++STATIC PK_KEY_STATE mKeyState;
++STATIC BOOLEAN     mInputEnabled = TRUE;   /* hall recorded but does not gate (v3 policy) */
++
++/* Firmware buffer: 64 B "NANO IC" header + up to 64 KiB code, zeroed (EP:568 -> pool). */
++STATIC UINT8      *mFwDst;
++
++/* ---------------------------------------------------------------------------
++ * Counter / timing - EarlyPogo.c DelayUs/UsToTicks/DelayTicks; PianoEarlyCounter
++ * is inline asm on cntvct_el0 (EP's EarlyMmio.S equivalent, but no MMU/SCTLR gating).
++ * --------------------------------------------------------------------------- */
++#if defined (__aarch64__)
++STATIC UINT64 PianoEarlyCounter (VOID) {
++  UINT64  V;
++  __asm__ volatile ("mrs %0, cntvct_el0" : "=r" (V));
++  return V;
++}
++#else
++STATIC UINT64 PianoEarlyCounter (VOID) {
++  return 0;
++}
++#endif
++
++STATIC UINT64 UsToTicks (UINT64 Freq, UINT32 Us) {
++  return (Freq * (UINT64)Us) / 1000000ULL;
++}
++
++STATIC VOID DelayUs (UINT64 Freq, UINT32 Us) {
++  UINT64  Ticks = (Freq * (UINT64)Us + 999999ULL) / 1000000ULL;
++  UINT64  Start;
++  if (Ticks == 0ULL) {
++    Ticks = 1ULL;
++  }
++  Start = PianoEarlyCounter ();
++  while (PianoEarlyCounter () - Start < Ticks) {
++    __asm__ volatile ("yield");
++  }
++}
++
++STATIC VOID DelayTicks (UINT64 Ticks) {
++  UINT64  Start = PianoEarlyCounter ();
++  while (PianoEarlyCounter () - Start < Ticks) {
++    __asm__ volatile ("yield");
++  }
++}
++
++/* ---------------------------------------------------------------------------
++ * MMIO - EarlyPogo.c:281-282 + EarlyMmio.S, REWRITTEN to EDK2 MmioRead/Write32.
++ * --------------------------------------------------------------------------- */
++STATIC INTN Rd32 (UINT64 Addr, UINT32 *V) {
++  *V = MmioRead32 ((UINTN)Addr);
++  return 1;
++}
++
++STATIC INTN Wr32 (UINT64 Addr, UINT32 V) {
++  MmioWrite32 ((UINTN)Addr, V);
++#if defined (__aarch64__)
++  /* v5: dsb sy (stronger than the dmb sy of MemoryFence) so a posted
++   * Device-nGnRE write has COMPLETED before the next access to the same
++   * region. The RSC trigger sequence writes Control twice in a row; without
++   * the barrier the two writes can merge and the AMC_TRIG edge is lost. */
++  __asm__ volatile ("dsb sy" ::: "memory");
++#else
++  MemoryFence ();
++#endif
++  return 1;
++}
++
++/* ---------------------------------------------------------------------------
++ * cmd-db lookup via guarded 32-bit loads - EarlyPogo.c:285-320, verbatim
++ * --------------------------------------------------------------------------- */
++STATIC INTN LookupCmdDbPhys (const CHAR8 *Name, UINT32 *OutAddr) {
++  PK_U8   Hdr[144];
++  PK_U32  Off;
++  PK_U32  S, E, I;
++
++  for (Off = 0; Off < 144U; Off += 4U) {
++    UINT32  W = 0;
++    if (!Rd32 (CMD_DB_BASE + Off, &W)) {
++      return -1;
++    }
++    pogo_wrle32 (Hdr + Off, W);
++  }
++  if (pogo_rdle32 (Hdr + 4) != 0x0C0330DBU) {
++    return -1;
++  }
++  {
++    PK_U8  Id[8];
++    pogo_zero (Id, 8);
++    for (I = 0; (I < 8U) && (Name[I] != '\0'); ++I) {
++      Id[I] = (PK_U8)Name[I];
++    }
++    for (S = 0; S < 8U; ++S) {
++      const PK_U8  *Slv = Hdr + 8U + 16U * S;
++      PK_U32        Heads, Count;
++      if (!pogo_rdle16 (Slv)) {
++        break;
++      }
++      Heads = 144U + (PK_U32)pogo_rdle16 (Slv + 2);
++      Count = (PK_U32)pogo_rdle16 (Slv + 6);
++      if ((Heads >= CMD_DB_BYTES) || (Count > (CMD_DB_BYTES - Heads) / 24U)) {
++        return -3;
++      }
++      for (E = 0; E < Count; ++E) {
++        UINT64  EntOff = (UINT64)(Heads + 24U * E);
++        PK_U8   Ent[24];
++        PK_U32  K;
++        int     Same = 1;
++        for (K = 0; K < 24U; K += 4U) {
++          UINT32  W = 0;
++          if (!Rd32 (CMD_DB_BASE + EntOff + K, &W)) {
++            return -1;
++          }
++          pogo_wrle32 (Ent + K, W);
++        }
++        for (I = 0; I < 8U; ++I) {
++          if (Ent[I] != Id[I]) {
++            Same = 0;
++            break;
++          }
++        }
++        if (!Same) {
++          continue;
++        }
++        *OutAddr = pogo_rdle32 (Ent + 16);
++        if (!*OutAddr) {
++          return -3;
++        }
++        return 0;
++      }
++    }
++  }
++  return -2;
++}
++
++/* The PKDBG logger is defined further down this file (it needs the
++ * SimpleFileSystem protocol types); the v5 RpmhVoteRail diagnostics call it,
++ * so forward-declare it here. */
++STATIC VOID LogMilestoneU32 (CONST CHAR8 *Prefix, UINT32 Value);
++
++/* ---------------------------------------------------------------------------
++ * RPMh DRV-2 active TCS vote - EarlyPogo.c:323-398, verbatim (SM8750 DRV v3)
++ *
++ * v5 (fix for the v4 real-hardware "start: fail step=51" = 0x51 = 81 failure,
++ * diagnosed against the ESP kbd-debug.log): under UEFI the TCS slots 0..2 are
++ * no longer virgin - ABL Fastboot and the UEFI RpmhDxe leave an idle AMC TCS
++ * with Control = RSC_AMC_EN (0x10000) and/or non-zero CmdEnable/WaitCmpl/
++ * IrqStatus, so the strict "all four registers zero" test rejected every slot
++ * and the vote returned 0 before it ever triggered. Two fixes:
++ *   - two-pass slot search: pass 1 keeps the original virgin-TCS test; pass 2
++ *     reclaims a slot whose hardware Status is CONTROLLER_IDLE (bit0) and
++ *     whose Control contains nothing but RSC_AMC_EN, clearing
++ *     Control/CmdEnable/WaitCmpl/IrqClear before reuse;
++ *   - the two Control writes (AMC_EN, then AMC_EN|AMC_TRIG) are separated by
++ *     a register readback + 5 us (and Wr32 now ends in dsb sy) so the UEFI
++ *     Device-nGnRE mapping cannot merge them and drop the trigger edge.
++ * The whole vote runs at TPL_NOTIFY. Diagnostics (milestone log, same 32 KB
++ * budget + Flush): the IrqStatus word and the packed TCS0 state word when no
++ * slot is found, the final Status/S0 words on timeout.
++ * --------------------------------------------------------------------------- */
++STATIC INTN RpmhVoteRail (UINT32 RscVer, UINT64 Freq, UINT32 VrmAddr,
++                          UINT32 Mv, UINT32 Enable, UINT32 Mode) {
++  int      V3 = (((RscVer >> 16) & 0xFFU) >= 3U);
++  int      Tcs = -1;
++  int      Try;
++  int      Done = 0;
++  UINT32   TcsStride = 672U;
++  UINT32   CmdStride = V3 ? 24U : 20U;
++  UINT32   IrqClear  = 0x08U;
++  UINT32   WaitCmpl  = V3 ? 0x20U : 0x10U;
++  UINT32   Control   = V3 ? 0x24U : 0x14U;
++  UINT32   Status    = V3 ? 0x28U : 0x18U;
++  UINT32   CmdEnable = V3 ? 0x2CU : 0x1CU;
++  UINT32   CmdMsgid  = V3 ? 0x34U : 0x30U;
++  UINT32   CmdAddr   = V3 ? 0x38U : 0x34U;
++  UINT32   CmdData   = V3 ? 0x3CU : 0x38U;
++  UINT64   TcsRoot   = RSC_DRV2_BASE + RSC_TCS_OFF;
++  UINT32   IrqSt = 0, Diag0 = 0, Dummy = 0, Base, Bit, IrqEn = 0, C, LastSt = 0, LastS0 = 0;
++  UINT32   Addrs[3], Vals[3];
++  UINT64   Deadline;
++  EFI_TPL  OldTpl = gBS->RaiseTPL (TPL_NOTIFY);
++
++  (VOID)Rd32 (TcsRoot + 0x04U, &IrqSt);
++  for (Try = 0; Try < 3; ++Try) { /* Pass 1: virgin TCS */
++    UINT32  B = TcsStride * (UINT32)Try;
++    UINT32  Ctl = 0, En = 0, Wt = 0, St = 0;
++    (VOID)Rd32 (TcsRoot + B + Control, &Ctl);
++    (VOID)Rd32 (TcsRoot + B + CmdEnable, &En);
++    (VOID)Rd32 (TcsRoot + B + WaitCmpl, &Wt);
++    (VOID)Rd32 (TcsRoot + B + Status, &St);
++    if (Try == 0) {
++      Diag0 = ((Ctl >> 16) << 24) | ((En & 0xFFU) << 16) | ((Wt & 0xFFU) << 8) | (St & 0xFFU);
++    }
++    if (!Ctl && !En && !Wt && !(IrqSt & (1U << (UINT32)Try)) && ((St & 1U) == 1U)) {
++      Tcs = Try;
++      break;
++    }
++  }
++  if (Tcs < 0) { /* Pass 2: reclaim an idle AMC TCS dirtied by ABL/RpmhDxe */
++    for (Try = 0; Try < 3; ++Try) {
++      UINT32  B = TcsStride * (UINT32)Try;
++      UINT32  Ctl = 0, St = 0;
++      (VOID)Rd32 (TcsRoot + B + Control, &Ctl);
++      (VOID)Rd32 (TcsRoot + B + Status, &St);
++      if (((St & 1U) == 1U) && ((Ctl & ~RSC_AMC_EN) == 0U)) {
++        (VOID)Wr32 (TcsRoot + B + Control, 0U);
++        (VOID)Wr32 (TcsRoot + B + CmdEnable, 0U);
++        (VOID)Wr32 (TcsRoot + B + WaitCmpl, 0U);
++        (VOID)Wr32 (TcsRoot + IrqClear, 1U << (UINT32)Try);
++        Tcs = Try;
++        break;
++      }
++    }
++  }
++  if (Tcs < 0) {
++    gBS->RestoreTPL (OldTpl);
++    LogMilestoneU32 ("rpmh: no-tcs irq=", IrqSt);
++    LogMilestoneU32 ("rpmh: tcs0=", Diag0);
++    return 0;
++  }
++
++  Base = TcsStride * (UINT32)Tcs;
++  Bit  = 1U << (UINT32)Tcs;
++  (VOID)Rd32 (TcsRoot, &IrqEn);
++  (VOID)Wr32 (TcsRoot, IrqEn & ~Bit);
++  (VOID)Wr32 (TcsRoot + IrqClear, Bit);
++  Addrs[0] = VrmAddr + 8U;
++  Addrs[1] = VrmAddr;
++  Addrs[2] = VrmAddr + 4U;
++  Vals[0]  = Mode;
++  Vals[1]  = Mv;
++  Vals[2]  = Enable;
++  for (C = 0; C < 3U; ++C) {
++    UINT32  Cmd = Base + CmdStride * C;
++    (VOID)Wr32 (TcsRoot + Cmd + CmdMsgid, RSC_MSGID_WR);
++    (VOID)Wr32 (TcsRoot + Cmd + CmdAddr, Addrs[C]);
++    (VOID)Wr32 (TcsRoot + Cmd + CmdData, Vals[C]);
++  }
++  (VOID)Wr32 (TcsRoot + Base + WaitCmpl, 7U);
++  (VOID)Wr32 (TcsRoot + Base + CmdEnable, 7U);
++  (VOID)Wr32 (TcsRoot + Base + Control, RSC_AMC_EN);
++  (VOID)Rd32 (TcsRoot + Base + Control, &Dummy);
++  DelayUs (Freq, 5U);
++  (VOID)Wr32 (TcsRoot + Base + Control, RSC_AMC_EN | RSC_AMC_TRIG);
++  (VOID)Rd32 (TcsRoot + Base + Control, &Dummy);
++
++  Deadline = PianoEarlyCounter () + UsToTicks (Freq, 100000U);
++  while (PianoEarlyCounter () < Deadline) {
++    UINT32  St = 0, S0 = 0, S1 = 0, S2 = 0;
++    (VOID)Rd32 (TcsRoot + Base + Status, &St);
++    (VOID)Rd32 (TcsRoot + Base + CmdStride * 0U + CmdData + 4U, &S0);
++    (VOID)Rd32 (TcsRoot + Base + CmdStride * 1U + CmdData + 4U, &S1);
++    (VOID)Rd32 (TcsRoot + Base + CmdStride * 2U + CmdData + 4U, &S2);
++    LastSt = St;
++    LastS0 = S0;
++    if (((St & 1U) == 1U) &&
++        ((S0 & 0x00010100U) == 0x00010100U) &&
++        ((S1 & 0x00010100U) == 0x00010100U) &&
++        ((S2 & 0x00010100U) == 0x00010100U)) {
++      Done = 1;
++      break;
++    }
++    DelayUs (Freq, 100U);
++  }
++  /* Unconditional teardown (v5): release the slot and the IRQ mask even on
++   * timeout, so a failed vote leaves the RSC as found-ish instead of holding
++   * an enabled, masked TCS. */
++  (VOID)Wr32 (TcsRoot + Base + Control, 0U);
++  (VOID)Wr32 (TcsRoot + Base + CmdEnable, 0U);
++  (VOID)Wr32 (TcsRoot + Base + WaitCmpl, 0U);
++  (VOID)Wr32 (TcsRoot + IrqClear, Bit);
++  (VOID)Wr32 (TcsRoot, IrqEn);
++  gBS->RestoreTPL (OldTpl);
++  if (!Done) {
++    LogMilestoneU32 ("rpmh: tmo=", (LastSt << 24) | (LastS0 & 0xFFFFFFU));
++  }
++  return Done;
++}
++
++/* ---------------------------------------------------------------------------
++ * TLMM pin save / configure - EarlyPogo.c:400-425, verbatim
++ * --------------------------------------------------------------------------- */
++STATIC INTN SavePin (POGO_STATE *P, UINT32 Idx, UINT32 Gpio) {
++  POGO_PIN_SAVE  *S = &P->Pins[Idx];
++  S->Gpio = Gpio;
++  if (!Rd32 (TLMM_CTL (Gpio), &S->Ctl) ||
++      !Rd32 (TLMM_IO (Gpio), &S->Io) ||
++      !Rd32 (TLMM_ICFG (Gpio), &S->IntrCfg)) {
++    return 0;
++  }
++  S->Saved = 1;
++  S->Changed = 0;
++  return 1;
++}
++
++/* EP:412-415 is the make-or-break line: when a pin is eGPIO-capable (bit 11) the
++ * enable bit (bit 12) MUST be set, or the EGPIO mux never hands the pad to APSS. */
++STATIC UINT32 MakePinCtl (const POGO_PIN_SAVE *S, UINT32 Pull, int Out) {
++  UINT32  V = (S->Ctl & ~(CTL_FIELDS | CTL_EGPIO_EN)) | Pull | (Out ? CTL_OE : 0U);
++  if (S->Ctl & CTL_EGPIO_PR) {
++    V |= CTL_EGPIO_EN;
++  }
++  return V;
++}
++
++STATIC INTN SetPin (POGO_STATE *P, UINT32 Idx, UINT32 Pull, int Out) {
++  POGO_PIN_SAVE  *S = &P->Pins[Idx];
++  S->Changed = 1;
++  return Wr32 (TLMM_CTL (S->Gpio), MakePinCtl (S, Pull, Out));
++}
++
++STATIC INTN DrivePin (POGO_STATE *P, UINT32 Idx, int High) {
++  return Wr32 (TLMM_IO (P->Pins[Idx].Gpio), High ? 2U : 0U);
++}
++
++/* ---------------------------------------------------------------------------
++ * Fast open-drain bit-bang I2C on GPIO56/57 - EarlyPogo.c:429-549, verbatim
++ * --------------------------------------------------------------------------- */
++#define I2C_STRETCH_US 20000U
++
++STATIC BOOLEAN FastPinIn (const POGO_STATE *P, UINT32 Idx) {
++  return (MmioRead32 ((UINTN)TLMM_IO (P->Pins[Idx].Gpio)) & 1U) != 0U;
++}
++
++STATIC VOID I2cSda (POGO_STATE *P, int Release) {
++  MmioWrite32 ((UINTN)TLMM_CTL (56U), Release ? P->SdaRelCtl : P->SdaLowCtl);
++  MemoryFence ();
++}
++
++STATIC VOID I2cScl (POGO_STATE *P, int Release) {
++  MmioWrite32 ((UINTN)TLMM_CTL (57U), Release ? P->SclRelCtl : P->SclLowCtl);
++  MemoryFence ();
++}
++
++STATIC INTN I2cSclHigh (POGO_STATE *P) {
++  UINT64  Deadline;
++  I2cScl (P, 1);
++  if (FastPinIn (P, PIN_SCL)) {
++    return 1;
++  }
++  Deadline = PianoEarlyCounter () + UsToTicks (P->Freq, I2C_STRETCH_US);
++  while (!FastPinIn (P, PIN_SCL)) {
++    if (PianoEarlyCounter () >= Deadline) {
++      return 0;
++    }
++    DelayUs (P->Freq, 5U);
++  }
++  return 1;
++}
++
++STATIC VOID I2cStop (POGO_STATE *P) {
++  UINT64  Half = P->Freq / 1800000ULL;
++  if (Half == 0ULL) {
++    Half = 1ULL;
++  }
++  I2cSda (P, 0);
++  DelayTicks (Half);
++  (VOID)I2cSclHigh (P);
++  DelayTicks (Half);
++  I2cSda (P, 1);
++  DelayTicks (Half);
++}
++
++STATIC INTN I2cRecover (POGO_STATE *P) {
++  UINT64  Half = P->Freq / 1200000ULL;
++  UINT32  I;
++  if (Half == 0ULL) {
++    Half = 1ULL;
++  }
++  I2cSda (P, 1);
++  for (I = 0; (I < 9U) && !FastPinIn (P, PIN_SDA); ++I) {
++    I2cScl (P, 0);
++    DelayTicks (Half);
++    if (!I2cSclHigh (P)) {
++      return 0;
++    }
++    DelayTicks (Half);
++  }
++  I2cStop (P);
++  return FastPinIn (P, PIN_SDA) && FastPinIn (P, PIN_SCL);
++}
++
++STATIC INTN I2cStart (POGO_STATE *P) {
++  UINT64  Half = P->Freq / 1800000ULL;
++  if (Half == 0ULL) {
++    Half = 1ULL;
++  }
++  I2cSda (P, 1);
++  DelayTicks (Half);
++  if (!I2cSclHigh (P)) {
++    return 0;
++  }
++  DelayTicks (Half);
++  if (!FastPinIn (P, PIN_SDA)) {
++    return 0;
++  }
++  I2cSda (P, 0);
++  DelayTicks (Half);
++  I2cScl (P, 0);
++  DelayTicks (Half);
++  return 1;
++}
++
++STATIC INTN I2cBit (POGO_STATE *P, int Release, int *OutBit) {
++  UINT64  Setup = P->Freq / 4800000ULL;
++  UINT64  High  = P->Freq / 2800000ULL;
++  if (Setup == 0ULL) {
++    Setup = 1ULL;
++  }
++  if (High == 0ULL) {
++    High = 1ULL;
++  }
++  I2cSda (P, Release);
++  DelayTicks (Setup);
++  if (!I2cSclHigh (P)) {
++    return 0;
++  }
++  DelayTicks (High);
++  *OutBit = FastPinIn (P, PIN_SDA);
++  I2cScl (P, 0);
++  DelayTicks (Setup);
++  return 1;
++}
++
++STATIC INTN I2cWriteByte (POGO_STATE *P, PK_U8 B) {
++  int  Dummy = 0, Nack = 1;
++  int  I;
++  for (I = 7; I >= 0; --I) {
++    if (!I2cBit (P, (B >> I) & 1, &Dummy)) {
++      return 0;
++    }
++  }
++  if (!I2cBit (P, 1, &Nack)) {
++    return 0;
++  }
++  return !Nack;
++}
++
++STATIC INTN I2cReadByte (POGO_STATE *P, PK_U8 *Out, int Ack) {
++  PK_U8   V = 0;
++  int     Bit = 0, Dummy = 0;
++  UINT32  I;
++  for (I = 0; I < 8U; ++I) {
++    if (!I2cBit (P, 1, &Bit)) {
++      return 0;
++    }
++    V = (PK_U8)((V << 1) | (PK_U8)(Bit & 1));
++  }
++  if (!I2cBit (P, !Ack, &Dummy)) {
++    return 0;
++  }
++  *Out = V;
++  return 1;
++}
++
++STATIC INTN I2cXfer (POGO_STATE *P, const PK_U8 *W, UINTN Wn, PK_U8 *R, UINTN Rn) {
++  int      Ok = 1;
++  UINTN    I;
++  if ((!FastPinIn (P, PIN_SDA) || !FastPinIn (P, PIN_SCL)) && !I2cRecover (P)) {
++    return 0;
++  }
++  if (Wn || (Rn == 0U)) {
++    if (!I2cStart (P) || !I2cWriteByte (P, (PK_U8)(POGO_WN8030_ADDR << 1))) {
++      Ok = 0;
++    }
++    for (I = 0; Ok && (I < Wn); ++I) {
++      if (!I2cWriteByte (P, W[I])) {
++        Ok = 0;
++      }
++    }
++  }
++  if (Ok && Rn) {
++    if (!I2cStart (P) || !I2cWriteByte (P, (PK_U8)((POGO_WN8030_ADDR << 1) | 1U))) {
++      Ok = 0;
++    }
++    for (I = 0; Ok && (I < Rn); ++I) {
++      if (!I2cReadByte (P, &R[I], I + 1U < Rn)) {
++        Ok = 0;
++      }
++    }
++  }
++  I2cStop (P);
++  DelayUs (P->Freq, 6U);
++  return Ok;
++}
++
++/* ---------------------------------------------------------------------------
++ * Console queue + SimpleTextIn protocol
++ * --------------------------------------------------------------------------- */
++typedef struct {
++  VENDOR_DEVICE_PATH        Vendor;
++  EFI_DEVICE_PATH_PROTOCOL  End;
++} PIANO_COVER_DEVICE_PATH;
++
++STATIC PIANO_COVER_DEVICE_PATH  mPath = {
++  {
++    { HARDWARE_DEVICE_PATH, HW_VENDOR_DP, { sizeof (VENDOR_DEVICE_PATH), 0 } },
++    { 0x5B2E7A41, 0x9C63, 0x4F18, { 0xB2, 0xD0, 0x14, 0x88, 0x37, 0x6A, 0xE9, 0x2F } }
++  },
++  { END_DEVICE_PATH_TYPE, END_ENTIRE_DEVICE_PATH_SUBTYPE, { sizeof (EFI_DEVICE_PATH_PROTOCOL), 0 } }
++};
++
++STATIC EFI_HANDLE    mHandle;
++STATIC EFI_EVENT     mTimer;
++STATIC EFI_EVENT     mRetryTimer;
++STATIC VOID          *mFsRegistration;
++STATIC EFI_EVENT     mExitEvent;
++
++STATIC EFI_INPUT_KEY  mQueue[QUEUE_SIZE];
++STATIC UINTN          mHead;
++STATIC UINTN          mCount;
++
++STATIC BOOLEAN  mStarted;           /* timer armed (runtime reached) */
++STATIC BOOLEAN  mHardwareReady;     /* pins + rails done */
++STATIC BOOLEAN  mInitFailed;
++STATIC BOOLEAN  mBootServicesExited;
++STATIC UINTN    mRepeatTick;
++STATIC UINT64   mCntFrq;
++
++STATIC
++EFI_STATUS
++EFIAPI
++KeyReset (
++  IN EFI_SIMPLE_TEXT_INPUT_PROTOCOL  *This,
++  IN BOOLEAN                         ExtendedVerification
++  )
++{
++  EFI_TPL  Tpl = gBS->RaiseTPL (TPL_NOTIFY);
++  (VOID)This;
++  (VOID)ExtendedVerification;
++  mHead  = 0;
++  mCount = 0;
++  pk_key_reset (&mKeyState);
++  gBS->RestoreTPL (Tpl);
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++KeyRead (
++  IN  EFI_SIMPLE_TEXT_INPUT_PROTOCOL  *This,
++  OUT EFI_INPUT_KEY                   *Key
++  )
++{
++  EFI_TPL  Tpl;
++  (VOID)This;
++  if (Key == NULL) {
++    return EFI_INVALID_PARAMETER;
++  }
++  Tpl = gBS->RaiseTPL (TPL_NOTIFY);
++  if (mCount == 0) {
++    gBS->RestoreTPL (Tpl);
++    return EFI_NOT_READY;
++  }
++  *Key  = mQueue[mHead];
++  mHead = (mHead + 1U) % QUEUE_SIZE;
++  mCount--;
++  gBS->RestoreTPL (Tpl);
++  return EFI_SUCCESS;
++}
++
++STATIC EFI_SIMPLE_TEXT_INPUT_PROTOCOL  mInput = { KeyReset, KeyRead, NULL };
++
++STATIC
++VOID
++EFIAPI
++KeyWait (
++  IN EFI_EVENT  Event,
++  IN VOID       *Context
++  )
++{
++  (VOID)Context;
++  if (mCount != 0) {
++    gBS->SignalEvent (Event);
++  }
++}
++
++STATIC
++VOID
++PushKey (
++  IN UINT16  Scan,
++  IN CHAR16  Unicode
++  )
++{
++  EFI_TPL  Tpl = gBS->RaiseTPL (TPL_NOTIFY);
++  if (mCount < QUEUE_SIZE) {
++    UINTN  Idx = (mHead + mCount) % QUEUE_SIZE;
++    mQueue[Idx].ScanCode    = Scan;
++    mQueue[Idx].UnicodeChar = Unicode;
++    mCount++;
++    gBS->SignalEvent (mInput.WaitForKey);
++  }
++  gBS->RestoreTPL (Tpl);
++}
++
++/* ---------------------------------------------------------------------------
++ * ESP diagnostic log - LogMilestone writes one line and FLUSHES immediately so a
++ * forced power-cycle still lands the FAT32 directory entry (FatDxe caches Write).
++ * Milestones only; the STEP_RUNTIME hot path never writes.
++ * --------------------------------------------------------------------------- */
++#define PKDBG_LOG_NAME  L"\\EFI\\UniXNU\\kbd-debug.log"
++#define PKDBG_PRE_LINES 8
++#define PKDBG_LINE_MAX  160   /* v6: room for the [+Xms] stamp + the old 128 B body */
++
++STATIC EFI_FILE_PROTOCOL  *mLogFile;
++STATIC UINTN               mLogPos;
++STATIC UINT8               mLogState;   /* 0 = uninit, 1 = ready, 2 = disabled */
++STATIC CHAR8               mLogPre[PKDBG_PRE_LINES][PKDBG_LINE_MAX];
++STATIC UINTN               mLogPreN;
++STATIC UINT64              mLogT0;      /* v6: driver-entry cntvct for the [+Xms] stamp */
++STATIC UINT64              mLogFreq;    /* v6: cntfrq in Hz (0 = stamp suppressed) */
++
++STATIC VOID LogOpen (VOID) {
++  EFI_STATUS                       Status;
++  EFI_HANDLE                       *Handles = NULL;
++  UINTN                            Count = 0;
++  UINTN                            Index;
++  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs;
++  EFI_FILE_PROTOCOL                *Root;
++  EFI_FILE_PROTOCOL                *File;
++
++  if (mLogState != 0) {
++    return;
++  }
++  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &Count, &Handles);
++  if (EFI_ERROR (Status) || (Handles == NULL)) {
++    return;
++  }
++  for (Index = 0; (Index < Count) && (mLogFile == NULL); ++Index) {
++    Root = NULL;
++    File = NULL;
++    if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs))) {
++      continue;
++    }
++    if (EFI_ERROR (Fs->OpenVolume (Fs, &Root))) {
++      continue;
++    }
++    /* Rebuild: delete a stale log from a previous boot, then create fresh. */
++    Status = Root->Open (Root, &File, PKDBG_LOG_NAME, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
++    if (!EFI_ERROR (Status)) {
++      (VOID)File->Delete (File);
++      File = NULL;
++    }
++    Status = Root->Open (Root, &File, PKDBG_LOG_NAME,
++                         EFI_FILE_MODE_CREATE | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_READ, 0);
++    if (EFI_ERROR (Status)) {
++      Root->Close (Root);
++      continue;
++    }
++    mLogFile = File;
++    mLogPos  = 0;
++    mLogState = 1;
++    Root->Close (Root);
++  }
++  FreePool (Handles);
++
++  if (mLogState == 1) {
++    UINTN  I;
++    for (I = 0; I < mLogPreN; ++I) {
++      UINTN  Len = AsciiStrLen (mLogPre[I]);
++      UINTN  W   = Len;
++      if (Len != 0) {
++        if (!EFI_ERROR (mLogFile->SetPosition (mLogFile, (UINT64)mLogPos))) {
++          (VOID)mLogFile->Write (mLogFile, &W, mLogPre[I]);
++          (VOID)mLogFile->Flush (mLogFile);
++          mLogPos += Len;
++        }
++      }
++    }
++    mLogPreN = 0;
++  }
++}
++
++STATIC
++VOID
++LogMilestone (
++  IN CONST CHAR8  *Msg
++  )
++{
++  CHAR8   Line[PKDBG_LINE_MAX];
++  CHAR8   Head[24];
++  UINTN   HeadLen;
++  UINTN   Len;
++  UINTN   Total;
++  UINTN   W;
++  UINT32  Ms;
++
++  if (mLogState == 2) {
++    return;
++  }
++  if (mLogState != 1) {
++    LogOpen ();
++  }
++
++  /* v6 (agy v5-all5 Sec 5.2): [+Xms] = cntvct delta since the driver entry,
++   * scaled by cntfrq. Before the entry point ran (or off-target) mLogFreq
++   * is 0 and the stamp reads +0 ms. */
++  Ms = 0;
++  if (mLogFreq != 0ULL) {
++    Ms = (UINT32)(((PianoEarlyCounter () - mLogT0) * 1000ULL) / mLogFreq);
++  }
++  HeadLen = AsciiSPrint (Head, sizeof (Head), "[+%ums] ", Ms);
++  Len     = AsciiSPrint (Line + HeadLen, sizeof (Line) - HeadLen, "PKDBG: %a\n", Msg);
++  Total   = HeadLen + Len;
++  if (Total >= sizeof (Line)) {
++    Total = sizeof (Line) - 1U;   /* clamp: never write past the buffer */
++    Line[Total] = '\0';
++  }
++
++  if (mLogState != 1) {
++    /* ESP not writable yet: keep the stamped line in the RAM ring. */
++    if (mLogPreN < PKDBG_PRE_LINES) {
++      CopyMem (mLogPre[mLogPreN], Line, Total);
++      mLogPre[mLogPreN][Total] = '\0';
++      mLogPreN++;
++    }
++    return;
++  }
++
++  W = Total;
++  if (EFI_ERROR (mLogFile->SetPosition (mLogFile, (UINT64)mLogPos))) {
++    mLogState = 2;
++    return;
++  }
++  if (EFI_ERROR (mLogFile->Write (mLogFile, &W, Line))) {
++    mLogState = 2;
++    return;
++  }
++  (VOID)mLogFile->Flush (mLogFile);   /* the whole point: flush length to FAT32 now */
++  mLogPos += W;
++}
++
++STATIC
++VOID
++LogMilestoneU32 (
++  IN CONST CHAR8  *Prefix,
++  IN UINT32       Value
++  )
++{
++  CHAR8  Msg[PKDBG_LINE_MAX];
++  AsciiSPrint (Msg, sizeof (Msg), "%a%x", Prefix, Value);
++  LogMilestone (Msg);
++}
++
++/* ---------------------------------------------------------------------------
++ * Frame report - EarlyPogo.c:146-211 with the key output extended to the full
++ * EFI_INPUT_KEY state machine (pk_key_step_report instead of MapHidUsageToEvent).
++ * --------------------------------------------------------------------------- */
++STATIC
++VOID
++PogoFrameReport (
++  IN POGO_STATE          *P,
++  IN const PK_U8          Frame[POGO_FRAME_BYTES]
++  )
++{
++  PK_U32  Pos = 3U;
++  PK_U8   Ftype = Frame[2];
++
++  if ((Frame[0] & 0x7FU) != 0x57U) {
++    return;
++  }
++  if ((Ftype != 0x39U) && (Ftype != 0x4AU) && (Ftype != 0x5BU) && (Ftype != 0x6CU)) {
++    return;
++  }
++
++  while (Pos < POGO_FRAME_BYTES) {
++    PK_U8   Id = Frame[Pos];
++    PK_U32  Len;
++
++    if (Id == 0U) {
++      break;
++    }
++    if (Id == 0x02U) {
++      Len = 8U;
++    } else if (Id == 0x05U) {
++      Len = 9U;
++    } else if (Id == 0x06U) {
++      Len = 5U;
++    } else if (Id == 0x19U) {
++      Len = 27U;
++    } else if (Id == 0x22U) {
++      Len = 16U;
++    } else if (Id == 0x23U) {
++      Len = 32U;
++    } else if ((Id == 0x24U) || (Id == 0x26U)) {
++      Len = POGO_FRAME_BYTES - Pos;
++    } else {
++      break;
++    }
++    if (Pos + Len > POGO_FRAME_BYTES) {
++      break;
++    }
++
++    if (Id == 0x05U) {
++      /* EP:166-183: any valid keyboard report proves the cover is attached; the
++       * key output goes through the key state machine (full EFI_INPUT_KEY). */
++      if (!P->Attached) {
++        P->AttachKnown = 1;
++        P->Attached = 1;
++        P->State = POGO_STATE_READY;
++        P->JustAttached = 1;
++      }
++      {
++        PK_KEY_EVENT  Evs[6];
++        PK_U32        N = pk_key_step_report (&mKeyState, Frame + Pos, mInputEnabled, Evs, 6);
++        PK_U32        K;
++        for (K = 0; K < N; ++K) {
++          PushKey (Evs[K].ScanCode, Evs[K].UnicodeChar);
++        }
++      }
++    } else if (((Id == 0x22U) || (Id == 0x23U) || (Id == 0x24U) || (Id == 0x26U)) &&
++               (Len >= 12U) && (Frame[Pos + 2] == 0x38U) && (Frame[Pos + 3] == 0x80U)) {
++      if (Frame[Pos + 4] == 0xA2U) {
++        int  NowAttached = (Frame[Pos + 9] & 1U) != 0;
++        if (!P->AttachKnown || (P->Attached != NowAttached)) {
++          P->AttachKnown = 1;
++          P->Attached = NowAttached;
++          if (NowAttached) {
++            P->State = POGO_STATE_READY;
++            P->JustAttached = 1;
++          } else {
++            P->State = POGO_STATE_OFF;
++            pk_key_reset (&mKeyState);
++          }
++        }
++      }
++    }
++    Pos += Len;
++  }
++}
++
++/* ---------------------------------------------------------------------------
++ * Fail soft + teardown - EarlyPogo.c:802-824, verbatim
++ * --------------------------------------------------------------------------- */
++STATIC VOID PianoEarlyPogoStop (POGO_STATE *P);
++
++STATIC VOID PogoFailSoft (POGO_STATE *P) {
++  int  Failed = P->Step;
++  PianoEarlyPogoStop (P);
++  P->FailStep = Failed ? Failed : 99;
++  P->State = POGO_STATE_OFF;
++  P->Step = POGO_STEP_OFF;
++}
++
++STATIC VOID PianoEarlyPogoStop (POGO_STATE *P) {
++  if (P == NULL) {
++    return;
++  }
++  /* EP:802-824 clean power-off: sleep+reset low, 10 ms, ldob14 off, ldob11 off,
++   * restore IRQ + pins. */
++  if (P->Pins[PIN_SLEEP].Saved && P->Pins[PIN_RESET].Saved && P->RailsOn) {
++    (VOID)DrivePin (P, PIN_SLEEP, 0);
++    (VOID)DrivePin (P, PIN_RESET, 0);
++    DelayUs (P->Freq, 10000U);
++  }
++  if (P->RailsOn) {
++    if (P->AddrL14) {
++      (VOID)RpmhVoteRail (P->RscVer, P->Freq, P->AddrL14, 0U, 0U, 0U);
++    }
++    if (P->AddrL11) {
++      (VOID)RpmhVoteRail (P->RscVer, P->Freq, P->AddrL11, 0U, 0U, 0U);
++    }
++    P->RailsOn = 0;
++  }
++  if (P->IrqArmed && P->Pins[PIN_IRQ].Saved) {
++    (VOID)Wr32 (TLMM_ICFG (97U), P->Pins[PIN_IRQ].IntrCfg);
++    (VOID)Wr32 (TLMM_ISTAT (97U), 0U);
++    P->IrqArmed = 0;
++  }
++  {
++    int  I;
++    for (I = 4; I >= 0; --I) {
++      if (P->Pins[I].Saved && P->Pins[I].Changed) {
++        (VOID)Wr32 (TLMM_IO (P->Pins[I].Gpio), P->Pins[I].Io & 2U);
++        (VOID)Wr32 (TLMM_CTL (P->Pins[I].Gpio), P->Pins[I].Ctl);
++        P->Pins[I].Changed = 0;
++      }
++    }
++  }
++  P->Step = POGO_STEP_OFF;
++  P->State = POGO_STATE_OFF;
++}
++
++/* ---------------------------------------------------------------------------
++ * Bring-up start - EarlyPogo.c:573-621 (the LZ4 prologue 560-572 is replaced by
++ * the ESP firmware loader in LoadFirmware). FwImg: 64 B header @0 + code @64.
++ * --------------------------------------------------------------------------- */
++STATIC VOID PianoEarlyPogoStart (POGO_STATE *P, const PK_U8 *FwImg, PK_U32 CodeBytes, UINT64 Freq) {
++  PK_U8  HdrCheck[POGO_HDR_WIRE];
++
++  pogo_zero ((PK_U8 *)P, (PK_U32)sizeof (*P));
++  P->State = POGO_STATE_OFF;
++  P->Step  = POGO_STEP_OFF;
++  P->Freq  = Freq;
++  if (!FwImg || (CodeBytes < 4U) || (Freq < 1000000ULL)) {
++    P->FailStep = 91;
++    return;
++  }
++
++  /* EP:573-578: validate the header+code buffer (magic + code size + byte sum). */
++  if (PianoPogoBuildHeader (FwImg, FwImg + 64, CodeBytes, HdrCheck) != 0) {
++    P->FailStep = 94;
++    return;
++  }
++  P->FwImg = FwImg;
++  P->CodeBytes = CodeBytes;
++
++  /* EP:580-583: resolve ldob11 / ldob14 and verify apps RSC DRV-2. */
++  if ((LookupCmdDbPhys ("ldob11", &P->AddrL11) != 0) ||
++      (LookupCmdDbPhys ("ldob14", &P->AddrL14) != 0)) {
++    P->FailStep = 95;
++    return;
++  }
++  LogMilestone ("cmd-db: ldob11/ldob14 ok");
++  if (!Rd32 (RSC_DRV2_BASE, &P->RscVer) || !P->RscVer) {
++    P->FailStep = 96;
++    return;
++  }
++  LogMilestoneU32 ("rsc: ver=0x", P->RscVer);
++
++  /* EP:585-587: save TLMM pin states. */
++  if (!SavePin (P, PIN_SDA, 56U) || !SavePin (P, PIN_SCL, 57U) ||
++      !SavePin (P, PIN_RESET, 188U) || !SavePin (P, PIN_SLEEP, 3U) ||
++      !SavePin (P, PIN_IRQ, 97U)) {
++    P->FailStep = 97;
++    return;
++  }
++
++  /* EP:589-600: hold RESET & SLEEP low, SDA/SCL open-drain released. */
++  P->SdaLowCtl = MakePinCtl (&P->Pins[PIN_SDA], CTL_PULL_UP, 1);
++  P->SdaRelCtl = MakePinCtl (&P->Pins[PIN_SDA], CTL_PULL_UP, 0);
++  P->SclLowCtl = MakePinCtl (&P->Pins[PIN_SCL], CTL_PULL_UP, 1);
++  P->SclRelCtl = MakePinCtl (&P->Pins[PIN_SCL], CTL_PULL_UP, 0);
++  if (!DrivePin (P, PIN_RESET, 0) || !DrivePin (P, PIN_SLEEP, 0) ||
++      !DrivePin (P, PIN_SDA, 0) || !DrivePin (P, PIN_SCL, 0) ||
++      !SetPin (P, PIN_RESET, 0U, 1) || !SetPin (P, PIN_SLEEP, CTL_PULL_DN, 1) ||
++      !SetPin (P, PIN_SDA, CTL_PULL_UP, 0) || !SetPin (P, PIN_SCL, CTL_PULL_UP, 0)) {
++    P->Step = 98;
++    PogoFailSoft (P);
++    return;
++  }
++
++  /* EP:602-612: vddio (ldob11 1.8 V) strictly BEFORE dvdd (ldob14 3.3 V). */
++  if (!RpmhVoteRail (P->RscVer, P->Freq, P->AddrL11, 1800U, 1U, 7U)) {
++    P->Step = 81;
++    PogoFailSoft (P);
++    return;
++  }
++  P->RailsOn = 1;
++  if (!RpmhVoteRail (P->RscVer, P->Freq, P->AddrL14, 3296U, 1U, 7U)) {
++    P->Step = 82;
++    PogoFailSoft (P);
++    return;
++  }
++
++  /* EP:614-621: release RESET after 5 ms. v6 (agy v5-all5 Sec 5.2 speedup B):
++   * the bare 500 ms boot-ROM wait becomes an adaptive probe - SLEEP rises
++   * 30 ms after RESET, then POGO_STEP_WAKE_WAIT/BOOT_ID_RD retry the
++   * {0x5C,0x04} write + read-0xC8 check every 40 ms inside a 500 ms window
++   * (12 attempts max) instead of failing soft on the first NACK; a live MCU
++   * typically answers 0xC8 in ~120 ms. */
++  DelayUs (P->Freq, 5000U);
++  (VOID)DrivePin (P, PIN_RESET, 1);
++  P->State = POGO_STATE_SYNC;
++  P->Step = POGO_STEP_BOOTROM_WAIT;
++  P->NextTick = PianoEarlyCounter () + UsToTicks (P->Freq, 30000U);
++}
++
++/* ---------------------------------------------------------------------------
++ * Non-blocking poll - EarlyPogo.c:623-795, verbatim state machine
++ * --------------------------------------------------------------------------- */
++STATIC UINTN PianoEarlyPogoPoll (POGO_STATE *P, UINT64 NowTicks) {
++  if ((P == NULL) || (P->Step == POGO_STEP_OFF)) {
++    return POGO_EV_NONE;
++  }
++
++  if (P->Step != POGO_STEP_RUNTIME) {
++    PK_U8   Cmd2[2] = { POGO_WN8030_REG_ROM, 0U };
++    PK_U8   Reg = POGO_WN8030_REG_ROM, Val = 0U;
++    PK_U8   Wire[POGO_DATA_WIRE];
++
++    if (NowTicks < P->NextTick) {
++      return POGO_EV_NONE;
++    }
++
++    switch (P->Step) {
++      case POGO_STEP_BOOTROM_WAIT:
++        (VOID)DrivePin (P, PIN_SLEEP, 1);
++        /* v6: the old 500 ms hard wait is now the probe window budget. */
++        P->BootProbes = 0;
++        P->BootDeadline = PianoEarlyCounter () + UsToTicks (P->Freq, 500000U);
++        P->Step = POGO_STEP_WAKE_WAIT;
++        P->NextTick = PianoEarlyCounter () + UsToTicks (P->Freq, 50000U);
++        return POGO_EV_NONE;
++
++      case POGO_STEP_WAKE_WAIT:
++        Cmd2[1] = 0x04U;
++        if (!I2cXfer (P, Cmd2, 2U, NULL, 0U)) {
++          /* v6: a NACK means the MCU is still booting - retry inside the
++           * window instead of PogoFailSoft (agy Sec 5.2: a NACK is not fatal - retry).
++           * v6r2 (lead review): leave the bus clean after a NACKed probe -
++           * I2cRecover ends in a full I2cStop and toggles up to 9 clocks
++           * when the MCU holds SDA low mid-transaction. */
++          (VOID)I2cRecover (P);
++          if ((++P->BootProbes >= 12U) || (PianoEarlyCounter () > P->BootDeadline)) {
++            PogoFailSoft (P);
++            return POGO_EV_NONE;
++          }
++          P->NextTick = PianoEarlyCounter () + UsToTicks (P->Freq, 40000U);
++          return POGO_EV_NONE;
++        }
++        P->Step = POGO_STEP_BOOT_ID_RD;
++        P->NextTick = PianoEarlyCounter () + UsToTicks (P->Freq, 3000U);
++        return POGO_EV_NONE;
++
++      case POGO_STEP_BOOT_ID_RD:
++        if (!I2cXfer (P, &Reg, 1U, &Val, 1U) || (Val != POGO_WN8030_BOOT_ID)) {
++          /* v6: unreadable / wrong id = not in boot-ROM mode yet; retry.
++           * v6r2 (lead review): same bus-clean rule as the probe write. */
++          (VOID)I2cRecover (P);
++          if ((++P->BootProbes >= 12U) || (PianoEarlyCounter () > P->BootDeadline)) {
++            PogoFailSoft (P);
++            return POGO_EV_NONE;
++          }
++          P->Step = POGO_STEP_WAKE_WAIT;
++          P->NextTick = PianoEarlyCounter () + UsToTicks (P->Freq, 40000U);
++          return POGO_EV_NONE;
++        }
++        /* v6r2 (lead review): the MCU just reported its boot id - settle
++         * 5 ms (the EarlyPogo-original per-step gap) before the next
++         * command ({0x5C,0x05} -> BOOT_STATE_RD). */
++        DelayUs (P->Freq, 5000U);
++        LogMilestone ("rom: id=0xc8");
++        Cmd2[1] = 0x05U;
++        if (!I2cXfer (P, Cmd2, 2U, NULL, 0U)) {
++          PogoFailSoft (P);
++          return POGO_EV_NONE;
++        }
++        P->Step = POGO_STEP_BOOT_STATE_RD;
++        P->NextTick = PianoEarlyCounter () + UsToTicks (P->Freq, 3000U);
++        return POGO_EV_NONE;
++
++      case POGO_STEP_BOOT_STATE_RD:
++        if (!I2cXfer (P, &Reg, 1U, &Val, 1U) || (Val != 0U)) {
++          PogoFailSoft (P);
++          return POGO_EV_NONE;
++        }
++        if ((PianoPogoBuildHeader (P->FwImg, P->FwImg + 64, P->CodeBytes, Wire) != 0) ||
++            !I2cXfer (P, Wire, POGO_HDR_WIRE, NULL, 0U)) {
++          PogoFailSoft (P);
++          return POGO_EV_NONE;
++        }
++        P->Step = POGO_STEP_HDR_STATE_CMD;
++        P->NextTick = PianoEarlyCounter () + UsToTicks (P->Freq, 3000U);
++        return POGO_EV_NONE;
++
++      case POGO_STEP_HDR_STATE_CMD:
++        Cmd2[1] = 0x05U;
++        if (!I2cXfer (P, Cmd2, 2U, NULL, 0U)) {
++          PogoFailSoft (P);
++          return POGO_EV_NONE;
++        }
++        P->Step = POGO_STEP_HDR_STATE_RD;
++        P->NextTick = PianoEarlyCounter () + UsToTicks (P->Freq, 3000U);
++        return POGO_EV_NONE;
++
++      case POGO_STEP_HDR_STATE_RD:
++        if (!I2cXfer (P, &Reg, 1U, &Val, 1U) || (Val != 1U)) {
++          PogoFailSoft (P);
++          return POGO_EV_NONE;
++        }
++        P->Offset = 0;
++        P->Step = POGO_STEP_DATA;
++        P->NextTick = PianoEarlyCounter ();
++        return POGO_EV_NONE;
++
++      case POGO_STEP_DATA: {
++        /* v6r2 (lead review of agy Sec 5.2 speedup A): 4 blocks per tick -
++         * 8 was flagged high-risk. The between-block DelayUs is the
++         * EarlyPogo-original 3000 us (not 2500). A NACKed block ends the
++         * tick IMMEDIATELY and does NOT advance Offset/Chunk - the same
++         * block is retried on the next tick, 3 retries max (DataNaks), then
++         * fail soft. 101 blocks finish in ~26 ticks (~0.6 s total). */
++        PK_U32  B;
++        for (B = 0; (B < 4U) && (P->Offset < P->CodeBytes); ++B) {
++          PK_U32  Chunk = PianoPogoBuildData (P->FwImg + 64, P->CodeBytes, P->Offset, Wire);
++          if (!Chunk) {
++            PogoFailSoft (P);
++            return POGO_EV_NONE;
++          }
++          if (!I2cXfer (P, Wire, POGO_DATA_WIRE, NULL, 0U)) {
++            if (++P->DataNaks > 3U) {
++              PogoFailSoft (P);
++            }
++            P->NextTick = PianoEarlyCounter () + UsToTicks (P->Freq, 3000U);
++            return POGO_EV_NONE;
++          }
++          P->DataNaks = 0;
++          P->Offset += Chunk;
++          if (P->Offset >= P->CodeBytes) {
++            break;
++          }
++          DelayUs (P->Freq, 3000U);
++        }
++        if (P->Offset >= P->CodeBytes) {
++          P->Step = POGO_STEP_VERIFY_CMD;
++        }
++        P->NextTick = PianoEarlyCounter () + UsToTicks (P->Freq, 3000U);
++        return POGO_EV_NONE;
++      }
++
++      case POGO_STEP_VERIFY_CMD:
++        Cmd2[1] = 0x08U;
++        if (!I2cXfer (P, Cmd2, 2U, NULL, 0U)) {
++          PogoFailSoft (P);
++          return POGO_EV_NONE;
++        }
++        P->Step = POGO_STEP_VERIFY_STATE_CMD;
++        P->NextTick = PianoEarlyCounter () + UsToTicks (P->Freq, 13000U);
++        return POGO_EV_NONE;
++
++      case POGO_STEP_VERIFY_STATE_CMD:
++        Cmd2[1] = 0x05U;
++        if (!I2cXfer (P, Cmd2, 2U, NULL, 0U)) {
++          PogoFailSoft (P);
++          return POGO_EV_NONE;
++        }
++        P->Step = POGO_STEP_VERIFY_STATE_RD;
++        P->NextTick = PianoEarlyCounter () + UsToTicks (P->Freq, 3000U);
++        return POGO_EV_NONE;
++
++      case POGO_STEP_VERIFY_STATE_RD:
++        if (!I2cXfer (P, &Reg, 1U, &Val, 1U) || (Val != 3U)) {
++          PogoFailSoft (P);
++          return POGO_EV_NONE;
++        }
++        LogMilestone ("rom: verify=3");
++        Cmd2[1] = 0x09U;
++        if (!I2cXfer (P, Cmd2, 2U, NULL, 0U)) {
++          PogoFailSoft (P);
++          return POGO_EV_NONE;
++        }
++        P->Step = POGO_STEP_START_WAIT;
++        P->NextTick = PianoEarlyCounter () + UsToTicks (P->Freq, 55000U);
++        return POGO_EV_NONE;
++
++      case POGO_STEP_START_WAIT: {
++        int  OkVer = 0, OkPwr = 0;
++        int  Try;
++        /* EP:761-766: arm the GPIO97 rising-edge latch (interrupt masked). */
++        (VOID)SetPin (P, PIN_IRQ, P->Pins[PIN_IRQ].Ctl & 3U, 0);
++        {
++          UINT32  Cfg = (P->Pins[PIN_IRQ].IntrCfg & ~(0x1FU | (7U << 8))) | (1U << 4) | (1U << 2) | (1U << 1) | (3U << 8);
++          (VOID)Wr32 (TLMM_ICFG (97U), Cfg);
++          (VOID)Wr32 (TLMM_ISTAT (97U), 0U);
++        }
++        P->IrqArmed = 1;
++
++        PianoPogoBuildVersionCmd (Wire);
++        for (Try = 0; (Try < 3) && !OkVer; ++Try) {
++          OkVer = I2cXfer (P, Wire, POGO_CMD_WIRE, NULL, 0U);
++          if (!OkVer) {
++            DelayUs (P->Freq, 10000U);
++          }
++        }
++        if (!OkVer) {
++          P->RunErrs++;
++        }
++        DelayUs (P->Freq, 3000U);
++        PianoPogoBuildRuntimeCmd (POGO_CMD_KEYBOARD_POWER, 1U, Wire);
++        for (Try = 0; (Try < 3) && !OkPwr; ++Try) {
++          OkPwr = I2cXfer (P, Wire, POGO_CMD_WIRE, NULL, 0U);
++          if (!OkPwr) {
++            DelayUs (P->Freq, 10000U);
++          }
++        }
++        if (!OkPwr) {
++          P->RunErrs++;
++        }
++        DelayUs (P->Freq, 3000U);
++
++        P->Step = POGO_STEP_RUNTIME;
++        P->LastReadTick = PianoEarlyCounter () - UsToTicks (P->Freq, 50000U);
++        P->KeepaliveTick = PianoEarlyCounter () + UsToTicks (P->Freq, 12000000U);
++        P->CmdRetryTick = PianoEarlyCounter () + UsToTicks (P->Freq, 350000U);
++        P->CmdRetries = 0;
++        LogMilestone ("run: runtime");
++        return POGO_EV_NONE;
++      }
++
++      default:
++        PogoFailSoft (P);
++        return POGO_EV_NONE;
++    }
++  }
++
++  /* STEP_RUNTIME: retry cover power while unattached, keepalive once attached. */
++  if (!P->AttachKnown && (P->CmdRetries < 4U) && (NowTicks >= P->CmdRetryTick)) {
++    PK_U8  Wire[POGO_CMD_WIRE];
++    PianoPogoBuildRuntimeCmd (POGO_CMD_KEYBOARD_POWER, 1U, Wire);
++    if (!I2cXfer (P, Wire, POGO_CMD_WIRE, NULL, 0U)) {
++      P->RunErrs++;
++    }
++    DelayUs (P->Freq, 3000U);
++    P->CmdRetries++;
++    P->CmdRetryTick = NowTicks + UsToTicks (P->Freq, 400000U);
++  }
++  if (P->Attached && (NowTicks >= P->KeepaliveTick)) {
++    PK_U8  Wire[POGO_CMD_WIRE];
++    PianoPogoBuildRuntimeCmd (POGO_CMD_KEYBOARD_POWER, 1U, Wire);
++    (VOID)I2cXfer (P, Wire, POGO_CMD_WIRE, NULL, 0U);
++    P->KeepaliveTick = NowTicks + UsToTicks (P->Freq, 12000000U);
++  }
++
++  {
++    UINT32  Ist = 0;
++    int     Edge = (P->IrqArmed && Rd32 (TLMM_ISTAT (97U), &Ist) && (Ist & 1U));
++    int     Fallback;
++    int     DoRead;
++    if (Edge) {
++      (VOID)Wr32 (TLMM_ISTAT (97U), 0U);
++      P->EdgeSeen = 1;
++    }
++    Fallback = (!P->EdgeSeen || !P->AttachKnown) && (NowTicks - P->LastReadTick >= UsToTicks (P->Freq, 50000U));
++    DoRead = Edge || P->ReadAgain || Fallback;
++    if (!DoRead) {
++      return POGO_EV_NONE;
++    }
++
++    P->ReadAgain = 0;
++    P->LastReadTick = NowTicks;
++    {
++      PK_U8   RunReg = POGO_WN8030_REG_RUN;
++      PK_U8   Frame[POGO_FRAME_BYTES];
++      if (!I2cXfer (P, &RunReg, 1U, Frame, POGO_FRAME_BYTES)) {
++        P->RunErrs++;
++        if (++P->ReadErrors >= 32U) {
++          PogoFailSoft (P);
++        } else if (P->ReadErrors <= 3U) {
++          P->ReadAgain = 1;
++        }
++        return POGO_EV_NONE;
++      }
++      P->ReadErrors = 0;
++      P->RunReads++;
++      P->LastHdr[0] = Frame[0];
++      P->LastHdr[1] = Frame[2];
++      P->LastHdr[2] = Frame[3];
++      P->LastHdr[3] = Frame[7];
++
++      {
++        int      ValidHdr = ((Frame[0] & 0x7FU) == 0x57U) &&
++                            ((Frame[2] == 0x39U) || (Frame[2] == 0x4AU) ||
++                             (Frame[2] == 0x5BU) || (Frame[2] == 0x6CU));
++        UINT32   I;
++        if (!ValidHdr) {
++          return POGO_EV_NONE;
++        }
++
++        /* Deduplicate speculative polls. */
++        if (!Edge) {
++          int  Same = 1;
++          for (I = 0; I < POGO_FRAME_BYTES; ++I) {
++            if (Frame[I] != P->LastFrame[I]) {
++              Same = 0;
++              break;
++            }
++          }
++          if (Same) {
++            return POGO_EV_NONE;
++          }
++        }
++        for (I = 0; I < POGO_FRAME_BYTES; ++I) {
++          P->LastFrame[I] = Frame[I];
++        }
++        P->RunValid++;
++        P->ReadAgain = 1;
++
++        {
++          int  WasAttached = P->Attached;
++          PogoFrameReport (P, Frame);
++          if (!WasAttached && P->Attached) {
++            PK_U8  Wire[POGO_CMD_WIRE];
++            int    OkBl;
++            PianoPogoBuildRuntimeCmd (POGO_CMD_TOUCHPAD, 1U, Wire);
++            (VOID)I2cXfer (P, Wire, POGO_CMD_WIRE, NULL, 0U);
++            DelayUs (P->Freq, 3000U);
++            PianoPogoBuildRuntimeCmd (POGO_CMD_KEYBOARD_POWER, 1U, Wire);
++            (VOID)I2cXfer (P, Wire, POGO_CMD_WIRE, NULL, 0U);
++            DelayUs (P->Freq, 3000U);
++            PianoPogoBuildRuntimeCmd (POGO_CMD_BACKLIGHT, POGO_BACKLIGHT_LEVEL, Wire);
++            OkBl = I2cXfer (P, Wire, POGO_CMD_WIRE, NULL, 0U);
++            if (!OkBl) {
++              DelayUs (P->Freq, 3000U);
++              OkBl = I2cXfer (P, Wire, POGO_CMD_WIRE, NULL, 0U);
++            }
++            P->KeepaliveTick = NowTicks + UsToTicks (P->Freq, 12000000U);
++            LogMilestone (OkBl ? "run: attach=1 bl=80" : "run: attach=1 bl=err");
++          }
++        }
++      }
++    }
++  }
++  return POGO_EV_NONE;
++}
++
++/* ---------------------------------------------------------------------------
++ * Firmware loader - reads ESP \EFI\UniXNU\MCU_Upgrade.bin and copies
++ * FileBuf[0x7FC0 .. 0x8000+CodeBytes] (64 B header + code) into mFwDst.
++ * --------------------------------------------------------------------------- */
++#define FW_PATH          L"\\EFI\\UniXNU\\MCU_Upgrade.bin"
++#define FW_HDR_OFF       0x7FC0U
++#define FW_CODE_OFF      0x8000U
++#define FW_DST_CAP       0x10000U
++#define FW_MIN_SIZE      0x8004U
++
++STATIC BOOLEAN LoadFirmware (VOID) {
++  EFI_STATUS                       Status;
++  EFI_HANDLE                       *Handles = NULL;
++  UINTN                            Count = 0;
++  UINTN                            Index;
++  BOOLEAN                          Ok = FALSE;
++
++  if (mFwDst != NULL) {
++    return TRUE;   /* already loaded */
++  }
++
++  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &Count, &Handles);
++  if (EFI_ERROR (Status) || (Handles == NULL)) {
++    return FALSE;
++  }
++
++  for (Index = 0; (Index < Count) && !Ok; ++Index) {
++    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs;
++    EFI_FILE_PROTOCOL                *Root = NULL;
++    EFI_FILE_PROTOCOL                *File = NULL;
++    EFI_FILE_INFO                    *Info = NULL;
++    UINTN                            InfoSize = 0;
++    UINT8                            *FileBuf = NULL;
++    UINTN                            ReadSize;
++    UINT32                           FileSize;
++    UINT32                           CodeBytes;
++    UINT8                            *Dst;
++
++    if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs))) {
++      continue;
++    }
++    if (EFI_ERROR (Fs->OpenVolume (Fs, &Root))) {
++      continue;
++    }
++    Status = Root->Open (Root, &File, FW_PATH, EFI_FILE_MODE_READ, 0);
++    if (EFI_ERROR (Status)) {
++      Root->Close (Root);
++      continue;
++    }
++    Status = File->GetInfo (File, &gEfiFileInfoGuid, &InfoSize, NULL);
++    if (Status != EFI_BUFFER_TOO_SMALL) {
++      File->Close (File);
++      Root->Close (Root);
++      continue;
++    }
++    Info = AllocatePool (InfoSize);
++    if (Info == NULL) {
++      File->Close (File);
++      Root->Close (Root);
++      continue;
++    }
++    Status = File->GetInfo (File, &gEfiFileInfoGuid, &InfoSize, Info);
++    if (EFI_ERROR (Status) || ((Info->Attribute & EFI_FILE_DIRECTORY) != 0)) {
++      FreePool (Info);
++      File->Close (File);
++      Root->Close (Root);
++      continue;
++    }
++    FileSize = (UINT32)Info->FileSize;
++    FreePool (Info);
++    Info = NULL;
++
++    if (FileSize < FW_MIN_SIZE) {
++      File->Close (File);
++      Root->Close (Root);
++      continue;
++    }
++
++    FileBuf = AllocatePool (FileSize);
++    if (FileBuf == NULL) {
++      File->Close (File);
++      Root->Close (Root);
++      continue;
++    }
++    ReadSize = FileSize;
++    Status = File->Read (File, &ReadSize, FileBuf);
++    File->Close (File);
++    Root->Close (Root);
++    if (EFI_ERROR (Status) || (ReadSize != FileSize)) {
++      FreePool (FileBuf);
++      continue;
++    }
++
++    /* "NANO IC" @0x7FC0 + LE32 code size @+48, bounds-checked. */
++    if (CompareMem (FileBuf + FW_HDR_OFF, "NANO IC", 7) != 0) {
++      FreePool (FileBuf);
++      continue;
++    }
++    CodeBytes = pogo_rdle32 (FileBuf + FW_HDR_OFF + 48);
++    if ((CodeBytes == 0U) || (CodeBytes > (FW_DST_CAP - 64U)) || ((FW_CODE_OFF + CodeBytes) > FileSize)) {
++      FreePool (FileBuf);
++      continue;
++    }
++
++    Dst = AllocateZeroPool (FW_DST_CAP);
++    if (Dst == NULL) {
++      FreePool (FileBuf);
++      continue;
++    }
++    /* Copy FileBuf[0x7FC0 .. 0x8000+CodeBytes] = 64 B header + code. */
++    CopyMem (Dst, FileBuf + FW_HDR_OFF, 64U + CodeBytes);
++    FreePool (FileBuf);
++
++    mFwDst = Dst;
++    Ok = TRUE;
++    LogMilestoneU32 ("fw: loaded code=", CodeBytes);
++  }
++
++  FreePool (Handles);
++  return Ok;
++}
++
++/* ---------------------------------------------------------------------------
++ * Timer poll (5 ms) + ExitBootServices
++ * --------------------------------------------------------------------------- */
++STATIC
++VOID
++EFIAPI
++Poll (
++  IN EFI_EVENT  Event,
++  IN VOID       *Context
++  )
++{
++  UINT64  NowTicks;
++  (VOID)Event;
++  (VOID)Context;
++
++  if (mBootServicesExited || !mStarted || !mHardwareReady || mInitFailed) {
++    return;
++  }
++
++  NowTicks = PianoEarlyCounter ();
++  (VOID)PianoEarlyPogoPoll (&mPogo, NowTicks);
++
++  if (mPogo.JustAttached) {
++    mPogo.JustAttached = 0;
++  }
++
++  /* Auto-repeat every 10 ms (every 2nd 5 ms tick; keymap tick = 10 ms). */
++  mRepeatTick++;
++  if ((mRepeatTick % REPEAT_EVERY) == 0U) {
++    PK_KEY_EVENT  Rep;
++    if (pk_key_tick_repeat (&mKeyState, mInputEnabled, &Rep)) {
++      PushKey (Rep.ScanCode, Rep.UnicodeChar);
++    }
++  }
++}
++
++STATIC
++VOID
++EFIAPI
++OnExitBootServices (
++  IN EFI_EVENT  Event,
++  IN VOID       *Context
++  )
++{
++  (VOID)Event;
++  (VOID)Context;
++
++  /* Stop the timer FIRST, then run the EP clean power-off (sleep/reset low ->
++   * ldob14/11 off -> restore pins/IRQ97). */
++  mBootServicesExited = TRUE;
++  if (mTimer != NULL) {
++    gBS->SetTimer (mTimer, TimerCancel, 0);
++  }
++  if (mRetryTimer != NULL) {
++    gBS->SetTimer (mRetryTimer, TimerCancel, 0);
++  }
++  if (mHardwareReady && !mInitFailed) {
++    PianoEarlyPogoStop (&mPogo);
++  }
++  LogMilestone ("exit");
++}
++
++/* ---------------------------------------------------------------------------
++ * Firmware search retry + SimpleFileSystem notify
++ * --------------------------------------------------------------------------- */
++STATIC VOID EFIAPI OnSimpleFs (EFI_EVENT Event, VOID *Context);
++
++STATIC
++VOID
++EFIAPI
++OnFwRetry (
++  IN EFI_EVENT  Event,
++  IN VOID       *Context
++  )
++{
++  (VOID)Event;
++  (VOID)Context;
++  if (mBootServicesExited || mStarted || mInitFailed || (mFwDst != NULL)) {
++    return;
++  }
++  OnSimpleFs (NULL, NULL);
++}
++
++STATIC
++VOID
++EFIAPI
++OnSimpleFs (
++  IN EFI_EVENT  Event,
++  IN VOID       *Context
++  )
++{
++  EFI_STATUS  Status;
++  (VOID)Event;
++  (VOID)Context;
++
++  LogOpen ();
++  if (mBootServicesExited || mStarted || mInitFailed) {
++    return;
++  }
++
++  if (mFwDst == NULL) {
++    if (!LoadFirmware ()) {
++      /* ESP not mounted yet (or firmware missing): retry every 2 s. */
++      if (mRetryTimer == NULL) {
++        Status = gBS->CreateEvent (EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_CALLBACK, OnFwRetry, NULL, &mRetryTimer);
++        if (!EFI_ERROR (Status)) {
++          gBS->SetTimer (mRetryTimer, TimerPeriodic, EFI_TIMER_PERIOD_MILLISECONDS (FW_RETRY_MS));
++        }
++      }
++      return;
++    }
++  }
++
++  /* Firmware is in mFwDst: start the non-blocking bring-up + the 5 ms timer. */
++  if (!mHardwareReady) {
++#if defined (__aarch64__)
++    __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (mCntFrq));
++#else
++    mCntFrq = 19200000ULL;
++#endif
++    if (mCntFrq == 0ULL) {
++      mCntFrq = 19200000ULL;
++    }
++    PianoEarlyPogoStart (&mPogo, mFwDst, pogo_rdle32 (mFwDst + 48), mCntFrq);
++    mHardwareReady = TRUE;
++
++    if (mPogo.FailStep != 0) {
++      LogMilestoneU32 ("start: fail step=", (UINT32)mPogo.FailStep);
++      mInitFailed = TRUE;
++      return;
++    }
++
++    if (mRetryTimer != NULL) {
++      gBS->SetTimer (mRetryTimer, TimerCancel, 0);
++    }
++  }
++
++  if (!mStarted) {
++    Status = gBS->SetTimer (mTimer, TimerPeriodic, POLL_INTERVAL);
++    if (EFI_ERROR (Status)) {
++      mInitFailed = TRUE;
++      return;
++    }
++    mStarted = TRUE;
++  }
++}
++
++/* ---------------------------------------------------------------------------
++ * ConIn registration (APPEND, never overwrite) - revision B1 AddToConIn
++ * --------------------------------------------------------------------------- */
++STATIC
++EFI_STATUS
++AddToConIn (
++  VOID
++  )
++{
++  EFI_STATUS                Status;
++  UINTN                     OldSize, OurSize, NewSize, InstSize;
++  UINT32                    Attributes;
++  UINT8                     *Old;
++  EFI_DEVICE_PATH_PROTOCOL  *Walker;
++  EFI_DEVICE_PATH_PROTOCOL  *Instance;
++  EFI_DEVICE_PATH_PROTOCOL  *NewPath;
++
++  OurSize = GetDevicePathSize ((EFI_DEVICE_PATH_PROTOCOL *)&mPath);
++  OldSize = 0;
++  Status  = gRT->GetVariable (EFI_CON_IN_VARIABLE_NAME, &gEfiGlobalVariableGuid, &Attributes, &OldSize, NULL);
++  if (Status == EFI_NOT_FOUND) {
++    return gRT->SetVariable (
++                  EFI_CON_IN_VARIABLE_NAME,
++                  &gEfiGlobalVariableGuid,
++                  EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
++                  OurSize,
++                  &mPath
++                  );
++  }
++  if (Status != EFI_BUFFER_TOO_SMALL) {
++    return Status;
++  }
++
++  Old = AllocatePool (OldSize);
++  if (Old == NULL) {
++    return EFI_OUT_OF_RESOURCES;
++  }
++  Status = gRT->GetVariable (EFI_CON_IN_VARIABLE_NAME, &gEfiGlobalVariableGuid, &Attributes, &OldSize, Old);
++  if (EFI_ERROR (Status)) {
++    FreePool (Old);
++    return Status;
++  }
++
++  Walker = (EFI_DEVICE_PATH_PROTOCOL *)Old;
++  while (Walker != NULL) {
++    Instance = GetNextDevicePathInstance (&Walker, &InstSize);
++    if (Instance == NULL) {
++      break;
++    }
++    if ((InstSize >= sizeof (VENDOR_DEVICE_PATH)) &&
++        (CompareMem (Instance, &mPath, sizeof (VENDOR_DEVICE_PATH)) == 0)) {
++      FreePool (Instance);
++      FreePool (Old);
++      return EFI_SUCCESS;
++    }
++    FreePool (Instance);
++  }
++
++  NewPath = AppendDevicePathInstance (
++              (CONST EFI_DEVICE_PATH_PROTOCOL *)Old,
++              (CONST EFI_DEVICE_PATH_PROTOCOL *)&mPath
++              );
++  FreePool (Old);
++  if (NewPath == NULL) {
++    return EFI_OUT_OF_RESOURCES;
++  }
++  NewSize = GetDevicePathSize (NewPath);
++  Status  = gRT->SetVariable (EFI_CON_IN_VARIABLE_NAME, &gEfiGlobalVariableGuid, Attributes, NewSize, NewPath);
++  FreePool (NewPath);
++  return Status;
++}
++
++/* ---------------------------------------------------------------------------
++ * Entry point
++ * --------------------------------------------------------------------------- */
++EFI_STATUS
++EFIAPI
++PianoCoverKeyboardDxeEntry (
++  IN EFI_HANDLE        ImageHandle,
++  IN EFI_SYSTEM_TABLE  *SystemTable
++  )
++{
++  EFI_STATUS  Status;
++
++  (VOID)ImageHandle;
++  (VOID)SystemTable;
++
++  /* v6 (agy v5-all5 Sec 5.2): the PKDBG millisecond clock - entry cntvct +
++   * cntfrq, read before the first LogMilestone ("entry" itself is stamped). */
++#if defined (__aarch64__)
++  __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (mLogFreq));
++#else
++  mLogFreq = 19200000ULL;
++#endif
++  if (mLogFreq == 0ULL) {
++    mLogFreq = 19200000ULL;
++  }
++  mLogT0 = PianoEarlyCounter ();
++
++  LogMilestone ("entry");
++
++  Status = gBS->CreateEvent (EVT_NOTIFY_WAIT, TPL_NOTIFY, KeyWait, NULL, &mInput.WaitForKey);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  Status = gBS->CreateEvent (EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_CALLBACK, Poll, NULL, &mTimer);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  Status = gBS->CreateEventEx (
++                  EVT_NOTIFY_SIGNAL,
++                  TPL_CALLBACK,
++                  OnExitBootServices,
++                  NULL,
++                  &gEfiEventExitBootServicesGuid,
++                  &mExitEvent
++                  );
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  /* Install SimpleTextIn + DevicePath, append to ConIn (never overwrite), then
++   * connect the controller so the console platform picks the device up. */
++  Status = gBS->InstallMultipleProtocolInterfaces (
++                  &mHandle,
++                  &gEfiDevicePathProtocolGuid,
++                  &mPath,
++                  &gEfiSimpleTextInProtocolGuid,
++                  &mInput,
++                  NULL
++                  );
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  Status = AddToConIn ();
++  DEBUG ((DEBUG_INFO, "PianoCoverKbd: ConIn %r\n", Status));
++  Status = gBS->ConnectController (mHandle, NULL, NULL, TRUE);
++
++  EfiCreateProtocolNotifyEvent (
++    &gEfiSimpleFileSystemProtocolGuid,
++    TPL_CALLBACK,
++    OnSimpleFs,
++    NULL,
++    &mFsRegistration
++    );
++  OnSimpleFs (NULL, NULL);
++  return EFI_SUCCESS;
++}
+diff --git a/uefi/pianoPkg/Drivers/PianoCoverKeyboardDxe/PianoCoverKeyboardDxe.inf b/uefi/pianoPkg/Drivers/PianoCoverKeyboardDxe/PianoCoverKeyboardDxe.inf
+new file mode 100644
+index 0000000..5f37a4f
+--- /dev/null
++++ b/uefi/pianoPkg/Drivers/PianoCoverKeyboardDxe/PianoCoverKeyboardDxe.inf
+@@ -0,0 +1,49 @@
++## @file
++#  Open-source Nanosic WN8030 magnetic keyboard cover SimpleTextIn DXE driver for piano
++#  (Xiaomi Pad 8 Pro). Faithful UEFI port of piano-multiboot selector4 EarlyPogo.c
++#  (SM8750); key state machine from UniXNU-sheng ShengCoverKeyboardDxe.
++#
++#  SPDX-License-Identifier: BSD-2-Clause-Patent
++##
++
++[Defines]
++  INF_VERSION                    = 0x0001001B
++  BASE_NAME                      = PianoCoverKeyboardDxe
++  FILE_GUID                      = 3E7D92A6-51B8-4C0F-9E2A-7D4160C3B9E5
++  MODULE_TYPE                    = DXE_DRIVER
++  VERSION_STRING                 = 1.0
++  ENTRY_POINT                    = PianoCoverKeyboardDxeEntry
++
++[Sources]
++  PianoCoverKeyboardDxe.c
++  PianoCoverKeymap.h
++  PianoEarlyPogo.h
++
++[Packages]
++  MdePkg/MdePkg.dec
++
++[LibraryClasses]
++  BaseLib
++  BaseMemoryLib
++  DebugLib
++  DevicePathLib
++  IoLib
++  MemoryAllocationLib
++  PrintLib
++  UefiBootServicesTableLib
++  UefiDriverEntryPoint
++  UefiLib
++  UefiRuntimeServicesTableLib
++
++[Protocols]
++  gEfiSimpleTextInProtocolGuid                  ## PRODUCES
++  gEfiDevicePathProtocolGuid                    ## PRODUCES
++  gEfiSimpleFileSystemProtocolGuid              ## CONSUMES
++
++[Guids]
++  gEfiEventExitBootServicesGuid                 ## CONSUMES
++  gEfiGlobalVariableGuid                        ## CONSUMES
++  gEfiFileInfoGuid                              ## CONSUMES
++
++[Depex]
++  gEfiTimerArchProtocolGuid AND gEfiVariableArchProtocolGuid AND gEfiVariableWriteArchProtocolGuid
+diff --git a/uefi/pianoPkg/Drivers/PianoCoverKeyboardDxe/PianoCoverKeymap.h b/uefi/pianoPkg/Drivers/PianoCoverKeyboardDxe/PianoCoverKeymap.h
+new file mode 100644
+index 0000000..aeb1338
+--- /dev/null
++++ b/uefi/pianoPkg/Drivers/PianoCoverKeyboardDxe/PianoCoverKeymap.h
+@@ -0,0 +1,689 @@
++/** @file
++  Nanosic WN8030 codec + HID boot-keyboard usage translator for piano (Xiaomi Pad 8 Pro) UEFI.
++  Pure C helpers compatible with both EDK2 CLANGPDB and host unit tests.
++
++  Boot ROM protocol, image layout, key state machine and usage translation are ported from
++  ShengCoverKeyboardDxe/ShengCoverKeymap.h (UniXNU-sheng, BSD-2-Clause-Patent). The piano frame
++  codec (packed reports, byte 2 frame type, byte 67 trailer, vendor attach bit) is ported from
++  PianoKeyboard/Wn8030Piano.h (UniXNU-piano, BSD-2-Clause-Patent). The Linux hid-nanosic-wn8030
++  module was read as a specification only (GPL-2.0); nothing of its code is used.
++
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++#ifndef PIANO_COVER_KEYMAP_H
++#define PIANO_COVER_KEYMAP_H
++
++#ifdef PIANO_HOST_TEST
++#include <stddef.h>
++#include <stdint.h>
++#define PK_U8   uint8_t
++#define PK_U16  uint16_t
++#define PK_U32  uint32_t
++#define PK_U64  uint64_t
++#define PK_BOOL int
++#define PK_TRUE 1
++#define PK_FALSE 0
++
++#ifndef SCAN_NULL
++#define SCAN_NULL       0x0000u
++#define SCAN_UP         0x0001u
++#define SCAN_DOWN       0x0002u
++#define SCAN_RIGHT      0x0003u
++#define SCAN_LEFT       0x0004u
++#define SCAN_HOME       0x0005u
++#define SCAN_END        0x0006u
++#define SCAN_PAGE_UP    0x0009u
++#define SCAN_PAGE_DOWN  0x000Au
++#define SCAN_ESC        0x0017u
++#define CHAR_BACKSPACE        0x0008u
++#define CHAR_TAB              0x0009u
++#define CHAR_LINEFEED         0x000Au
++#define CHAR_CARRIAGE_RETURN  0x000Du
++#endif
++#else
++#include <Uefi.h>
++#define PK_U8   UINT8
++#define PK_U16  UINT16
++#define PK_U32  UINT32
++#define PK_U64  UINT64
++#define PK_BOOL BOOLEAN
++#define PK_TRUE TRUE
++#define PK_FALSE FALSE
++#endif
++
++/* I2C and registers (piano facts: client 0x4c; boot ROM commands stay on 0x5c, runtime
++ * commands and frame reads go to 0x4c). */
++#define PK_WN8030_ADDRESS          0x4Cu
++#define PK_REG_BOOT                0x5Cu
++#define PK_REG_RUNTIME             0x4Cu
++#define PK_FRAME_BYTES             68u
++#define PK_COMMAND_BYTES           66u
++#define PK_BOOT_ID                 0xC8u
++#define PK_ROM_ID                  0x04u
++#define PK_ROM_STATE               0x05u
++#define PK_ROM_VERIFY              0x08u
++#define PK_ROM_BOOT                0x09u
++#define PK_ROM_IDLE                0u
++#define PK_ROM_HEADER              1u
++#define PK_ROM_VERIFIED            3u
++
++/* RAM image facts, Wn8030Piano.h:85-87 (kImageHeader 0x7fc0, kImageCode 0x8000,
++ * kImageMaxCode 0x10000). The real MCU_Upgrade.bin (83,436 B, sha256 c03d6b65...):
++ * header @0x7fc0 magic "NANO IC", LE32 @+48 = 0xc5ec = 50,668 (= file - 0x8000),
++ * ceil(50,668 / 503) = 101 data blocks - the macOS log "101 blocks in 7 s". */
++#define PK_IMAGE_HEADER            0x7FC0u
++#define PK_IMAGE_CODE              0x8000u
++#define PK_IMAGE_MAX_CODE          0x10000u  /* Wn8030Piano.h:87 kImageMaxCode */
++#define PK_IMAGE_MIN               (PK_IMAGE_CODE + 4u)   /* Wn8030Piano.h:86: size < kImageCode + 4 */
++#define PK_HEADER_COMMAND_BYTES    65u
++#define PK_DATA_COMMAND_BYTES      512u
++#define PK_DATA_CHUNK              503u
++
++#define PK_CMD_TOUCHPAD            0x21u
++#define PK_CMD_BACKLIGHT           0x23u
++#define PK_CMD_KEYBOARD_POWER      0x25u
++#define PK_CMD_INDICATOR           0x2Eu
++
++/* Piano keyboard report: {id 0x05, modifiers, 0, six usages}. Consumer (0x06, 5 bytes),
++ * mouse (0x02, 8), touchpad (0x19, 27) are parsed and skipped, not used. */
++#define PK_KEYBOARD_REPORT         9u
++#define PK_KEYBOARD_ID             0x05u
++
++#define PK_REPEAT_DELAY_TICKS      50u   /* 500 ms at 10 ms/tick */
++#define PK_REPEAT_PERIOD_TICKS     12u   /* 120 ms between repeats */
++
++/* Piano frame unpack statuses. */
++enum {
++  PK_FRAME_EMPTY = 0,     /* nothing pending (frame 0x00/0xff, type 0, or no reports) */
++  PK_FRAME_REPORTS,       /* one or more reports */
++  PK_FRAME_BAD_MAGIC,     /* (frame[0] & 0x7f) != 0x57 */
++  PK_FRAME_BAD_TYPE,      /* frame[2] not in {0x39, 0x4a, 0x5b, 0x6c} */
++  PK_FRAME_UNKNOWN_ID,    /* a report ID with no known size */
++  PK_FRAME_OVERRUN        /* a report runs past the frame body (byte 66) */
++};
++
++#define PK_MAX_REPORTS 8u
++
++typedef struct {
++  PK_U8            Id;
++  PK_U8            Length;    /* bytes in the frame, ID included */
++  const PK_U8      *Bytes;
++} PK_REPORT;
++
++typedef struct {
++  PK_U16  ScanCode;
++  PK_U16  UnicodeChar;
++} PK_KEY_EVENT;
++
++typedef struct {
++  PK_U8   Held[6];
++  PK_U8   Mods;
++  PK_U8   RepeatUsage;
++  PK_U16  RepeatTicks;
++} PK_KEY_STATE;
++
++static inline PK_U16 pk_le16 (const PK_U8 *p) {
++  return (PK_U16)p[0] | ((PK_U16)p[1] << 8);
++}
++
++static inline PK_U32 pk_le32 (const PK_U8 *p) {
++  return (PK_U32)pk_le16 (p) | ((PK_U32)pk_le16 (p + 2) << 16);
++}
++
++static inline void pk_put_le16 (PK_U8 *p, PK_U32 v) {
++  p[0] = (PK_U8)v;
++  p[1] = (PK_U8)(v >> 8);
++}
++
++static inline void pk_put_le32 (PK_U8 *p, PK_U32 v) {
++  pk_put_le16 (p, v);
++  pk_put_le16 (p + 2, v >> 16);
++}
++
++static inline void pk_put_be32 (PK_U8 *p, PK_U32 v) {
++  p[0] = (PK_U8)(v >> 24);
++  p[1] = (PK_U8)(v >> 16);
++  p[2] = (PK_U8)(v >> 8);
++  p[3] = (PK_U8)v;
++}
++
++static inline void pk_zero (PK_U8 *p, PK_U32 n) {
++  PK_U32 i;
++  for (i = 0; i < n; ++i) {
++    p[i] = 0;
++  }
++}
++
++static inline PK_U8 pk_sum8 (const PK_U8 *bytes, PK_U32 length) {
++  PK_U8  sum = 0;
++  PK_U32 i;
++  for (i = 0; i < length; ++i) {
++    sum = (PK_U8)(sum + bytes[i]);
++  }
++  return sum;
++}
++
++static inline PK_U32 pk_sum32 (const PK_U8 *bytes, PK_U32 length) {
++  PK_U32 sum = 0;
++  PK_U32 i;
++  for (i = 0; i < length; i += 4u) {
++    PK_U32 word = 0;
++    PK_U32 k;
++    for (k = 0; k < 4u && (i + k) < length; ++k) {
++      word |= (PK_U32)bytes[i + k] << (8u * k);
++    }
++    sum += word;
++  }
++  return sum;
++}
++
++/* ------------------------------------------------------------ piano frame codec */
++
++/* The size of a report in a piano frame by its ID (0: unknown ID); `rest` is what is left of
++ * the frame body. Byte 67 belongs to the transport checksum. EVERY branch of the source
++ * reportSize() (Wn8030Piano.h:295-307) is kept verbatim: a frame packs several reports, so a
++ * wrong length anywhere would misalign every later offset. Note: the source also defines
++ * kConsumerBytes = 3 (Wn8030Piano.h:285) but its frame-walking reportSize() returns 5 for
++ * consumer - the wire length that advances the cursor is 5 (matches the 2026-11-11 captures
++ * and the source's own host tests), so 5 it is; the constant 3 is the payload the macOS
++ * Pointer/consumer consumer code reads, not a frame size. */
++static inline PK_U32 pk_report_size (PK_U8 id, PK_U32 rest) {
++  switch (id) {
++    case 0x02u: return 8u;    /* mouse,  Wn8030Piano.h:297 (kMouseBytes 8, :285) */
++    case PK_KEYBOARD_ID: return PK_KEYBOARD_REPORT;   /* keyboard 9, kKeyboardBytes :285 */
++    case 0x06u: return 5u;    /* consumer, Wn8030Piano.h:299 reportSize returns 5 (see note above) */
++    case 0x19u: return 27u;   /* touchpad, kTouchpadBytes 27, Wn8030Piano.h:285 */
++    case 0x22u: return 16u;   /* vendor 16, Wn8030Piano.h:301 */
++    case 0x23u: return 32u;   /* vendor 32, Wn8030Piano.h:302 */
++    case 0x24u:
++    case 0x26u: return rest;  /* vendor to the end of the frame, Wn8030Piano.h:303-304 */
++    default: return 0u;
++  }
++}
++
++/* Frame trailer checksum: byte 67 = byte sum of bytes 2..66. Diagnostic only; a mismatch is
++ * counted by the driver, never gating (as Linux and the macOS kext). */
++static inline PK_BOOL pk_frame_sum_ok (const PK_U8 frame[PK_FRAME_BYTES]) {
++  return pk_sum8 (frame + 2, PK_FRAME_BYTES - 3u) == frame[PK_FRAME_BYTES - 1u] ? PK_TRUE : PK_FALSE;
++}
++
++/* Split one frame into its reports (at most Capacity). */
++static inline int pk_unpack_frame (
++  const PK_U8   frame[PK_FRAME_BYTES],
++  PK_REPORT     out[PK_MAX_REPORTS],
++  PK_U32        Capacity,
++  PK_U32        *Count
++  )
++{
++  PK_U32  At;
++  PK_U32  Count2 = 0;
++  const PK_U32  End = PK_FRAME_BYTES - 1u;
++
++  *Count = 0;
++  if ((frame[0] == 0x00u) || (frame[0] == 0xFFu)) {
++    return PK_FRAME_EMPTY;
++  }
++  if ((frame[0] & 0x7Fu) != 0x57u) {
++    return PK_FRAME_BAD_MAGIC;
++  }
++  if (!frame[2]) {
++    return PK_FRAME_EMPTY;   /* type 0: nothing pending */
++  }
++  if ((frame[2] != 0x39u) && (frame[2] != 0x4Au) && (frame[2] != 0x5Bu) && (frame[2] != 0x6Cu)) {
++    return PK_FRAME_BAD_TYPE;
++  }
++
++  for (At = 3u; (At < End) && frame[At]; ) {
++    PK_U32  Size = pk_report_size (frame[At], End - At);
++    if (!Size) {
++      *Count = Count2;
++      return PK_FRAME_UNKNOWN_ID;
++    }
++    if (Size > (End - At)) {
++      *Count = Count2;
++      return PK_FRAME_OVERRUN;
++    }
++    if (Count2 < Capacity) {
++      out[Count2].Id     = frame[At];
++      out[Count2].Length = (PK_U8)Size;
++      out[Count2].Bytes  = frame + At;
++      Count2++;
++    }
++    At += Size;
++  }
++
++  *Count = Count2;
++  return Count2 ? PK_FRAME_REPORTS : PK_FRAME_EMPTY;
++}
++
++/* A vendor message (IDs 0x22/0x23/0x24/0x26): the attach kind (0xa2) and, for it, the state
++ * (byte 9 bit 0: 1 on, 0 off). Anything without the 0x38 0x80 route is not a vendor message.
++ * Other kinds (accelerometer, auth, ack, state) are not used by this first version. */
++static inline PK_BOOL pk_vendor_attached (const PK_REPORT *Report, int *Attached) {
++  *Attached = -1;
++  if ((Report->Id != 0x22u) && (Report->Id != 0x23u) && (Report->Id != 0x24u) && (Report->Id != 0x26u)) {
++    return PK_FALSE;
++  }
++  if ((Report->Length < 12u) || (Report->Bytes[2] != 0x38u) || (Report->Bytes[3] != 0x80u)) {
++    return PK_FALSE;
++  }
++  if (Report->Bytes[4] != 0xA2u) {
++    return PK_FALSE;
++  }
++  *Attached = (Report->Bytes[9] & 1u) ? 1 : 0;
++  return PK_TRUE;
++}
++
++/* ------------------------------------------------------------ boot ROM protocol (same as sheng) */
++
++/* A runtime control command with its register byte: 67 bytes, written to register 0x4c on
++ * piano (0x5c on sheng). {0x32, 0, channel 0x4e, 0x31, 0x80, 0x38, cmd, len, payload,
++ * sum8 of bytes 2..payload end, zeros}. */
++static inline PK_U32 pk_wn8030_control (
++  PK_U8          out[1 + PK_COMMAND_BYTES],
++  PK_U8          command,
++  const PK_U8    *payload,
++  PK_U8          length
++  )
++{
++  PK_U8  *f = out + 1;
++  PK_U32 i;
++
++  if ((length > PK_COMMAND_BYTES - 9u) || (length && !payload)) {
++    return 0;
++  }
++  out[0] = PK_REG_RUNTIME;
++  pk_zero (f, PK_COMMAND_BYTES);
++  f[0] = 0x32u;
++  f[2] = 0x4Eu;
++  f[3] = 0x31u;
++  f[4] = 0x80u;
++  f[5] = 0x38u;
++  f[6] = command;
++  f[7] = length;
++  for (i = 0; i < length; ++i) {
++    f[8u + i] = payload[i];
++  }
++  f[8u + length] = pk_sum8 (f + 2, 6u + length);
++  return 1u + PK_COMMAND_BYTES;
++}
++
++/* Byte-for-byte the checks of Wn8030Piano.h imageCheck() (:84-99): -1 size, -2 magic,
++ * -3 code size (zero, over 64 KiB, not a whole word, past the file), -4 the code's byte sum
++ * vs the LE32 at header +52. The code size at header +48 of the real image is 50,668, so the
++ * data-block loop below runs ceil(50,668/503) = 101 blocks - NOT sheng's 38. */
++static inline int pk_wn8030_image_check (
++  const PK_U8  *image,
++  PK_U32       size,
++  PK_U32       *code_size
++  )
++{
++  static const char magic[7] = { 'N', 'A', 'N', 'O', ' ', 'I', 'C' };
++  const PK_U8     *h;
++  PK_U32           code;
++  PK_U32           sum = 0;
++  PK_U32           i;
++
++  if (!image || (size < PK_IMAGE_MIN)) {
++    return -1;
++  }
++  h = image + PK_IMAGE_HEADER;
++  for (i = 0; i < sizeof (magic); ++i) {
++    if (h[i] != (PK_U8)magic[i]) {
++      return -2;
++    }
++  }
++  code = pk_le32 (h + 48);
++  if (!code || (code > PK_IMAGE_MAX_CODE) || ((code & 3u) != 0u) || (code > size - PK_IMAGE_CODE)) {
++    return -3;
++  }
++  for (i = 0; i < code; ++i) {
++    sum += image[PK_IMAGE_CODE + i];
++  }
++  if (sum != pk_le32 (h + 52)) {
++    return -4;
++  }
++  if (code_size) {
++    *code_size = code;
++  }
++  return 0;
++}
++
++static inline PK_U32 pk_wn8030_header_command (
++  PK_U8          out[1 + PK_HEADER_COMMAND_BYTES],
++  const PK_U8    *image,
++  PK_U32         code_size
++  )
++{
++  const PK_U8  *h = image + PK_IMAGE_HEADER;
++  PK_U8        *c = out + 1;
++  PK_U32       i;
++
++  out[0] = PK_REG_BOOT;
++  pk_zero (c, PK_HEADER_COMMAND_BYTES);
++  c[0] = 0x06u;
++  for (i = 0; i < 7u; ++i) {
++    c[1u + i] = h[i];
++  }
++  pk_put_le16 (c + 8, 0x8140u);
++  pk_put_le32 (c + 10, 0x2345u);
++  pk_put_le32 (c + 14, 0x40u);
++  pk_put_le32 (c + 18, code_size);
++  for (i = 0; i < 4u; ++i) {
++    c[22u + i] = h[21u + i];
++  }
++  for (i = 0; i < 4u; ++i) {
++    c[26u + i] = h[25u + i];
++  }
++  c[30] = h[29];
++  c[31] = h[30];
++  pk_put_le32 (c + 53, pk_sum32 (image + PK_IMAGE_CODE, code_size));
++  c[64] = pk_sum8 (c + 1, 63u);
++  return 1u + PK_HEADER_COMMAND_BYTES;
++}
++
++static inline PK_U32 pk_wn8030_data_command (
++  PK_U8          out[1 + PK_DATA_COMMAND_BYTES],
++  const PK_U8    *image,
++  PK_U32         code_size,
++  PK_U32         offset,
++  PK_U32         *next
++  )
++{
++  PK_U32  n;
++  PK_U8   *c = out + 1;
++  PK_U32  i;
++
++  if (offset >= code_size) {
++    return 0;
++  }
++  n = (code_size - offset < PK_DATA_CHUNK) ? (code_size - offset) : PK_DATA_CHUNK;
++  out[0] = PK_REG_BOOT;
++  pk_zero (c, PK_DATA_COMMAND_BYTES);
++  c[0] = 0x07u;
++  pk_put_be32 (c + 1, offset);
++  pk_put_be32 (c + 5, n);
++  for (i = 0; i < n; ++i) {
++    c[9u + i] = image[PK_IMAGE_CODE + offset + i];
++  }
++  if (next) {
++    *next = offset + n;
++  }
++  return 1u + PK_DATA_COMMAND_BYTES;
++}
++
++/* ------------------------------------------------------------ firmware container layouts (B1)
++ *
++ * Three on-disk forms of the same WN8030 firmware (facts: piano-multiboot EarlyPogo.c:560-568
++ * and tools/prepare_pogo.py; the pinned MCU_Upgrade.bin is 83,436 B, sha256 c03d6b65...):
++ *
++ *   FULL      - the ESP file MCU_Upgrade.bin: 83,436 B, "NANO IC" header @0x7FC0, code @0x8000.
++ *               Already canonical for pk_wn8030_image_check / header_command / data_command.
++ *   HDR_CODE  - the selector's decompressed pogo_fw.lz4 payload: 50,732 B = 64 B "NANO IC"
++ *               header @0 + 50,668 B code @64 (EarlyPogo.c:563-568: OutLen >= 68 and
++ *               64 + LE32@48 == OutLen).
++ *   LZ4        - pogo_fw.lz4 itself: LZ4 frame {04 22 4D 18} wrapping HDR_CODE (42,218 B);
++ *               decompressed with pk_lz4_decompress_frame (PianoCoverLz4.h) first.
++ *
++ * pk_wn8030_normalize() rewrites HDR_CODE into the canonical FULL offsets (header @0x7FC0,
++ * code @0x8000) so the existing image check, header command and 503-byte data-block loop are
++ * shared by every layout unchanged. */
++#define PK_FW_LAYOUT_NONE       0u
++#define PK_FW_LAYOUT_FULL       1u   /* "NANO IC" @0x7FC0, code @0x8000 (83,436 B image) */
++#define PK_FW_LAYOUT_HDR_CODE   2u   /* 64 B "NANO IC" header @0 + code (50,732 B) */
++#define PK_FW_LAYOUT_LZ4        3u   /* LZ4 frame {04 22 4D 18} wrapping HDR_CODE */
++
++static inline PK_BOOL pk_mem_is_magic (const PK_U8 *p, const PK_U8 *magic, PK_U32 n) {
++  PK_U32 i;
++  for (i = 0; i < n; ++i) {
++    if (p[i] != magic[i]) {
++      return PK_FALSE;
++    }
++  }
++  return PK_TRUE;
++}
++
++/* Classify a raw firmware file. LZ4 magic wins (it cannot collide with "NANO IC"); then the
++ * full-image layout (header at 0x7FC0), then the bare header+code layout (header at 0, with a
++ * sanity-checked code size so a truncated/corrupt file is rejected here, before any copy). */
++static inline PK_U32 pk_fw_layout (const PK_U8 *raw, PK_U32 size) {
++  static const PK_U8 magic[7]    = { 'N', 'A', 'N', 'O', ' ', 'I', 'C' };
++  static const PK_U8 lz4_magic[4] = { 0x04u, 0x22u, 0x4Du, 0x18u };
++
++  if (!raw) {
++    return PK_FW_LAYOUT_NONE;
++  }
++  if ((size >= 4u) && pk_mem_is_magic (raw, lz4_magic, 4u)) {
++    return PK_FW_LAYOUT_LZ4;
++  }
++  if ((size >= PK_IMAGE_HEADER + 64u) && pk_mem_is_magic (raw + PK_IMAGE_HEADER, magic, 7u)) {
++    return PK_FW_LAYOUT_FULL;
++  }
++  if ((size >= 64u) && pk_mem_is_magic (raw, magic, 7u)) {
++    PK_U32  Code = pk_le32 (raw + 48);
++    if (Code && (Code <= PK_IMAGE_MAX_CODE) && ((Code & 3u) == 0u) && (64u + Code <= size)) {
++      return PK_FW_LAYOUT_HDR_CODE;
++    }
++  }
++  return PK_FW_LAYOUT_NONE;
++}
++
++/* Rewrite a HDR_CODE-layout image into the canonical FULL offsets: header (64 B) at dst+
++ * 0x7FC0, code at dst+0x8000; the gap is zeroed. dst_cap must be >= 0x8000 + code. Returns
++ * -1 arguments, -2 wrong layout (call pk_fw_layout first), -3 destination too small. On success
++ * *out_size = 0x8000 + code and pk_wn8030_image_check() can validate the result directly. */
++static inline int pk_wn8030_normalize (
++  const PK_U8  *raw,
++  PK_U32        raw_size,
++  PK_U8         *dst,
++  PK_U32        dst_cap,
++  PK_U32        *out_size
++  )
++{
++  PK_U32  Code;
++  PK_U32  Total;
++  PK_U32  i;
++
++  if (!raw || !dst || !out_size) {
++    return -1;
++  }
++  if (pk_fw_layout (raw, raw_size) != PK_FW_LAYOUT_HDR_CODE) {
++    return -2;
++  }
++  Code  = pk_le32 (raw + 48);
++  Total = PK_IMAGE_CODE + Code;
++  if (dst_cap < Total) {
++    return -3;
++  }
++  pk_zero (dst, Total);
++  for (i = 0; i < 64u; ++i) {
++    dst[PK_IMAGE_HEADER + i] = raw[i];
++  }
++  for (i = 0; i < Code; ++i) {
++    dst[PK_IMAGE_CODE + i] = raw[64u + i];
++  }
++  *out_size = Total;
++  return 0;
++}
++
++/* ------------------------------------------------------------ key state machine (ported from sheng) */
++
++static inline PK_BOOL pk_translate_usage (
++  PK_U8          usage,
++  PK_U8          mods,
++  PK_KEY_EVENT  *ev
++  )
++{
++  PK_BOOL shift = ((mods & 0x22u) != 0u) ? PK_TRUE : PK_FALSE;
++
++  ev->ScanCode    = SCAN_NULL;
++  ev->UnicodeChar = 0;
++
++  if ((usage >= 0x04u) && (usage <= 0x1Du)) {
++    ev->UnicodeChar = (PK_U16)((shift ? 'A' : 'a') + (usage - 0x04u));
++    return PK_TRUE;
++  }
++  if ((usage >= 0x1Eu) && (usage <= 0x26u)) {
++    ev->UnicodeChar = (PK_U16)('1' + (usage - 0x1Eu));
++    return PK_TRUE;
++  }
++  if (usage == 0x27u) {
++    ev->UnicodeChar = '0';
++    return PK_TRUE;
++  }
++  if ((usage >= 0x59u) && (usage <= 0x61u)) {
++    ev->UnicodeChar = (PK_U16)('1' + (usage - 0x59u));
++    return PK_TRUE;
++  }
++  if (usage == 0x62u) {
++    ev->UnicodeChar = '0';
++    return PK_TRUE;
++  }
++
++  switch (usage) {
++    case 0x28u:
++    case 0x58u:
++      ev->UnicodeChar = CHAR_CARRIAGE_RETURN;
++      return PK_TRUE;
++    case 0x29u:
++      ev->ScanCode = SCAN_ESC;
++      return PK_TRUE;
++    case 0x2Au:
++      ev->UnicodeChar = CHAR_BACKSPACE;
++      return PK_TRUE;
++    case 0x2Bu:
++      ev->UnicodeChar = CHAR_TAB;
++      return PK_TRUE;
++    case 0x2Cu:
++      ev->UnicodeChar = ' ';
++      return PK_TRUE;
++    case 0x4Au:
++      ev->ScanCode = SCAN_HOME;
++      return PK_TRUE;
++    case 0x4Bu:
++      ev->ScanCode = SCAN_PAGE_UP;
++      return PK_TRUE;
++    case 0x4Du:
++      ev->ScanCode = SCAN_END;
++      return PK_TRUE;
++    case 0x4Eu:
++      ev->ScanCode = SCAN_PAGE_DOWN;
++      return PK_TRUE;
++    case 0x4Fu:
++      ev->ScanCode = SCAN_RIGHT;
++      return PK_TRUE;
++    case 0x50u:
++      ev->ScanCode = SCAN_LEFT;
++      return PK_TRUE;
++    case 0x51u:
++      ev->ScanCode = SCAN_DOWN;
++      return PK_TRUE;
++    case 0x52u:
++      ev->ScanCode = SCAN_UP;
++      return PK_TRUE;
++    default:
++      return PK_FALSE;
++  }
++}
++
++static inline void pk_key_reset (PK_KEY_STATE *s) {
++  PK_U32 i;
++  for (i = 0; i < 6u; ++i) {
++    s->Held[i] = 0;
++  }
++  s->Mods        = 0;
++  s->RepeatUsage = 0;
++  s->RepeatTicks = 0;
++}
++
++static inline PK_U32 pk_key_step_report (
++  PK_KEY_STATE  *s,
++  const PK_U8   report[PK_KEYBOARD_REPORT],
++  PK_BOOL       input_enabled,
++  PK_KEY_EVENT  *out,
++  PK_U32        max_out
++  )
++{
++  PK_U32 i;
++  PK_U32 j;
++  PK_U32 out_count = 0;
++  PK_U8  mods;
++  PK_BOOL repeat_still_held = PK_FALSE;
++
++  if (!report || (report[0] != PK_KEYBOARD_ID)) {
++    return 0;
++  }
++
++  /* ErrorRollOver (usage 1..3): the report is dropped and state kept (as Linux's HID core). */
++  for (i = 0; i < 6u; ++i) {
++    PK_U8 u = report[3u + i];
++    if ((u >= 1u) && (u <= 3u)) {
++      return 0;
++    }
++  }
++
++  mods = report[1];
++  for (i = 0; i < 6u; ++i) {
++    PK_U8    u       = report[3u + i];
++    PK_BOOL  already = PK_FALSE;
++
++    if (u <= 3u) {
++      continue;
++    }
++    if (u == s->RepeatUsage) {
++      repeat_still_held = PK_TRUE;
++    }
++    for (j = 0; j < 6u; ++j) {
++      if (s->Held[j] == u) {
++        already = PK_TRUE;
++        break;
++      }
++    }
++    if (!already && input_enabled) {
++      PK_KEY_EVENT ev;
++      if (pk_translate_usage (u, mods, &ev) && (out_count < max_out)) {
++        out[out_count++] = ev;
++      }
++      if ((u == 0x51u) || (u == 0x52u)) {
++        s->RepeatUsage    = u;
++        s->RepeatTicks    = 0;
++        repeat_still_held = PK_TRUE;
++      }
++    }
++  }
++
++  if (!repeat_still_held || !input_enabled) {
++    s->RepeatUsage = 0;
++    s->RepeatTicks = 0;
++  }
++
++  for (i = 0; i < 6u; ++i) {
++    s->Held[i] = input_enabled ? report[3u + i] : 0u;
++  }
++  s->Mods = input_enabled ? mods : 0u;
++  return out_count;
++}
++
++static inline PK_BOOL pk_key_tick_repeat (
++  PK_KEY_STATE  *s,
++  PK_BOOL       input_enabled,
++  PK_KEY_EVENT  *out
++  )
++{
++  if (!input_enabled || ((s->RepeatUsage != 0x51u) && (s->RepeatUsage != 0x52u))) {
++    s->RepeatUsage = 0;
++    s->RepeatTicks = 0;
++    return PK_FALSE;
++  }
++
++  ++s->RepeatTicks;
++  if (s->RepeatTicks >= PK_REPEAT_DELAY_TICKS) {
++    PK_U16 rel = (PK_U16)(s->RepeatTicks - PK_REPEAT_DELAY_TICKS);
++    if ((rel % PK_REPEAT_PERIOD_TICKS) == 0u) {
++      return pk_translate_usage (s->RepeatUsage, s->Mods, out);
++    }
++  }
++  return PK_FALSE;
++}
++
++#endif
+\ No newline at end of file
+diff --git a/uefi/pianoPkg/Drivers/PianoCoverKeyboardDxe/PianoEarlyPogo.h b/uefi/pianoPkg/Drivers/PianoCoverKeyboardDxe/PianoEarlyPogo.h
+new file mode 100644
+index 0000000..577b38a
+--- /dev/null
++++ b/uefi/pianoPkg/Drivers/PianoCoverKeyboardDxe/PianoEarlyPogo.h
+@@ -0,0 +1,336 @@
++/** @file
++  Host-testable firmware codec and bring-up state for the Nanosic WN8030 magnetic
++  keyboard cover, ported VERBATIM from piano-multiboot selector4 EarlyPogo.c /
++  EarlyPogo.h (SM8750 "piano", real-hardware verified; sha256 in UPSTREAM).
++
++  Every magic, offset, wire size, report-length branch and state-machine step
++  below is copied unchanged from EarlyPogo.c; the only edit is the key-output
++  hook (see PianoCoverKeyboardDxe.c) which replaces EarlyPogo.c's single-event
++  MapHidUsageToEvent with the full EFI_INPUT_KEY state machine in
++  PianoCoverKeymap.h. Pure C, no UEFI dependencies - shared by the DXE driver
++  and the host unit tests.
++
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++#ifndef PIANO_EARLY_POGO_H
++#define PIANO_EARLY_POGO_H
++
++#include "PianoCoverKeymap.h"   /* PK_U8/PK_U16/PK_U32/PK_U64/PK_BOOL + key state machine */
++
++/* ---------------------------------------------------------------------------
++ * Wire constants - EarlyPogo.c:6-10, EarlyPogo.h
++ * --------------------------------------------------------------------------- */
++#define POGO_WN8030_ADDR     0x4CU
++#define POGO_WN8030_REG_ROM  0x5CU
++#define POGO_WN8030_REG_RUN  0x4CU
++#define POGO_WN8030_BOOT_ID  0xC8U
++
++#define POGO_CMD_TOUCHPAD        0x21U
++#define POGO_CMD_BACKLIGHT       0x23U
++#define POGO_CMD_KEYBOARD_POWER  0x25U
++#define POGO_BACKLIGHT_LEVEL     80U
++
++#define POGO_FRAME_BYTES  68U
++#define POGO_HDR_WIRE     66U
++#define POGO_DATA_WIRE    513U
++#define POGO_CMD_WIRE     67U
++#define POGO_DATA_CHUNK   503U
++
++/* Bring-up / runtime states (EarlyPogo.h). */
++#define POGO_STATE_OFF    0
++#define POGO_STATE_SYNC   1
++#define POGO_STATE_READY  2
++
++/* Single-key events (EarlyPogo.h). */
++#define POGO_EV_NONE     0U
++#define POGO_EV_PREV     1U
++#define POGO_EV_NEXT     2U
++#define POGO_EV_CONFIRM  3U
++#define POGO_EV_PAUSE    4U
++#define POGO_EV_SLOT0    5U
++#define POGO_EV_SLOT1    6U
++#define POGO_EV_SLOT2    7U
++#define POGO_EV_SLOT3    8U
++#define POGO_EV_SLOT4    9U
++#define POGO_EV_SLOT5    10U
++
++/* Non-blocking bring-up steps (EarlyPogo.c STEP_* enum, verbatim). */
++enum {
++  POGO_STEP_OFF = 0,
++  POGO_STEP_BOOTROM_WAIT,
++  POGO_STEP_WAKE_WAIT,
++  POGO_STEP_BOOT_ID,
++  POGO_STEP_BOOT_ID_RD,
++  POGO_STEP_BOOT_STATE_RD,
++  POGO_STEP_HDR_STATE_CMD,
++  POGO_STEP_HDR_STATE_RD,
++  POGO_STEP_DATA,
++  POGO_STEP_VERIFY_CMD,
++  POGO_STEP_VERIFY_STATE_CMD,
++  POGO_STEP_VERIFY_STATE_RD,
++  POGO_STEP_START_WAIT,
++  POGO_STEP_RUNTIME
++};
++
++typedef struct {
++  PK_U32  Gpio;
++  PK_U32  Ctl, Io, IntrCfg;
++  PK_U8   Saved, Changed;
++} POGO_PIN_SAVE;
++
++typedef struct {
++  int      State;           /* POGO_STATE_OFF / SYNC / READY */
++  int      Step;
++  int      FailStep;        /* non-zero diagnostic step if bring-up failed */
++  int      Attached;
++  int      AttachKnown;
++  int      JustAttached;    /* set once when the cover attaches (caller clears) */
++  int      IrqArmed;
++  int      EdgeSeen;
++  int      RailsOn;
++  int      ReadAgain;
++  PK_U32   AddrL11, AddrL14;
++  PK_U32   RscVer;
++  PK_U32   CodeBytes;
++  PK_U32   Offset;
++  PK_U32   ReadErrors;
++  PK_U32   RunReads;
++  PK_U32   RunValid;
++  PK_U32   RunErrs;
++  PK_U32   SdaLowCtl, SdaRelCtl, SclLowCtl, SclRelCtl;
++  PK_U64   Freq;
++  PK_U64   NextTick;
++  PK_U64   LastReadTick;
++  PK_U64   KeepaliveTick;
++  PK_U64   CmdRetryTick;
++  PK_U64   BootDeadline;    /* v6 (agy v5-all5 Sec 5.2 speedup B): boot-ROM probe window deadline, ticks; 0 = unset */
++  PK_U8    CmdRetries;
++  PK_U8    BootProbes;      /* v6: adaptive boot-ROM probe attempts ({0x5C,0x04} + read 0xC8), 12 max */
++  PK_U8    DataNaks;        /* v6r2 (lead review): consecutive STEP_DATA block NACKs; 3 retries max, then fail soft */
++  PK_U8    LastHdr[4];
++  const PK_U8 *FwImg;       /* 64-byte "NANO IC" header at +0, CodeBytes at +64 */
++  PK_U8    PrevKeys[6];
++  PK_U8    LastFrame[POGO_FRAME_BYTES];
++  POGO_PIN_SAVE Pins[5];    /* SDA=56, SCL=57, RESET=188, SLEEP=3, IRQ=97 */
++} POGO_STATE;
++
++/* ---------------------------------------------------------------------------
++ * Byte-order / checksum helpers - EarlyPogo.c:15-35, verbatim
++ * --------------------------------------------------------------------------- */
++static inline PK_U16 pogo_rdle16 (const PK_U8 *P) {
++  return (PK_U16)((PK_U16)P[0] | ((PK_U16)P[1] << 8));
++}
++
++static inline PK_U32 pogo_rdle32 (const PK_U8 *P) {
++  return (PK_U32)pogo_rdle16 (P) | ((PK_U32)pogo_rdle16 (P + 2) << 16);
++}
++
++static inline void pogo_wrle16 (PK_U8 *P, PK_U16 V) {
++  P[0] = (PK_U8)V;
++  P[1] = (PK_U8)(V >> 8);
++}
++
++static inline void pogo_wrle32 (PK_U8 *P, PK_U32 V) {
++  P[0] = (PK_U8)V;
++  P[1] = (PK_U8)(V >> 8);
++  P[2] = (PK_U8)(V >> 16);
++  P[3] = (PK_U8)(V >> 24);
++}
++
++static inline void pogo_wrbe32 (PK_U8 *P, PK_U32 V) {
++  P[0] = (PK_U8)(V >> 24);
++  P[1] = (PK_U8)(V >> 16);
++  P[2] = (PK_U8)(V >> 8);
++  P[3] = (PK_U8)V;
++}
++
++static inline PK_U8 pogo_sum8 (const PK_U8 *P, PK_U32 N) {
++  PK_U8  S = 0;
++  PK_U32 I;
++  for (I = 0; I < N; ++I) {
++    S = (PK_U8)(S + P[I]);
++  }
++  return S;
++}
++
++static inline void pogo_zero (PK_U8 *P, PK_U32 N) {
++  PK_U32 I;
++  for (I = 0; I < N; ++I) {
++    P[I] = 0;
++  }
++}
++
++/* ---------------------------------------------------------------------------
++ * cmd-db lookup - EarlyPogo.c:37-73, verbatim (returns 0 / -1 / -2 / -3 / -4)
++ * --------------------------------------------------------------------------- */
++static inline int PianoPogoFindCmdDb (const PK_U8 *Db, PK_U32 Bytes, const char *Name, PK_U32 *OutAddr) {
++  PK_U8   Id[8];
++  PK_U32  S, E;
++
++  if (!Db || !Name || !OutAddr || (Bytes < 144U)) {
++    return -1;
++  }
++  if (pogo_rdle32 (Db + 4) != 0x0C0330DBU) {
++    return -1;
++  }
++  pogo_zero (Id, 8);
++  for (S = 0; (S < 8U) && (Name[S] != '\0'); ++S) {
++    Id[S] = (PK_U8)Name[S];
++  }
++  for (S = 0; S < 8U; ++S) {
++    const PK_U8  *Slv = Db + 8U + 16U * S;
++    PK_U32        Heads, Count;
++    if (!pogo_rdle16 (Slv)) {
++      break;
++    }
++    Heads = 144U + (PK_U32)pogo_rdle16 (Slv + 2);
++    Count = (PK_U32)pogo_rdle16 (Slv + 6);
++    if ((Heads > Bytes) || (Count > (Bytes - Heads) / 24U)) {
++      return -3;
++    }
++    for (E = 0; E < Count; ++E) {
++      const PK_U8  *Ent = Db + Heads + 24U * E;
++      int            Same = 1;
++      PK_U32         I;
++      for (I = 0; I < 8U; ++I) {
++        if (Ent[I] != Id[I]) {
++          Same = 0;
++          break;
++        }
++      }
++      if (!Same) {
++        continue;
++      }
++      *OutAddr = pogo_rdle32 (Ent + 16);
++      if (!*OutAddr) {
++        return -3;
++      }
++      return 0;
++    }
++  }
++  return -2;
++}
++
++/* ---------------------------------------------------------------------------
++ * Firmware wire builders - EarlyPogo.c:66-128, verbatim
++ * --------------------------------------------------------------------------- */
++
++/* Boot-ROM header command (66 B wire): {0x5c, 0x06, 7x"NANO IC", 0x8140 LE16,
++ * 0x2345 LE32, 0x40 LE32, CodeBytes LE32, 4 B, 4 B, 2 B, word-sum LE32, sum8}. */
++static inline int PianoPogoBuildHeader (const PK_U8 *FwHdr64, const PK_U8 *Code, PK_U32 CodeBytes,
++                                        PK_U8 Wire[POGO_HDR_WIRE]) {
++  static const PK_U8  Magic[7] = { 'N', 'A', 'N', 'O', ' ', 'I', 'C' };
++  PK_U32  I;
++  PK_U32  HdrCodeSize;
++  PK_U32  ByteSum;
++  PK_U32  WordSum;
++  PK_U8  *H;
++
++  if (!FwHdr64 || !Code || !Wire) {
++    return -1;
++  }
++  for (I = 0; I < 7U; ++I) {
++    if (FwHdr64[I] != Magic[I]) {
++      return -2;
++    }
++  }
++  HdrCodeSize = pogo_rdle32 (FwHdr64 + 48);
++  if ((HdrCodeSize != CodeBytes) || !CodeBytes || (CodeBytes > 0x10000U) || (CodeBytes & 3U)) {
++    return -3;
++  }
++
++  ByteSum = 0;
++  for (I = 0; I < CodeBytes; ++I) {
++    ByteSum += Code[I];
++  }
++  if (ByteSum != pogo_rdle32 (FwHdr64 + 52)) {
++    return -4;
++  }
++
++  pogo_zero (Wire, POGO_HDR_WIRE);
++  Wire[0] = POGO_WN8030_REG_ROM;
++  H = Wire + 1;
++  H[0] = 0x06U;
++  for (I = 0; I < 7U; ++I) {
++    H[1 + I] = FwHdr64[I];
++  }
++  pogo_wrle16 (H + 8, 0x8140U);
++  pogo_wrle32 (H + 10, 0x2345U);
++  pogo_wrle32 (H + 14, 0x40U);
++  pogo_wrle32 (H + 18, CodeBytes);
++  for (I = 0; I < 4U; ++I) {
++    H[22 + I] = FwHdr64[21 + I];
++  }
++  for (I = 0; I < 4U; ++I) {
++    H[26 + I] = FwHdr64[25 + I];
++  }
++  H[30] = FwHdr64[29];
++  H[31] = FwHdr64[30];
++  WordSum = 0;
++  for (I = 0; I < CodeBytes; I += 4U) {
++    WordSum += pogo_rdle32 (Code + I);
++  }
++  pogo_wrle32 (H + 53, WordSum);
++  H[64] = pogo_sum8 (H + 1, 63);
++  return 0;
++}
++
++/* Boot-ROM data block (513 B wire): {0x5c, 0x07, offset BE32, length BE32,
++ * 503 B payload, zero padding}. Returns the chunk size (0 when done/invalid). */
++static inline PK_U32 PianoPogoBuildData (const PK_U8 *Code, PK_U32 CodeBytes, PK_U32 Offset,
++                                         PK_U8 Wire[POGO_DATA_WIRE]) {
++  PK_U32  N;
++  PK_U32  I;
++
++  if (!Code || !Wire || (Offset >= CodeBytes)) {
++    return 0;
++  }
++  N = CodeBytes - Offset;
++  if (N > POGO_DATA_CHUNK) {
++    N = POGO_DATA_CHUNK;
++  }
++  pogo_zero (Wire, POGO_DATA_WIRE);
++  Wire[0] = POGO_WN8030_REG_ROM;
++  Wire[1] = 0x07U;
++  pogo_wrbe32 (Wire + 2, Offset);
++  pogo_wrbe32 (Wire + 6, N);
++  for (I = 0; I < N; ++I) {
++    Wire[10 + I] = Code[Offset + I];
++  }
++  return N;
++}
++
++/* Runtime control command (67 B wire): {0x4c, 0x32, 0, 0x4e, 0x31, 0x80, 0x38,
++ * cmd, 0x01, val, sum8 of bytes 2..8, zero padding}. */
++static inline void PianoPogoBuildRuntimeCmd (PK_U8 Cmd, PK_U8 Val, PK_U8 Wire[POGO_CMD_WIRE]) {
++  PK_U8  *B;
++  pogo_zero (Wire, POGO_CMD_WIRE);
++  Wire[0] = POGO_WN8030_REG_RUN;
++  B = Wire + 1;
++  B[0] = 0x32U;
++  B[2] = 0x4EU;
++  B[3] = 0x31U;
++  B[4] = 0x80U;
++  B[5] = 0x38U;
++  B[6] = Cmd;
++  B[7] = 0x01U;
++  B[8] = Val;
++  B[9] = pogo_sum8 (B + 2, 7);
++}
++
++/* Version query command (67 B wire). */
++static inline void PianoPogoBuildVersionCmd (PK_U8 Wire[POGO_CMD_WIRE]) {
++  PK_U8  *B;
++  pogo_zero (Wire, POGO_CMD_WIRE);
++  Wire[0] = POGO_WN8030_REG_RUN;
++  B = Wire + 1;
++  B[0] = 0x32U;
++  B[2] = 0x4FU;
++  B[3] = 0x30U;
++  B[4] = 0x80U;
++  B[5] = 0x18U;
++  B[6] = 0x01U;
++  B[8] = pogo_sum8 (B + 2, 6);
++}
++
++#endif /* PIANO_EARLY_POGO_H */
+diff --git a/uefi/pianoPkg/Drivers/PianoCoverKeyboardDxe/UPSTREAM b/uefi/pianoPkg/Drivers/PianoCoverKeyboardDxe/UPSTREAM
+new file mode 100644
+index 0000000..4ef0148
+--- /dev/null
++++ b/uefi/pianoPkg/Drivers/PianoCoverKeyboardDxe/UPSTREAM
+@@ -0,0 +1,122 @@
++PianoCoverKeyboardDxe is new code for the piano UEFI tree (BSD-2-Clause-Patent, see the LICENSE
++of UniXNU-piano). What it takes from other work, and from where (sha256 of the exact files read
++on 2026-12-15):
++
++UniXNU-sheng (xiaomi-sheng/UniXNU-xiaomipad6spro, firmware/drivers/ShengCoverKeyboardDxe/), BSD-2-Clause-Patent:
++  ShengCoverKeyboardDxe.c (sha256 7a3a64d9c3bc2431be0a691da8e495d726a154dababe40421e9cbc2f620c974f)
++    The driver skeleton: SimpleTextIn protocol and key queue, 10 ms poll timer with IRQ edge-latch
++    drain and insurance read, 12 s keyboard-power keepalive (sheng used 10 s; piano uses 12 s per
++    its facts), ESP \\EFI\\UniXNU\\MCU_Upgrade.bin load via SimpleFileSystem notify, AddToConIn
++    vendor device path append, ExitBootServices hardware quiesce, cmd-db lookup + RPMh TCS active
++    write. Changed for piano: GENI/QUP transport and all GCC clock setup removed (replaced by
++    bit-bang I2C), GPIO numbers (reset 188, sleep 3, irq 97, status/wake 95, hall 80), rail names
++    ldob11/ldob14, power-on timing (piano facts), runtime command register 0x4c.
++  ShengCoverKeymap.h (sha256 193e78a7f007c27a6401b6105452f104b391325a3e9508ce09d88fde912c5ea7)
++    The key state machine (Held[6], mods, ErrorRollOver drop), usage->EFI key translation,
++    up/down auto-repeat (500 ms delay / 120 ms period), the boot ROM protocol (commands, states,
++    id 0xc8), the image check ("NANO IC" @0x7fc0, code @0x8000, LE32 size/sum), the header (65 B)
++    and data (503 B chunks in 512 B) command layouts, and the control command frame. All ported
++    with pk_ prefixes; the frame parser (sc_wn8030_parse) was NOT taken - piano frames differ
++    (see below) and were rewritten from Wn8030Piano.h.
++  ShengCoverKeyboardDxe.inf (sha256 a13c799d947ae43b3475ed63eaa5ae903bb4183d0dba8b162f6cc93e216b1392)
++    Library classes, protocols, GUIDs and Depex, with a new BASE_NAME/FILE_GUID/ENTRY_POINT.
++
++UniXNU-piano (src/UniXNU-xiaomipad8pro/package/PianoKeyboard/), BSD-2-Clause-Patent:
++  Wn8030Piano.h (sha256 c9f6d60e6c9c5bd8b36d03f74b281c927c75e7bc80f921e885ed650093d3fd72)
++    The piano frame codec ported to C (pk_unpack_frame, pk_report_size, pk_frame_sum_ok,
++    pk_vendor_attached): byte0&0x7f==0x57, byte2 frame type {0x39,0x4a,0x5b,0x6c} (0 = empty),
++    reports packed from byte 3 sized by ID (mouse 8 :297, keyboard 9 :298, consumer 5 :299,
++    touchpad 27 :300, vendor 16 :301 / 32 :302 / rest :303-304 - every branch kept), body ends
++    at byte 66, byte 67 = sum8 of bytes 2..66 (diagnostic only), attach = vendor kind 0xa2
++    byte 9 bit 0. Also the runtime command register 0x4c vs boot ROM 0x5c and the image bounds
++    (kImageHeader 0x7fc0 :86, kImageCode 0x8000 :86, kImageMaxCode 0x10000 :87) and imageCheck
++    (:84-99) incl. the code>64KiB / not-a-whole-word rejects now mirrored in pk_wn8030_image_check.
++    Note: kConsumerBytes = 3 (:285) is the payload constant the macOS consumer code reads; the
++    frame-walking reportSize() returns 5 for consumer, which is what advances the cursor and is
++    what this driver uses (matches the 2026-11-11 captures).
++  BitI2c.h (sha256 c63c87803997d89a4a09be877d7f04712e5d02e3d00bae30f41bb288beb76767)
++    The open-drain bit-bang I2C algorithm (recover :44-56, start :99-112, stop :114-120, bit
++    :122-134, writeByte with ACK = sampled level 0 :135-144, readByte with the ACK/NACK slot's
++    return not a condition :146-156, repeated-START reads, clock-stretch timeout 20 ms :143),
++    ported to UEFI with gBS->Stall as the delay. v1 had the ACK/NACK polarities inverted; fixed
++    in the revision (see REPORT.md).
++  CoverPower.h (sha256 57355eef1cebd4c978f67dc47126a348c13e6795ae12981799eacf8c73358bd7)
++    Facts only: the TLMM INTR_CFG bit layout used for the gpio97 latch (bit 0 enable, bit 1
++    polarity high, bits 3:2 rising edge, bit 4 raw status, :107), the hall polarity
++    (GPIO_ACTIVE_LOW), and the 12 s keepalive cadence. Not ported: the display-follow power
++    policy (v1 is always on).
++  CmdDb.h (sha256 794cf39c76e2c903d79cc1146ae25d946946862daa9b8848d616e9ad8107c716)
++    Facts only: cmd-db header/entry layout and magic 0x0c0330db (:15, :22-42), the rail resource
++    layout (+0 voltage mV, +4 enable, +8 mode; mode 7 high power, :4-5), the rail names ldob11
++    (vddio 1800 mV) / ldob14 (dvdd 3296 mV) in that order, and rscLayout() (:47-54) - the TCS /
++    command / IRQ register offsets by DRV id major version, ported verbatim as RscLayout().
++  PianoKeyboard.cpp (sha256 dcaad0565c8d4f2186e9a0ea044fc58bd311ee17ef6cf7b8de7dfe56007139d2)
++    The real-hardware register facts, copied with line numbers into the driver:
++      :329 kTlmm 0x0f100000 (TLMM_BASE; NOT 0x0f000000)
++      :330 kCtl 0x0 / kIo 0x4 / kIntrCfg 0x8 / kIntrStatus 0xc
++      :331 CTL pull 1:0 (1 down, 3 up), function 5:2, drive 8:6, OE 9, eGPIO present 11 / enable 12
++      :347-350 pinCfg() formula; :355 drive() writes IO 2/0
++      :337-341 gpio56 SDA / gpio57 SCL / gpio188 reset / gpio3 sleep / gpio97 irq / gpio95 status / gpio80 hall
++      :363-368 kRscDrv 0x16520000, kRscTcs 0xd00, kCmdDb 0x81c60000, kCmdDbSize 0x20000
++      :370 kMsgidWriteResp; :446-490 voteLocked() (idle TCS order 2/1/0, IRQ_ENABLE at offset 0,
++           completion poll 100 ms, cmd status bit 16 at cmdData+4, reclaim)
++      :967-993 setupPins() (reset no pull, sleep pull-down, status no pull, irq DT pull,
++           bus pins no pull until rails up); :1115-1117 armIrq() gpio97 latch formula
++      :1032-1109 powerOn()/loadFirmware() timing (2/500/3/50 ms, 3 ms per block write, 10 ms
++           after verify) and the block loop producing ceil(code/503) = 101 blocks for the real image
++
++piano-uefi (local/unixnu-efi-work/piano-uefi/uefi/), BSD-2-Clause-Patent:
++  pianoPkg/Library/MemoryMapLib/MemoryMapLib.c (sha256 d5b7b8504288da978def600f8d66673ebc4d65899ef395db75b1890b69e38c39)
++    Read-only cross-check of address coverage (no change made): TLMM 0x0F000000+0x1000000 covers
++    gpio80/95/97/188 (max pin address 0x0F1BC000); AOP 0x81C00000+0xA0000 covers cmd-db
++    0x81c60000..0x81c80000; APSS_HM 0x16000000+0x6000000 covers RSC 0x16520000+0xD00+.
++    All three PianoKeyboard regions are mapped - no MemoryMapLib patch needed.
++
++piano-multiboot (local selector4 tree, /tmp/piano-multiboot/), BSD-2-Clause-Patent - the
++real-hardware-verified recipe the 2026-12-15 keyboard-dead revision (B1-B8, see REPORT.md)
++was rebuilt around:
++  selector/EarlyPogo.c (sha256 35b52e51ba37f0f0284c38b6b50c9fdd8cd486c15ea2f28f3a4231165abaebe2)
++    PORTED VERBATIM (v4): the byte-order/checksum helpers, the firmware wire builders
++    (PianoPogoBuildHeader/BuildData/BuildRuntimeCmd/BuildVersionCmd), the cmd-db lookup, the
++    RpmhVoteRail DRV v3 recipe, the TLMM SavePin/MakePinCtl/SetPin/DrivePin (incl. the
++    CTL_EGPIO_PR -> CTL_EGPIO_EN bit-12 rule :412-415), the cntvct bit-bang I2C, and the
++    non-blocking STEP_* state machine (PianoEarlyPogoStart/Poll/Stop) with its spacings
++    (reset low 5 ms :611-612, boot ROM 500 ms :615, sleep released + 50 ms :590/:628-631,
++    3 ms after every boot-ROM write, verify {0x08}+13 ms+{0x05}+3 ms+state 3 :681-694, boot
++    {0x09}+55 ms :695-700, id 0xC8 on 0x5c :641-646, keyboard-power 0x25 3x @10 ms :711-725,
++    unattached 400 ms x4 retry :742-748, 12 s keepalive :751-755, frame poll 50 ms fallback +
++    ReadAgain :757-785, RSC idle !Ctl&&!En&&!Wt&&!(IrqSt&bit)&&STATUS==1 :340-344, completion
++    0x00010100 :375-379, 100 ms deadline :368-383, ~650 kHz bit-bang setup Freq/4.8M / high
++    Freq/2.8M :423-424/488-501, start/stop Freq/1.8M :455-487, stretch 20 ms :425, bus-free
++    6 us :536). The codec lives in PianoEarlyPogo.h; the hardware + state machine live in
++    PianoCoverKeyboardDxe.c. NOT ported: EarlyMmio.S (Rd32/Wr32 use EDK2 MmioRead32/
++    MmioWrite32) and the LZ4/0xC3240000 firmware prologue (:560-572, the DXE reads
++    \EFI\UniXNU\MCU_Upgrade.bin into a pool buffer). The single-event MapHidUsageToEvent
++    (:178-186) is replaced by the full EFI_INPUT_KEY state machine in PianoCoverKeymap.h.
++  selector/EarlyPogo.h (sha256 fb873b00114c3595620598165fe7f08fc2e1a1df314728e3bfb5ca715b392eeb)
++    PORTED VERBATIM (v4) as PianoEarlyPogo.h: the wire sizes (HDR 66 B, data 513 B, cmd 67 B,
++    chunk 503 B, frame 68 B), the POGO_STATE / POGO_PIN_SAVE structs, the state/event/step
++    constants.
++  selector/AuxLz4.c (sha256 758ea93bfe9d3a9d0e42376a400130d8eb9f6e5816cf6c0207f333aebb9d57d8)
++    Ported as PianoCoverLz4.h (PianoLz4Decompress -> pk_lz4_decompress_frame, DecodeLz4Block ->
++    pkl_decode_block, CopyNonOverlap -> pkl_copy), minus the splash ProgressFn callback; the
++    block-checksum skip-without-verify and version-01 checks are kept verbatim. NOTE (v4): the
++    driver no longer links or uses PianoCoverLz4.h - the ESP MCU_Upgrade.bin is read directly
++    (see PianoEarlyPogo.h / PianoCoverKeyboardDxe.c); the header + its host tests are kept for
++    the recorded port.
++  tools/prepare_pogo.py (sha256 a7e59d613cb27ed696e2b9dcb3a097a5ae0a2f5e878acd74299815299741e343)
++    Facts only: pogo_fw.lz4 = lz4_frame_compress(hdr + code) where hdr = MCU_Upgrade.bin
++    [0x7FC0:0x8000] (64 B "NANO IC") and code = [0x8000:0x8000+codeSize]; the pinned image is
++    83,436 B, sha256 c03d6b65... (the same pin the driver's UPSTREAM entry below records).
++  selector/BootSelect.h (sha256 e5cf0728d71328d774621e5acebed0a71336ddb099f24ece3c753e98007b4942)
++    Facts only: the container field layout (PogoFwOff/PogoFwBytes) and the selector-only staging
++    address 0xC3240000 (the DXE uses AllocatePool instead). No protocol content taken.
++
++Read as a specification only, never copied (GPL-2.0): Linux hid-nanosic-wn8030, as recorded in
++PianoKeyboard/UPSTREAM: the piano frame packing and report sizes, the runtime command register,
++the attach bit, the ErrorRollOver rule. No GPL code appears in this driver.
++
++The MCU image (MCU_Upgrade.bin, sha256
++c03d6b650cb85a983359c6686d831875df10ee1206fd31afc1403baefeb7e407) is Xiaomi/Nanosic's and is
++never committed; the driver reads it from \\EFI\\UniXNU\\MCU_Upgrade.bin at runtime (v4 reads
++that image directly - no pogo_fw.lz4 / bare hdr+code container any more).
+\ No newline at end of file
+diff --git a/uefi/pianoPkg/piano.dsc b/uefi/pianoPkg/piano.dsc
+index 27a6881..7727ad2 100644
+--- a/uefi/pianoPkg/piano.dsc
++++ b/uefi/pianoPkg/piano.dsc
+@@ -155,6 +155,8 @@
+   # Console at half resolution with 2x2 pixels, so text is readable
+   #
+   pianoPkg/Drivers/ScaledFbDxe/ScaledFbDxe.inf
++  # Cover keyboard (Nanosic WN8030) SimpleTextIn
++  pianoPkg/Drivers/PianoCoverKeyboardDxe/PianoCoverKeyboardDxe.inf
+ 
+   #
+   # Android from Visor without a restart; copied to the ESP by make-esp.sh
+diff --git a/uefi/pianoPkg/piano.fdf b/uefi/pianoPkg/piano.fdf
+index 37a97f7..7ab788c 100644
+--- a/uefi/pianoPkg/piano.fdf
++++ b/uefi/pianoPkg/piano.fdf
+@@ -89,6 +89,7 @@ READ_LOCK_STATUS   = TRUE
+   # Keys
+   INF SiliciumPkg/Drivers/KeypadDeviceDxe/KeypadDeviceDxe.inf
+   INF SiliciumPkg/Drivers/KeypadDxe/KeypadDxe.inf
++  INF pianoPkg/Drivers/PianoCoverKeyboardDxe/PianoCoverKeyboardDxe.inf
+ 
+   # UEFI Shell
+   INF ShellPkg/Application/Shell/Shell.inf

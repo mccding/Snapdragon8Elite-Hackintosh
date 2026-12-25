@@ -1754,9 +1754,9 @@
     },
     {
       "path": "tooling/firmware/setup-mu.sh",
-      "old_sha256": "8a06ef04f9a08f2477ca05a30756e87287e73c0d8a7a9b4d876f300610f9dfa3",
-      "new_sha256": "ed0a9738517b2210661007ee4bf4b264aec948bc006c969a0d0372f59b3f73ba",
-      "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
+      "old_sha256": "ed0a9738517b2210661007ee4bf4b264aec948bc006c969a0d0372f59b3f73ba",
+      "new_sha256": "18409641ef30fc01a93e82fd80349c4c7639237a9fd7a1ec98503fec6ca512cf",
+      "source": "feat/v075-silk-multiboot",
       "class": "A",
       "status": "committed"
     },
@@ -3237,6 +3237,78 @@
       "old_sha256": null,
       "new_sha256": "e4e011d9b7eeb9916e25bbd7d1e53ef1ef236575fb769bd49fbfaf3b583395d2",
       "source": "public-main",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/NativeGopDisplay/NativeGopDisplay.cpp",
+      "old_sha256": "92b6001032682b6a16e3029c6b5cc825f85a90411df1e94a6869bcd9c9c49087",
+      "new_sha256": "5054a9c15a36eb2bcae16a23172be27860b712cacc061d5a1bc13a84e2d6c6d8",
+      "source": "feat/v075-silk-multiboot",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "firmware/patches/0004-pianoPkg-cover-keyboard-v6.2.patch",
+      "old_sha256": null,
+      "new_sha256": "05c8f0a4339f7c2cb9c9cefad0c225872f17ab11c52b73a598bc37423f40d2c7",
+      "source": "feat/v075-silk-multiboot",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "firmware/patches/0005-pianoPkg-keypad-v6.patch",
+      "old_sha256": null,
+      "new_sha256": "ecbb406b68f23a4a60d7c43f244bb7eb37a1a5bc10144510093c7e160130f31a",
+      "source": "feat/v075-silk-multiboot",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "firmware/patches/0006-pianoPkg-quiet-fastboot-banner.patch",
+      "old_sha256": null,
+      "new_sha256": "2cd7fbd99d24900b557246525c525b2602d852133fc3e9ad437677ccfd70e892",
+      "source": "feat/v075-silk-multiboot",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "firmware/patches/darwinboot/0007-DarwinBoot-quiet-no-progress-and-splash-t1.patch",
+      "old_sha256": null,
+      "new_sha256": "45569d6e79ff4fa921ee5ec5cd9e225857b3e2a9acf96b96a836f65fef30d600",
+      "source": "feat/v075-silk-multiboot",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "firmware/patches/mu-silicium/0002-pianoPkg-keypad-conin-v6.patch",
+      "old_sha256": null,
+      "new_sha256": "5f578ec86bdfc89a3507c3118275745e587b1336e1ea5552cd8229284a9ab7e3",
+      "source": "feat/v075-silk-multiboot",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "firmware/patches/mu-silicium/0003-silicium-quiet-boot-logo.patch",
+      "old_sha256": null,
+      "new_sha256": "ef812406cdca4e9b1c7073a016047a6063f5578a93c48d178ab3b033c09b3a78",
+      "source": "feat/v075-silk-multiboot",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "firmware/patches/unixnu/0004-UniXNULib-v6-multiboot-splash.patch",
+      "old_sha256": null,
+      "new_sha256": "697aad52fdcd4751a0f8801741e7686ef3a9965a2cf4fa681483a2a28b6e4037",
+      "source": "feat/v075-silk-multiboot",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "firmware/patches/unixnu/0005-UniXNULib-silk-4item-boot-menu-ui.patch",
+      "old_sha256": null,
+      "new_sha256": "745837d9082d1c370cf6ef441f1eed502909cf953cabb0f9fbd6949cf0020ed1",
+      "source": "feat/v075-silk-multiboot",
       "class": "A",
       "status": "committed"
     }

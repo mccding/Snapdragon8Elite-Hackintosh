@@ -1,0 +1,522 @@
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
+index 6387eed..b9c94e5 100644
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -6,6 +6,7 @@
+ #include <Library/DebugLib.h>
+ #include <Library/MemoryAllocationLib.h>
+ #include <Library/UefiBootServicesTableLib.h>
++#include <Library/UefiRuntimeServicesTableLib.h>
+ #include <Library/PrintLib.h>
+ #include <Library/UefiLib.h>
+ #include <Protocol/UniXNULoader.h>
+@@ -17,6 +18,7 @@
+ #include "PackedRamdisk.h"
+ #include "WindowSize.h"
+ #include "ExtraRam.h"
++#include "QuietPolicy.h"
+ #include "MemoryAdoption.h"
+ 
+ #define WINDOW_SIZE  SIZE_256MB
+@@ -43,12 +45,76 @@ typedef struct {
+ } KERNEL;
+ 
+ STATIC EFI_HANDLE  mImage;
++STATIC BOOLEAN     mVerbose;
+ UINT64 EFIAPI DarwinCurrentEl (VOID);
+ VOID EFIAPI DarwinEnter (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size, UINT64 VideoBase, UINT64 VideoBytes);
+ VOID EFIAPI DarwinFlush (UINT64 Memory, UINT64 Size);
+ 
+ #define READ_SYSREG(Name)  ({ UINT64 Value_; __asm__ volatile ("mrs %0, " #Name : "=r" (Value_)); Value_; })
+ 
++#define DARWIN_SPLASH_TS_NAME     L"UniXNU,SplashTs"
++#define DARWIN_SPLASH_TS_MAGIC    0x50534E55u
++#define DARWIN_SPLASH_TS_VERSION  1u
++#define DARWIN_SPLASH_TS_GUID     { 0x7E2A9C41, 0x5D63, 0x4B8A, { 0x9F, 0x1E, 0x6C, 0x0D, 0x2A, 0x4B, 0x7E, 0x35 } }
++
++typedef struct {
++  UINT32  Magic;
++  UINT32  Version;
++  UINT64  Cntfrq;
++  UINT64  T0;
++  UINT64  T1;
++  UINT64  DtUs;
++} DARWIN_SPLASH_TS;
++
++STATIC BOOLEAN  mSplashT1Stamped = FALSE;
++
++STATIC
++VOID
++DarwinSplashStampT1 (
++  VOID
++  )
++{
++  EFI_STATUS        Status;
++  EFI_GUID          Guid = DARWIN_SPLASH_TS_GUID;
++  DARWIN_SPLASH_TS  Ts;
++  UINTN             Size;
++
++  if (mSplashT1Stamped) {
++    return;
++  }
++
++  mSplashT1Stamped = TRUE;
++  Size = sizeof (Ts);
++  Status = gRT->GetVariable (DARWIN_SPLASH_TS_NAME, &Guid, NULL, &Size, &Ts);
++  if (EFI_ERROR (Status) || (Size != sizeof (Ts)) ||
++      (Ts.Magic != DARWIN_SPLASH_TS_MAGIC) || (Ts.Version != DARWIN_SPLASH_TS_VERSION)) {
++    ZeroMem (&Ts, sizeof (Ts));
++    Ts.Magic   = DARWIN_SPLASH_TS_MAGIC;
++    Ts.Version = DARWIN_SPLASH_TS_VERSION;
++  }
++
++  Ts.Cntfrq = (Ts.Cntfrq != 0) ? Ts.Cntfrq : READ_SYSREG (cntfrq_el0);
++  Ts.T1     = READ_SYSREG (cntpct_el0);
++  if ((Ts.T0 != 0) && (Ts.Cntfrq != 0) && (Ts.T1 >= Ts.T0)) {
++    Ts.DtUs = ((Ts.T1 - Ts.T0) * 1000000ULL) / Ts.Cntfrq;
++  }
++
++  Status = gRT->SetVariable (
++                 DARWIN_SPLASH_TS_NAME,
++                 &Guid,
++                 EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS,
++                 sizeof (Ts),
++                 &Ts
++                 );
++  if ((Ts.T0 != 0) && !EFI_ERROR (Status)) {
++    if (DarwinBootAllowScreenText (mVerbose)) {
++      Print (L"DARWINBOOT: splash ts t0=%lu t1=%lu loader=%lu us freq=%lu\n", Ts.T0, Ts.T1, Ts.DtUs, Ts.Cntfrq);
++    } else {
++      DEBUG ((DEBUG_INFO, "DARWINBOOT: splash ts t0=%lu t1=%lu loader=%lu us freq=%lu\n", Ts.T0, Ts.T1, Ts.DtUs, Ts.Cntfrq));
++    }
++  }
++}
++
+ STATIC UINT32 U32 (CONST VOID *P) { return ReadUnaligned32 ((CONST UINT32 *)P); }
+ STATIC UINT64 U64 (CONST VOID *P) { return ReadUnaligned64 ((CONST UINT64 *)P); }
+ 
+@@ -98,7 +164,7 @@ ReadFile (
+   Status = File->GetInfo (File, &gEfiFileInfoGuid, &InfoSize, Info);
+   if (EFI_ERROR (Status)) { goto Done; }
+   if ((Info->Attribute & EFI_FILE_DIRECTORY) || (Info->FileSize == 0) || (Info->FileSize > Limit)) {
+-    Print (L"DARWINBOOT: %s attr %lx size %lu limit %lu\n", Path, (UINT64)Info->Attribute, (UINT64)Info->FileSize, (UINT64)Limit);
++    if (DarwinBootAllowScreenText (mVerbose)) { Print (L"DARWINBOOT: %s attr %lx size %lu limit %lu\n", Path, (UINT64)Info->Attribute, (UINT64)Info->FileSize, (UINT64)Limit); }
+     Status = EFI_BAD_BUFFER_SIZE;
+     goto Done;
+   }
+@@ -514,8 +580,8 @@ ExtraRamRegion0Decision (CONST DARWIN_EXTRA_ALLOWED *Allowed, EFI_MEMORY_DESCRIP
+     UINT64 End = Descriptor->PhysicalStart + EFI_PAGES_TO_SIZE (Descriptor->NumberOfPages);
+     if (DarwinExtraRamCheckDescriptor (&Check, &Allowed->run, Descriptor->PhysicalStart, End,
+                                       Descriptor->Type == EfiConventionalMemory, Descriptor->Type == EfiReservedMemoryType)) {
+-      Print (L"DARWINBOOT: extra-ram %a map 0x%lx..0x%lx type=%u\n",
+-             Allowed->name, Descriptor->PhysicalStart, End, Descriptor->Type);
++      if (DarwinBootAllowScreenText (mVerbose)) { Print (L"DARWINBOOT: extra-ram %a map 0x%lx..0x%lx type=%u\n",
++             Allowed->name, Descriptor->PhysicalStart, End, Descriptor->Type); }
+     }
+   }
+   return DarwinExtraRamDecision (&Check, &Allowed->run);
+@@ -555,6 +621,10 @@ STATIC
+ VOID
+ DiagDraw (CONST CHAR16 *Text, UINTN Row)
+ {
++  if (!DarwinBootAllowScreenText (mVerbose)) {
++    DEBUG ((DEBUG_ERROR, "DARWINBOOT: diag row %lu: %s\n", (UINT64)Row, Text));
++    return;
++  }
+   EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop;
+   UINT64                       Video[6];
+   UINTN                        Scale = 4, X = 0, Y, Index, Gx, Gy, Dx, Dy, Cell, Line;
+@@ -930,7 +1000,7 @@ AllocateWindow (KERNEL *Kernel, UINT64 *WindowSizeInOut, EFI_PHYSICAL_ADDRESS *A
+       Candidate = FitStart;
+       Status = gBS->AllocatePages (AllocateAddress, EfiLoaderCode, EFI_SIZE_TO_PAGES (FitBytes), &Candidate);
+       if (!EFI_ERROR (Status)) {
+-        Print (L"DARWINBOOT: window 0x%lx requested, 0x%lx taken (largest run) at 0x%lx\n", WindowSize, FitBytes, Candidate);
++        if (DarwinBootAllowScreenText (mVerbose)) { Print (L"DARWINBOOT: window 0x%lx requested, 0x%lx taken (largest run) at 0x%lx\n", WindowSize, FitBytes, Candidate); }
+         *Address = Candidate;
+         *WindowSizeInOut = FitBytes;
+       }
+@@ -1025,23 +1095,24 @@ Boot (
+   if ((Request == NULL) || (Request->Volume == NULL) || (Request->KernelPath == NULL)) { return EFI_INVALID_PARAMETER; }
+   if ((Request->KextCount != 0) || (Request->DeviceTree != NULL) || (Request->DeviceTreeSize != 0) ||
+       (DarwinCurrentEl () != 4)) {
+-    Print (L"DARWINBOOT: unsupported inputs or exception level; firmware retained\n");
++    if (DarwinBootAllowScreenText (mVerbose)) { Print (L"DARWINBOOT: unsupported inputs or exception level; firmware retained\n"); }
+     return EFI_UNSUPPORTED;
+   }
+   if (!RamdiskLayout (Request->Ramdisk, Request->RamdiskSize, &RamdiskExpandedSize, &RamdiskPacked)) {
+-    Print (L"DARWINBOOT: ramdisk layout rejected, %lu bytes\n", (UINT64)Request->RamdiskSize);
++    if (DarwinBootAllowScreenText (mVerbose)) { Print (L"DARWINBOOT: ramdisk layout rejected, %lu bytes\n", (UINT64)Request->RamdiskSize); }
+     return EFI_BAD_BUFFER_SIZE;
+   }
+   ZeroMem (CommandLine, sizeof (CommandLine));
+   if (Request->BootArgs != NULL) {
+     for (Index = 0; Request->BootArgs[Index] != 0; Index++) {
+       if ((Index >= sizeof (CommandLine) - 1) || (Request->BootArgs[Index] > 0x7f)) {
+-        Print (L"DARWINBOOT: boot args rejected at %lu\n", (UINT64)Index);
++        if (DarwinBootAllowScreenText (mVerbose)) { Print (L"DARWINBOOT: boot args rejected at %lu\n", (UINT64)Index); }
+         return EFI_BAD_BUFFER_SIZE;
+       }
+       CommandLine[Index] = (CHAR8)Request->BootArgs[Index];
+     }
+   }
++  mVerbose = DarwinBootHasVerboseFlag (CommandLine);
+   Root = NULL;
+   Image = NULL;
+   Tree = NULL;
+@@ -1194,10 +1265,10 @@ Boot (
+       if (Fdt != NULL) {
+         DarwinMemParseAblFdt (Fdt, (unsigned long long)FdtSize, &mAblMemory, &mAblReserved);
+       }
+-      Print (L"DARWINBOOT: abl-fdt src=%a pa=0x%lx size=%u mem=%u rsv=%u ok=%u\n",
++      if (DarwinBootAllowScreenText (mVerbose)) { Print (L"DARWINBOOT: abl-fdt src=%a pa=0x%lx size=%u mem=%u rsv=%u ok=%u\n",
+              FdtSourceName, (UINT64)(UINTN)Fdt, (UINT32)FdtSize,
+              (UINT32)mAblMemory.count, (UINT32)mAblReserved.count,
+-             (UINT32)(mAblMemory.valid && mAblReserved.valid));
++             (UINT32)(mAblMemory.valid && mAblReserved.valid)); }
+       DEBUG ((DEBUG_ERROR, "DARWINBOOT: abl-fdt src=%a pa=0x%lx size=%u mem=%u rsv=%u ok=%u\n",
+               FdtSourceName, (UINT64)(UINTN)Fdt, (UINT32)FdtSize,
+               (UINT32)mAblMemory.count, (UINT32)mAblReserved.count,
+@@ -1224,17 +1295,17 @@ Boot (
+                                      mRamPartitions, (unsigned)mRamPartitionCount,
+                                      mAblRegions, (unsigned)TopoRegionCount, &mTopology)) {
+         mTopologyOk = TRUE;
+-        Print (L"DARWINBOOT: topology top=0x%lx banks=%u total=%luM legacy=%luM rampart=%u live_abl=%u\n",
++        if (DarwinBootAllowScreenText (mVerbose)) { Print (L"DARWINBOOT: topology top=0x%lx banks=%u total=%luM legacy=%luM rampart=%u live_abl=%u\n",
+                (UINT64)mTopology.top_of_high_ddr, (UINT32)mTopology.bank_count,
+                (UINT64)(mTopology.total_ddr_bytes >> 20), (UINT64)(mTopology.legacy_single_run_bytes >> 20),
+-               (UINT32)mTopology.used_ram_partition, (UINT32)mTopology.used_live_abl);
++               (UINT32)mTopology.used_ram_partition, (UINT32)mTopology.used_live_abl); }
+         DEBUG ((DEBUG_ERROR, "DARWINBOOT: topology top=0x%lx banks=%u total=%luM legacy=%luM rampart=%u live_abl=%u\n",
+                 (UINT64)mTopology.top_of_high_ddr, (UINT32)mTopology.bank_count,
+                 (UINT64)(mTopology.total_ddr_bytes >> 20), (UINT64)(mTopology.legacy_single_run_bytes >> 20),
+                 (UINT32)mTopology.used_ram_partition, (UINT32)mTopology.used_live_abl));
+       } else {
+-        Print (L"DARWINBOOT: topology discovery failed (map_ok=%u regions=%u); failing closed\n",
+-               (UINT32)TopoMapOk, (UINT32)TopoRegionCount);
++        if (DarwinBootAllowScreenText (mVerbose)) { Print (L"DARWINBOOT: topology discovery failed (map_ok=%u regions=%u); failing closed\n",
++               (UINT32)TopoMapOk, (UINT32)TopoRegionCount); }
+         DEBUG ((DEBUG_ERROR, "DARWINBOOT: topology discovery failed (map_ok=%u regions=%u); failing closed\n",
+                 (UINT32)TopoMapOk, (UINT32)TopoRegionCount));
+       }
+@@ -1258,7 +1329,7 @@ Boot (
+     int AblHighGuard = (mAblFdtSource == DarwinFdtSourceLiveHob) && mAblMemory.valid && mAblReserved.valid;
+     Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
+     if (EFI_ERROR (Status)) {
+-      Print (L"DARWINBOOT: adopted window refused: GetMemoryMap %r\n", Status);
++      if (DarwinBootAllowScreenText (mVerbose)) { Print (L"DARWINBOOT: adopted window refused: GetMemoryMap %r\n", Status); }
+     } else {
+       UINTN WinRegionCount = 0;
+       BOOLEAN WinMapOk = TRUE;
+@@ -1295,8 +1366,8 @@ Boot (
+                                               mTargetRuns, DARWIN_ADOPTED_MAX_RUNS, &TargetCount,
+                                               mAdoptedHoles, DARWIN_EXCLUDED_MAX_RUNS, &TargetHoleCount,
+                                               &PlannedBase, &PlannedSize)) {
+-        Print (L"DARWINBOOT: adopted window plan refused (map_ok=%u regions=%u used=%lu top=0x%lx)\n",
+-               (UINT32)WinMapOk, (UINT32)WinRegionCount, (UINT64)ProjUsed, (UINT64)mTopology.top_of_high_ddr);
++        if (DarwinBootAllowScreenText (mVerbose)) { Print (L"DARWINBOOT: adopted window plan refused (map_ok=%u regions=%u used=%lu top=0x%lx)\n",
++               (UINT32)WinMapOk, (UINT32)WinRegionCount, (UINT64)ProjUsed, (UINT64)mTopology.top_of_high_ddr); }
+         DEBUG ((DEBUG_ERROR, "DARWINBOOT: adopted window plan refused (map_ok=%u regions=%u used=%lu top=0x%lx)\n",
+                 (UINT32)WinMapOk, (UINT32)WinRegionCount, (UINT64)ProjUsed, (UINT64)mTopology.top_of_high_ddr));
+         Status = EFI_UNSUPPORTED;
+@@ -1307,9 +1378,9 @@ Boot (
+                                        EFI_SIZE_TO_PAGES (mTargetRuns[RunIndex].end - mTargetRuns[RunIndex].base),
+                                        &RunBase);
+           if (EFI_ERROR (Status)) {
+-            Print (L"DARWINBOOT: adopted window run %u 0x%lx+0x%lx refused: %r\n",
++            if (DarwinBootAllowScreenText (mVerbose)) { Print (L"DARWINBOOT: adopted window run %u 0x%lx+0x%lx refused: %r\n",
+                    (UINT32)RunIndex, mTargetRuns[RunIndex].base,
+-                   mTargetRuns[RunIndex].end - mTargetRuns[RunIndex].base, Status);
++                   mTargetRuns[RunIndex].end - mTargetRuns[RunIndex].base, Status); }
+             break;
+           }
+           mAdoptedRuns[RunIndex] = mTargetRuns[RunIndex];
+@@ -1320,9 +1391,9 @@ Boot (
+           WindowSize = PlannedSize;
+           mAdoptedHoleCount = TargetHoleCount;
+           AdoptedWindow = TRUE;
+-          Print (L"DARWINBOOT: adopted window 0x%lx..0x%lx (0x%lx bytes, %u runs, %u excluded holes)\n",
++          if (DarwinBootAllowScreenText (mVerbose)) { Print (L"DARWINBOOT: adopted window 0x%lx..0x%lx (0x%lx bytes, %u runs, %u excluded holes)\n",
+                  Address, Address + WindowSize, WindowSize,
+-                 (UINT32)AdoptedCount, (UINT32)mAdoptedHoleCount);
++                 (UINT32)AdoptedCount, (UINT32)mAdoptedHoleCount); }
+           DEBUG ((DEBUG_ERROR, "DARWINBOOT: adopted window 0x%lx..0x%lx (0x%lx bytes, %u runs, %u excluded holes)\n",
+                   Address, Address + WindowSize, WindowSize,
+                   (UINT32)AdoptedCount, (UINT32)mAdoptedHoleCount));
+@@ -1388,55 +1459,55 @@ Boot (
+         ExtraCount++;
+       }
+     } else {
+-      Print (L"DARWINBOOT: extra-ram region1 scan failed (map_ok=%u regions=%u)\n",
+-             (UINT32)WcMapOk, (UINT32)WcMapCount);
++      if (DarwinBootAllowScreenText (mVerbose)) { Print (L"DARWINBOOT: extra-ram region1 scan failed (map_ok=%u regions=%u)\n",
++             (UINT32)WcMapOk, (UINT32)WcMapCount); }
+     }
+     for (ExtraIndex = 0; ExtraIndex < ExtraCount; ) {
+       EFI_PHYSICAL_ADDRESS RunBase = ExtraRuns[ExtraIndex].base;
+       Status = gBS->AllocatePages (AllocateAddress, EfiReservedMemoryType, EFI_SIZE_TO_PAGES (ExtraRuns[ExtraIndex].size), &RunBase);
+       if (EFI_ERROR (Status)) {
+-        Print (L"DARWINBOOT: extra-ram bank=1 use=1 0x%lx+0x%lx refused: %r\n", ExtraRuns[ExtraIndex].base, ExtraRuns[ExtraIndex].size, Status);
++        if (DarwinBootAllowScreenText (mVerbose)) { Print (L"DARWINBOOT: extra-ram bank=1 use=1 0x%lx+0x%lx refused: %r\n", ExtraRuns[ExtraIndex].base, ExtraRuns[ExtraIndex].size, Status); }
+         CopyMem (&ExtraRuns[ExtraIndex], &ExtraRuns[ExtraIndex + 1], (ExtraCount - ExtraIndex - 1) * sizeof (ExtraRuns[0]));
+         ExtraCount--;
+         continue;
+       }
+-      Print (L"DARWINBOOT: extra-ram bank=1 use=1 0x%lx+0x%lx published: conventional memory reserved\n",
+-             ExtraRuns[ExtraIndex].base, ExtraRuns[ExtraIndex].size);
++      if (DarwinBootAllowScreenText (mVerbose)) { Print (L"DARWINBOOT: extra-ram bank=1 use=1 0x%lx+0x%lx published: conventional memory reserved\n",
++             ExtraRuns[ExtraIndex].base, ExtraRuns[ExtraIndex].size); }
+       ExtraAllocated[ExtraIndex++] = TRUE;
+     }
+     for (ExtraIndex = 0; ExtraIndex < ARRAY_SIZE (DarwinExtraRamRegion0); ExtraIndex++) {
+       CONST DARWIN_EXTRA_ALLOWED *Allowed = &DarwinExtraRamRegion0[ExtraIndex];
+       EFI_PHYSICAL_ADDRESS RunBase = Allowed->run.base;
+       if (Allowed->stage > Stage) {
+-        Print (L"DARWINBOOT: extra-ram %a skipped: stage %u exceeds %u\n", Allowed->name, Allowed->stage, (UINT32)Stage);
++        if (DarwinBootAllowScreenText (mVerbose)) { Print (L"DARWINBOOT: extra-ram %a skipped: stage %u exceeds %u\n", Allowed->name, Allowed->stage, (UINT32)Stage); }
+         continue;
+       }
+       Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
+       if (EFI_ERROR (Status)) {
+-        Print (L"DARWINBOOT: extra-ram %a refused: GetMemoryMap %r\n", Allowed->name, Status);
++        if (DarwinBootAllowScreenText (mVerbose)) { Print (L"DARWINBOOT: extra-ram %a refused: GetMemoryMap %r\n", Allowed->name, Status); }
+         continue;
+       }
+       DARWIN_EXTRA_DECISION Decision = ExtraRamRegion0Decision (Allowed, Map, MapSize, Stride);
+       if (Decision == DarwinExtraRamRefuse) {
+-        Print (L"DARWINBOOT: extra-ram %a refused: incompatible or incomplete UEFI coverage\n", Allowed->name);
++        if (DarwinBootAllowScreenText (mVerbose)) { Print (L"DARWINBOOT: extra-ram %a refused: incompatible or incomplete UEFI coverage\n", Allowed->name); }
+         continue;
+       }
+       if (Decision == DarwinExtraRamReserve) {
+         Status = gBS->AllocatePages (AllocateAddress, EfiLoaderData, EFI_SIZE_TO_PAGES (Allowed->run.size), &RunBase);
+         if (EFI_ERROR (Status)) {
+-          Print (L"DARWINBOOT: extra-ram %a refused: AllocatePages %r\n", Allowed->name, Status);
++          if (DarwinBootAllowScreenText (mVerbose)) { Print (L"DARWINBOOT: extra-ram %a refused: AllocatePages %r\n", Allowed->name, Status); }
+           continue;
+         }
+       }
+-      Print (L"DARWINBOOT: extra-ram %a bank=%u use=%u 0x%lx+0x%lx published: %a\n", Allowed->name,
++      if (DarwinBootAllowScreenText (mVerbose)) { Print (L"DARWINBOOT: extra-ram %a bank=%u use=%u 0x%lx+0x%lx published: %a\n", Allowed->name,
+              Allowed->run.bank, Allowed->run.use, Allowed->run.base, Allowed->run.size,
+-             Decision == DarwinExtraRamReserve ? "conventional memory reserved" : "EfiReservedMemoryType");
++             Decision == DarwinExtraRamReserve ? "conventional memory reserved" : "EfiReservedMemoryType"); }
+       ExtraRuns[ExtraCount] = Allowed->run;
+       ExtraAllocated[ExtraCount++] = (Decision == DarwinExtraRamReserve);
+     }
+     Status = EFI_SUCCESS;
+-    Print (L"DARWINBOOT: extra-ram %u runs, %lu MiB outside the window 0x%lx\n", (UINT32)ExtraCount,
+-           DarwinExtraRamTotal (ExtraRuns, (unsigned)ExtraCount) >> 20, Address);
++    if (DarwinBootAllowScreenText (mVerbose)) { Print (L"DARWINBOOT: extra-ram %u runs, %lu MiB outside the window 0x%lx\n", (UINT32)ExtraCount,
++           DarwinExtraRamTotal (ExtraRuns, (unsigned)ExtraCount) >> 20, Address); }
+     DarwinExtraRamEncode (ExtraRuns, (unsigned)ExtraCount, ExtraProp);
+   }
+   else if (ExtraOffset != MAX_UINTN) {
+@@ -1451,7 +1522,7 @@ Boot (
+   PolicyAddress = ALIGN_VALUE (AddonAddress + AddonSize, SIZE_16KB);
+   Used = ALIGN_VALUE (PolicyAddress + PolicySize, SIZE_16KB) - Address;
+   if (Used > WindowSize - BLOCK_SIZE) {
+-    Print (L"DARWINBOOT: used %lu window %lu kernel %lu ramdisk %lu\n", (UINT64)Used, (UINT64)WindowSize, (UINT64)(Kernel.End - Kernel.Base), (UINT64)RamdiskBytes);
++    if (DarwinBootAllowScreenText (mVerbose)) { Print (L"DARWINBOOT: used %lu window %lu kernel %lu ramdisk %lu\n", (UINT64)Used, (UINT64)WindowSize, (UINT64)(Kernel.End - Kernel.Base), (UINT64)RamdiskBytes); }
+     Status = EFI_BAD_BUFFER_SIZE;
+     goto Fail;
+   }
+@@ -1513,19 +1584,23 @@ Boot (
+   Root->Close (Root); Root = NULL;
+   Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
+   if (EFI_ERROR (Status)) { goto Fail; }
+-  Print (L"DARWINBOOT: ARM64 va=0x%lx pa=0x%lx args=0x%lx entry=0x%lx owned=0x%lx\n",
+-         Kernel.Base, Address, ArgsAddress, Address + Kernel.Entry - Kernel.Base, (UINT64)WindowSize);
+-  Print (L"DARWINBOOT: video base=0x%lx display=%lu row=%lu width=%lu height=%lu depth=%lu\n",
+-         Video[0], Video[1], Video[2], Video[3], Video[4], Video[5]);
+-  Print (L"DARWINBOOT: command line: %a\n", CommandLine);
+-  Print (L"DARWINBOOT: inputs validated; exiting boot services\n");
++  if (DarwinBootAllowScreenText (mVerbose)) { Print (L"DARWINBOOT: ARM64 va=0x%lx pa=0x%lx args=0x%lx entry=0x%lx owned=0x%lx\n",
++         Kernel.Base, Address, ArgsAddress, Address + Kernel.Entry - Kernel.Base, (UINT64)WindowSize); }
++  if (DarwinBootAllowScreenText (mVerbose)) { Print (L"DARWINBOOT: video base=0x%lx display=%lu row=%lu width=%lu height=%lu depth=%lu\n",
++         Video[0], Video[1], Video[2], Video[3], Video[4], Video[5]); }
++  if (DarwinBootAllowScreenText (mVerbose)) { Print (L"DARWINBOOT: command line: %a\n", CommandLine); }
++  if (DarwinBootAllowScreenText (mVerbose)) { Print (L"DARWINBOOT: inputs validated; exiting boot services\n"); }
+ 
+   //
+   // The same facts in large type over the whole screen. The firmware's log
+   // draws far larger than the text console, and the form feed clears the
+   // screen first. This is what stays visible if the kernel never draws.
+   //
+-  DEBUG ((DEBUG_ERROR, "\fDARWINBOOT: hand-off to the kernel\n\n"));
++  if (DarwinBootAllowScreenText (mVerbose)) {
++    DEBUG ((DEBUG_ERROR, "\fDARWINBOOT: hand-off to the kernel\n\n"));
++  } else {
++    DEBUG ((DEBUG_ERROR, "DARWINBOOT: hand-off to the kernel\n"));
++  }
+   DEBUG ((DEBUG_ERROR, "kernel   va 0x%lx  pa 0x%lx\n", Kernel.Base, Address));
+   DEBUG ((DEBUG_ERROR, "entry    pa 0x%lx\n", Address + Kernel.Entry - Kernel.Base));
+   DEBUG ((DEBUG_ERROR, "args     pa 0x%lx  window 0x%lx bytes\n", ArgsAddress, (UINT64)WindowSize));
+@@ -1540,6 +1615,7 @@ Boot (
+           READ_SYSREG (id_aa64mmfr0_el1) & 0xF, (((READ_SYSREG (id_aa64mmfr0_el1) >> 28) & 0xF) == 0xF) ? "NOT supported" : "supported"));
+   DEBUG ((DEBUG_ERROR, "ID_AA64PFR0_EL1  0x%lx\n", READ_SYSREG (id_aa64pfr0_el1)));
+   DEBUG ((DEBUG_ERROR, "\nExiting boot services. A green bar across the top\nmarks the loader handoff before the kernel branch.\n"));
++  DarwinSplashStampT1 ();
+   for (Attempt = 0; Attempt < 3; Attempt++) {
+     MapSize = Capacity;
+     Status = gBS->GetMemoryMap (&MapSize, Map, &Key, &Stride, &Version);
+@@ -1566,7 +1642,8 @@ Boot (
+         }
+         DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base,
+                      mAdoptedRuns[0].base, mAdoptedRuns[0].end - mAdoptedRuns[0].base,
+-                     Video[0], Video[2] * Video[4]);
++                     DarwinBootHandoffVideoBase (Video[0], mVerbose),
++                     DarwinBootHandoffVideoBytes (Video[2], Video[4], mVerbose));
+         CpuDeadLoop ();
+       }
+       if (mTopologyOk && (mTopology.top_of_high_ddr > DARWIN_REGION1_BASE)) {
+@@ -1581,7 +1658,7 @@ Boot (
+           }
+         }
+       }
+-      DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, WindowSize, Video[0], Video[2] * Video[4]);
++      DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, WindowSize, DarwinBootHandoffVideoBase (Video[0], mVerbose), DarwinBootHandoffVideoBytes (Video[2], Video[4], mVerbose));
+       CpuDeadLoop ();
+     }
+     if (Status != EFI_INVALID_PARAMETER) { CpuDeadLoop (); }
+@@ -1610,7 +1687,7 @@ Fail:
+   for (ExtraIndex = 0; ExtraIndex < ExtraCount; ExtraIndex++) {
+     if (ExtraAllocated[ExtraIndex]) { gBS->FreePages (ExtraRuns[ExtraIndex].base, EFI_SIZE_TO_PAGES (ExtraRuns[ExtraIndex].size)); }
+   }
+-  Print (L"DARWINBOOT: boot refused: %r; firmware retained\n", Status);
++  if (DarwinBootAllowScreenText (mVerbose)) { Print (L"DARWINBOOT: boot refused: %r; firmware retained\n", Status); }
+   return Status;
+ }
+ 
+@@ -1641,7 +1718,7 @@ DarwinBootEntry (EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
+   Status = gBS->InstallMultipleProtocolInterfaces (&ImageHandle, &gUniXNULoaderProtocolGuid, &mLoader, NULL);
+   if (!EFI_ERROR (Status)) {
+     Loaded->Unload = Unload;
+-    Print (L"DARWINBOOT: loader v2 installed EL%u\n", (UINT32)(DarwinCurrentEl () >> 2));
++    if (DarwinBootAllowScreenText (mVerbose)) { Print (L"DARWINBOOT: loader v2 installed EL%u\n", (UINT32)(DarwinCurrentEl () >> 2)); }
+   }
+   return Status;
+ }
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.inf b/DarwinBootPkg/Driver/DarwinBoot.inf
+index 3a90c96..476a21e 100644
+--- a/DarwinBootPkg/Driver/DarwinBoot.inf
++++ b/DarwinBootPkg/Driver/DarwinBoot.inf
+@@ -9,6 +9,7 @@
+ 
+ [Sources]
+   DarwinBoot.c
++  QuietPolicy.h
+   PackedRamdisk.h
+   BootArgs.h
+   BootVideo.h
+@@ -26,6 +27,7 @@
+   MemoryAllocationLib
+   PrintLib
+   UefiBootServicesTableLib
++  UefiRuntimeServicesTableLib
+   UefiDriverEntryPoint
+   UefiLib
+ 
+diff --git a/DarwinBootPkg/Driver/QuietPolicy.h b/DarwinBootPkg/Driver/QuietPolicy.h
+new file mode 100644
+index 0000000..2bf4a70
+--- /dev/null
++++ b/DarwinBootPkg/Driver/QuietPolicy.h
+@@ -0,0 +1,98 @@
++/** @file
++  Quiet-boot screen output gating for DarwinBoot (suppresses UEFI text and
++  Entry.S green handoff stripe unless -v or vc-text=1 is present as an exact
++  boot-args token).
++
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++#ifndef DARWIN_BOOT_QUIET_POLICY_H_
++#define DARWIN_BOOT_QUIET_POLICY_H_
++
++#include <Uefi.h>
++
++STATIC
++BOOLEAN
++DarwinBootIsSpace (
++  IN CHAR8  Ch
++  )
++{
++  return (Ch == ' ') || (Ch == '\t') || (Ch == '\r') || (Ch == '\n');
++}
++
++STATIC
++BOOLEAN
++DarwinBootHasToken (
++  IN CONST CHAR8  *Args,
++  IN CONST CHAR8  *Token
++  )
++{
++  UINTN  I;
++  UINTN  J;
++
++  if ((Args == NULL) || (Token == NULL) || (Token[0] == '\0')) {
++    return FALSE;
++  }
++
++  I = 0;
++  while (Args[I] != '\0') {
++    while (DarwinBootIsSpace (Args[I])) {
++      I++;
++    }
++    if (Args[I] == '\0') {
++      break;
++    }
++    J = 0;
++    while ((Token[J] != '\0') && (Args[I + J] == Token[J])) {
++      J++;
++    }
++    if ((Token[J] == '\0') && ((Args[I + J] == '\0') || DarwinBootIsSpace (Args[I + J]))) {
++      return TRUE;
++    }
++    while ((Args[I] != '\0') && !DarwinBootIsSpace (Args[I])) {
++      I++;
++    }
++  }
++  return FALSE;
++}
++
++STATIC
++BOOLEAN
++DarwinBootHasVerboseFlag (
++  IN CONST CHAR8  *CommandLine
++  )
++{
++  return DarwinBootHasToken (CommandLine, "-v") ||
++         DarwinBootHasToken (CommandLine, "vc-text=1");
++}
++
++STATIC
++BOOLEAN
++DarwinBootAllowScreenText (
++  IN BOOLEAN  Verbose
++  )
++{
++  return Verbose;
++}
++
++STATIC
++UINT64
++DarwinBootHandoffVideoBase (
++  IN UINT64   VideoBase,
++  IN BOOLEAN  Verbose
++  )
++{
++  return Verbose ? VideoBase : 0ULL;
++}
++
++STATIC
++UINT64
++DarwinBootHandoffVideoBytes (
++  IN UINT64   RowBytes,
++  IN UINT64   Height,
++  IN BOOLEAN  Verbose
++  )
++{
++  return Verbose ? (RowBytes * Height) : 0ULL;
++}
++
++#endif

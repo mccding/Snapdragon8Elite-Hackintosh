@@ -1486,6 +1486,11 @@ bool NativeGopDisplay::start(IOService *provider)
     // The boot console stops drawing at WindowServer's first frame.
     unsigned bars = 0;
     PE_parse_boot_argn("native-gop-display-bars", &bars, sizeof(bars));
+    unsigned keep = 0;
+    unsigned gopKeep = 0;
+    PE_parse_boot_argn("native-gop-display-keep", &keep, sizeof(keep));
+    PE_parse_boot_argn("gop-keep", &gopKeep, sizeof(gopKeep));
+    const bool splashKeep = !fExternal && (keep != 0 || gopKeep != 0);
     uint32_t fillRgb = 0;
     const bool fillGiven = PE_parse_boot_argn("native-gop-display-fill", &fillRgb, sizeof(fillRgb));
     int verbose = 0;
@@ -1493,7 +1498,9 @@ bool NativeGopDisplay::start(IOService *provider)
     PE_parse_boot_argn("-v", &verbose, sizeof(verbose));
     PE_parse_boot_argn("vc-text", &vcText, sizeof(vcText));
     const bool textConsole = !fExternal && gopcompose::textConsole(fVideo.v_display, verbose != 0, vcText);
-    const gopcompose::StartPlan plan = gopcompose::startPlan(bars != 0, fillGiven, fillRgb, textConsole);
+    const gopcompose::StartPlan plan = splashKeep
+        ? gopcompose::StartPlan{gopcompose::StartFill::Keep, 0}
+        : gopcompose::startPlan(bars != 0, fillGiven, fillRgb, textConsole);
     if (plan.kind == gopcompose::StartFill::Bars) {
         drawBars();
     } else if (plan.kind != gopcompose::StartFill::Keep) {
@@ -1512,8 +1519,8 @@ bool NativeGopDisplay::start(IOService *provider)
                textConsole ? "; the verbose console's text is drawn over it, around which the colour stays" : "");
         break;
     case gopcompose::StartFill::Keep:
-        GOPLOG("framebuffer left to the boot console's text (%s) until WindowServer's first frame\n",
-               verbose ? "-v" : vcText ? "vc-text" : "no graphics mode");
+        GOPLOG("framebuffer left to %s until WindowServer's first frame\n",
+               splashKeep ? "boot splash (gop-keep)" : verbose ? "-v" : vcText ? "vc-text" : "no graphics mode");
         break;
     case gopcompose::StartFill::Black:
         GOPLOG("framebuffer cleared to black\n");

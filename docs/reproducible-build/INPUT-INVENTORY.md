@@ -1002,3 +1002,15 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 - `tooling/linux/build-all-linux.sh`: `735e50cb4bb2c306b6975a6a714db678a11a53d9ebcfaf807cc75add074b3003` -> `e537f37ac509cbd1d51719e06f1c23c125fc90fea24bb53901e8ceebe558f626` (27169 bytes, Class A, `committed`)
 - `tooling/userland/stage.py`: `c21ab0489aca99a2f603f275ae321ca4091072621f06013124262310b3445d5c` -> `b1e84f84c4c62c9580e3e5b0307cc9272c5bd0fd59e7a88234f03589afd33ba6` (104629 bytes, Class A, `committed`)
 - `tooling/userland/test-stage.py`: `e2bab08ec869a888a6deaf295d08742f86b9f94d7bd85364e04421923422a52f` -> `8992a4a108573bfced93267b01dd11d320557f253c60f514c2b082adb480c7d3` (89487 bytes, Class A, `committed`)
+
+### 2026-12-25 v0.7.5 Silk 60 FPS Dirty-Rect Menu, Quiet Silicium Logo & GOP Splash Keep
+- `tooling/firmware/setup-mu.sh`: `ed0a9738517b2210661007ee4bf4b264aec948bc006c969a0d0372f59b3f73ba` -> `18409641ef30fc01a93e82fd80349c4c7639237a9fd7a1ec98503fec6ca512cf` (3954 bytes, Class A, `committed`)
+- `drivers/NativeGopDisplay/NativeGopDisplay.cpp`: `92b6001032682b6a16e3029c6b5cc825f85a90411df1e94a6869bcd9c9c49087` -> `5054a9c15a36eb2bcae16a23172be27860b712cacc061d5a1bc13a84e2d6c6d8` (311107 bytes, Class A, `committed`)
+- `firmware/patches/0004-pianoPkg-cover-keyboard-v6.2.patch`: `None` -> `05c8f0a4339f7c2cb9c9cefad0c225872f17ab11c52b73a598bc37423f40d2c7` (105609 bytes, Class A, `committed`)
+- `firmware/patches/0005-pianoPkg-keypad-v6.patch`: `None` -> `ecbb406b68f23a4a60d7c43f244bb7eb37a1a5bc10144510093c7e160130f31a` (11273 bytes, Class A, `committed`)
+- `firmware/patches/0006-pianoPkg-quiet-fastboot-banner.patch`: `None` -> `2cd7fbd99d24900b557246525c525b2602d852133fc3e9ad437677ccfd70e892` (1072 bytes, Class A, `committed`)
+- `firmware/patches/darwinboot/0007-DarwinBoot-quiet-no-progress-and-splash-t1.patch`: `None` -> `45569d6e79ff4fa921ee5ec5cd9e225857b3e2a9acf96b96a836f65fef30d600` (25731 bytes, Class A, `committed`)
+- `firmware/patches/mu-silicium/0002-pianoPkg-keypad-conin-v6.patch`: `None` -> `5f578ec86bdfc89a3507c3118275745e587b1336e1ea5552cd8229284a9ab7e3` (4971 bytes, Class A, `committed`)
+- `firmware/patches/mu-silicium/0003-silicium-quiet-boot-logo.patch`: `None` -> `ef812406cdca4e9b1c7073a016047a6063f5578a93c48d178ab3b033c09b3a78` (2375 bytes, Class A, `committed`)
+- `firmware/patches/unixnu/0004-UniXNULib-v6-multiboot-splash.patch`: `None` -> `697aad52fdcd4751a0f8801741e7686ef3a9965a2cf4fa681483a2a28b6e4037` (64045 bytes, Class A, `committed`)
+- `firmware/patches/unixnu/0005-UniXNULib-silk-4item-boot-menu-ui.patch`: `None` -> `745837d9082d1c370cf6ef441f1eed502909cf953cabb0f9fbd6949cf0020ed1` (221036 bytes, Class A, `committed`)

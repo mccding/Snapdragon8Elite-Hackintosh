@@ -54,13 +54,21 @@ if [ ! -d "$P" ]; then
     git clone -q -b unixnu "$url" "$R/piano-uefi"
   fi
   git -C "$R/piano-uefi" worktree add -q --detach "$P" "$commit"
-  for p in "$D"/firmware/patches/*.patch; do git -C "$P" apply "$p"; done
 fi
-for p in "$D"/firmware/patches/*.patch; do git -C "$P" apply --reverse --check "$p" 2>/dev/null || git -C "$P" apply "$p"; done
-# Mu-Silicium deltas (SEC keeps the boot loader's x0 = DT in the entry-argument HOB UniXNURamDiskDxe reads).
-for p in "$D"/firmware/patches/mu-silicium/*.patch; do git -C "$M" apply --reverse --check "$p" 2>/dev/null || git -C "$M" apply "$p"; done
-# UniXNU core deltas (UniXNULib: a boot image's RAM payload wins over a FAT ESP on UFS; docs/persistent-boot.md).
-for p in "$D"/firmware/patches/unixnu/*.patch; do git -C "$R/UniXNU" apply --reverse --check "$p" 2>/dev/null || git -C "$R/UniXNU" apply "$p"; done
+apply_queue() {
+  local repo="$1"; shift
+  git -C "$repo" checkout -- . && git -C "$repo" clean -fd -e Binaries -e Platforms -e Resources -e Build -e out -e build >/dev/null 2>&1 || true
+  for p in "$@"; do
+    [ -f "$p" ] || continue
+    git -C "$repo" apply "$p"
+  done
+}
+# pianoPkg deltas (UniXNULib map, linear GOP, skip ESP loader, v6.2 coverkbd, v6 keypad, quiet fastboot banner).
+apply_queue "$P" "$D"/firmware/patches/*.patch
+# Mu-Silicium deltas (SEC entry-arg HOB, keypad ConIn marker, quiet boot logo without bottom-center prompt).
+apply_queue "$M" "$D"/firmware/patches/mu-silicium/*.patch
+# UniXNU core deltas (RAM payload first, 13 GiB, PianoBootFlag, v6 multiboot splash, 4-item SilkMenu UI).
+apply_queue "$R/UniXNU" "$D"/firmware/patches/unixnu/*.patch
 mkdir -p "$M/Resources/MuPatches"
 ln -sfn "$P/uefi/pianoPkg" "$M/Platforms/Xiaomi/pianoPkg"
 ln -sfn "$P/uefi/piano.toml" "$M/Resources/Configs/piano.toml"
