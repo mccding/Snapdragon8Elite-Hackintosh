@@ -1051,3 +1051,7 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 
 ### 2026-12-26 Trilingual README Face ID & Physical Buttons Steps
 - `README.md`: `895b6e4a8af2793ca19431393037c92f27e0329f1bf7433d7d74fa6dd65545db` -> `a27a064039eb6f3ec2633922bc1c268634cab33126c836f456a4ec6b73da032e` (20035 bytes, Class A, `committed`)
+
+### 2026-12-26 Keep `piano-input=1` on Split-ADT ESP Boot Line
+- `tooling/linux/deploy-esp-multiboot.py`: `284d998d75ecaa804a37060272cc0b20284ef60fa0d0871e2d52beb5f8cd9722` -> `99a89f920edd5913065028522feb1107ca90be0edd57d282eb7eaa31d078583f` (31930 bytes, Class A, `committed`)
+- `tools/tests/test_full_parity_userland_and_esp.py`: `5319854e97a61e55a4a51efe90584f23bbf082d1d6abc86a206ca19ec9c86b87` -> `53be440de8b5e0140b9d2f6c9cb4045aff225be121188c35fb6af956ca2a9fa9` (112054 bytes, Class A, `committed`)

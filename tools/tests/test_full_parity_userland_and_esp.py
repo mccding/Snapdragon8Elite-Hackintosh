@@ -564,10 +564,10 @@ class DeployEspTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         line = next(l for l in r.stdout.splitlines() if l.startswith('args = '))
         args_val = json.loads(line.split(' = ', 1)[1])
-        self.assertLess(len(args_val.encode('utf-8')), 1024)
+        self.assertLess(len(args_val.encode('utf-8')), 1008)
         tokens = args_val.split()
         for req in ('piano-boot-args=ram', 'piano-mem-mode=adopted', '-noprogress', 'gop-keep=1',
-                    'native-ufs-root-part=macos', 'data-persist=2', 'data-store-lba=117005114'):
+                    'piano-input=1', 'native-ufs-root-part=macos', 'data-persist=2', 'data-store-lba=117005114'):
             self.assertIn(req, tokens)
 
         bare_adt = self.base / 'split-bare.adt'

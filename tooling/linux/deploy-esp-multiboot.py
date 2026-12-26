@@ -144,8 +144,17 @@ def boot_args(profile_path, root_part, data_store_lba, mem_mode='standard', spli
     if split_boot_args is not False:
         ba = load_boot_args_module()
         kept, _tail = ba.fit(args, split_boot_args or 'ram', force=True)
-        if split_boot_args == '' and kept and kept[-1] == 'piano-boot-args=ram':
+        has_trailing_sel = bool(kept and kept[-1].startswith('piano-boot-args='))
+        if split_boot_args == '' and has_trailing_sel:
             kept = kept[:-1]
+            has_trailing_sel = False
+        # Keep piano-input= on the console line when it fits under 1008 B so both new and older ADTs
+        # enable physical buttons (power / volume) out of the box.
+        input_tok = next((a for a in reversed(args) if a.startswith('piano-input=')), None)
+        if input_tok and not any(t.startswith('piano-input=') for t in kept):
+            candidate = ([*kept[:-1], input_tok, kept[-1]] if has_trailing_sel else [*kept, input_tok])
+            if len(' '.join(candidate).encode('utf-8')) <= 1008:
+                kept = candidate
         line = ' '.join(kept)
         if len(line.encode('utf-8')) >= 1024:
             raise SystemExit(f'split boot-args line is {len(line.encode("utf-8"))} bytes; DarwinBoot limit is 1023')
