@@ -36,6 +36,8 @@ struct Bench {
   unsigned fwN = 3;
   unsigned features = 0;          // the PPM's bmOptionalFeatures (16: GET_PDOS)
   bool pd = true, connected = true, fwReady = true;
+  MippsPdoBinding binding{};
+  piano_skin_temps skin{};
   bool mcaPdos = false;           // ChargeLink also sees the cycle's 0x21011 list itself (position true), as on the tablet
   bool mcaOwn = false;            // ... a 0x21011 list other than the offered one (mca/mcaN)
   uint32_t mca[7][3] = {};
@@ -72,6 +74,9 @@ struct Bench {
     auto put = [&](int field, int32_t value) {m.valid |= 1u << field; m.value[field] = value;};
     put(McaBusVoltage, int32_t(bus * 1000)); put(McaBusCurrent, int32_t(icl * 1000));
     put(McaType, pd ? type : PIANO_CHG_T_SDP); put(McaIcl, int32_t(icl)); put(McaChargeEnable, int32_t(enable));
+    if (fwN == 3 && fw[0][2] == 5000 && fw[0][1] == 11000) {
+      put(McaPdVerified, 1); m.pdo_raw_ma[0] = 6100; m.pdo_raw_ma[1] = m.pdo_raw_ma[2] = 3000;
+    }
     put(McaTermVolt, 5200); put(McaVerify, verify); put(McaTbat, 30); put(McaPdState, fwReady && pd ? 2 : 1); put(McaLpd, 0);
     if (mcaPdos && pd) {
       const unsigned n = mcaOwn ? mcaN : fwN;
@@ -88,6 +93,14 @@ struct Bench {
       port.rpBits = rpBits;
       v.port = &port;
     }
+    if (skin.virtual_valid) v.skin = &skin;
+    v.compactPps = binding.bound;
+    v.compactFullSeen = binding.observedFull;
+    v.compactSampling = binding.samplingWindow(now);
+    v.compactAwaiting = binding.awaitingNine(link.st, now);
+    v.compactReduced = binding.reducedReturn(link.st, now) || (v.compactAwaiting &&
+        link.st.volt_want_value == piano_charge_pps_word(9000, 1600));
+    v.compactNineSeen = (binding.cooledReturn(link.st) || v.compactAwaiting || v.compactReduced);
     v.mippsPending = mippsPending; v.cpFirst = cpFirst;
     ChargeLink::fill(link.in, m, v);
   }
@@ -120,13 +133,22 @@ struct Bench {
         rdo = wrongPps && bus == 9000 ? ppsRdo(obj) : fixedRdo(obj, bus == 9000 ? 1600 : 3000);
         break;
       }
-      case PIANO_CHG_PPS: bus = (w.value >> 16) * 20; rdo = ppsRdo(wrongObject ? wrongObject : 3, (w.value & 0xffff) * 50); break;
+      case PIANO_CHG_PPS:
+        bus = (w.value >> 16) * 20;
+        rdo = ppsRdo(wrongObject ? wrongObject : 3, (w.value & 0xffff) * 50);
+        // Preserve the two flags from this sink's captured 0x7301f43c / 0x63038432 pair.
+        if (binding.bound) rdo |= 0x03000000u;
+        break;
       default: CHECK(false);
       }
       piano_charge_ack(&link.st, w.property, w.value, 0);
     }
-    CHECK(fcc <= 1500 && icl <= 3000);
-    if (bus >= 6000) CHECK(icl <= 1600);
+    if (binding.bound && link.cfg.hv_caps && link.st.hv == PIANO_CHG_HV_ON) {
+      CHECK(fcc <= 3500 && icl <= contract.ma && contract.ma <= 2500 && piano_contract_compact_9v(contract.rdo));
+    } else {
+      CHECK(fcc <= 1500 && icl <= 3000);
+      if (bus >= 6000) CHECK(icl <= 1600);
+    }
   }
   int wire() {
     uint8_t request[PIANO_CONTRACT_REQUEST_MAX];
@@ -343,7 +365,7 @@ static void sessionBoundaries() {
 }
 
 // The codec's read of 0x21011 itself: one whole cycle against a firmware that answers every request.
-static bool codecCycle(PianoMca &m, const uint32_t list[][3], unsigned n, int32_t pdState) {
+static bool codecCycle(PianoMca &m, const uint32_t list[][3], unsigned n, int32_t pdState, bool os4 = false) {
   piano_mca_refresh(&m);
   for (unsigned guard = 0; guard < 400; ++guard) {
     uint8_t req[PIANO_MCA_REQUEST_BYTES] = {}, resp[PIANO_MCA_RESPONSE_BYTES] = {};
@@ -352,11 +374,13 @@ static bool codecCycle(PianoMca &m, const uint32_t list[][3], unsigned n, int32_
     const uint32_t property = piano_contract_u32(req + 12), seq = piano_contract_u32(req + 16);
     piano_contract_put32(resp + 12, property); piano_contract_put32(resp + 20, seq);
     if (piano_contract_u32(req + 8) == PIANO_MCA_OP_READ) {
-      if (property == PIANO_MCA_PDOS)
+      if (property == (os4 ? 0x21012u : PIANO_MCA_PDOS)) {
         for (unsigned i = 0; i < n; ++i) for (unsigned k = 0; k < 3; ++k) piano_contract_put32(resp + 24 + 12 * i + 4 * k, list[i][k]);
-      else if (property == PIANO_MCA_PD_STATE) piano_contract_put32(resp + 24, uint32_t(pdState));
+        if (os4) resp[24 + 84] = 1;
+      } else if (os4 && property == 0x21011u) piano_contract_put32(resp + 24, 1);
+      else if (property == (os4 ? 0x2100eu : PIANO_MCA_PD_STATE)) piano_contract_put32(resp + 24, uint32_t(pdState));
       else if (property == PIANO_MCA_BUS_VOLTAGE) piano_contract_put32(resp + 24, 5000000);
-      else if (property == PIANO_MCA_REAL_TYPE) piano_contract_put32(resp + 24, PIANO_MCA_TYPE_PD);
+      else if (property == PIANO_MCA_REAL_TYPE) piano_contract_put32(resp + 24, os4 ? PIANO_MCA_TYPE_PD_PPS : PIANO_MCA_TYPE_PD);
     }
     if (piano_mca_receive(&m, resp, sizeof resp) == McaCycleDone) return true;
   }
@@ -371,6 +395,14 @@ static void codecList() {
     piano_mca_init(&m, 1, 1); piano_mca_use_external_policy(&m, 1, 1, 0); piano_mca_allow_board(&m, 0);
     piano_mca_clamp_pdos(&m, clamp); piano_mca_link(&m, 1);
     CHECK(codecCycle(m, xiaomi, 3, 2));
+    CHECK(!piano_mca_has(&m, McaPdVerified) && m.pdo_raw_ma[2] == 6100 && !m.pdo_tail_nonzero);
+    PianoMca verified = m;
+    piano_mca_set_abi(&verified, PIANO_MCA_ABI_OS4, PIANO_MCA_PDO_FMT_12B_TRIPLET);
+    CHECK(codecCycle(verified, xiaomi, 3, 2, true));
+    CHECK(piano_mca_has(&verified, McaPdVerified) && verified.value[McaPdVerified] == 1);
+    CHECK(verified.pdo_tail_nonzero == 1 && verified.pdo_raw_ma[2] == 6100 && verified.pdo[2][2] == (clamp ? 5000u : 0u));
+    CHECK(codecCycle(verified, xiaomi, 2, 1, true));
+    CHECK(!piano_mca_has(&verified, McaPdVerified) && !verified.pdo_raw_ma[2]);
     CHECK(piano_mca_has(&m, McaPdState) && m.value[McaPdState] == 2);
     // without the clamp one 6.1 A object no longer discards the whole list (charge/mipps2): its slot is left empty and marked
     if (!clamp) CHECK(piano_mca_has(&m, McaPdos) && m.pdos == 2 && m.value[McaPdos] == (2 | 4 << 8) && !m.pdo[2][0]);
@@ -657,7 +689,300 @@ static void pcUsbFixed5vEmptyMcaList() {
   }
 }
 
+static void compactOs4Pps(bool cool, bool high = false) {
+  Bench b(true, 2, true);
+  piano_mca_set_abi(&b.m, PIANO_MCA_ABI_OS4, PIANO_MCA_PDO_FMT_12B_TRIPLET);
+  b.mcaPdos = true; b.fwN = 2; b.fw[1][2] = 3000; b.mippsPending = true;
+  if (cool) {b.skin.version = PIANO_SKIN_TEMPS_VERSION; b.skin.virtual_valid = 1; b.skin.virtual_milli_c = 30000;}
+  b.link.cfg.hv_caps = 1;
+  piano_mca_allow_fast(&b.m, 1, 0);
+  for (unsigned i = 0; i < 4; ++i) b.tick();
+  // Replug: fixed status is late, pending or stale while the two-object
+  // offer is already visible. Waiting cannot bind or issue voltage writes.
+  if (high) {
+    auto c = b.contract;
+    auto pending = [&](uint64_t now) { return MippsPdoBinding::deferStart(b.m, c, 2, now, b.now); };
+    CHECK(!pending(b.now));
+    c.valid = 0;
+    CHECK(pending(b.now) && pending(b.now + 7499) && !pending(b.now + 7500));
+    MippsPdoBinding absent{};
+    absent.begin(b.m, c, 2, b.now + 7500);
+    CHECK(!absent.link && !absent.bound && !b.voltageRequests);
+    c = b.contract; c.notify_pending = 1; CHECK(pending(b.now));
+    c = b.contract; c.connector_event = 1; CHECK(pending(b.now));
+    c = b.contract; c.quarantined = 1; CHECK(pending(b.now));
+    c = b.contract; c.offer_misses = 1; CHECK(pending(b.now));
+    c = b.contract; c.updated_ms = b.now + 1; CHECK(pending(b.now));
+    CHECK(!pending(b.now + 1));
+    c.valid = 0;
+    auto other = b.m; other.pdo[1][2] = 2000;
+    CHECK(!MippsPdoBinding::deferStart(other, c, 2, b.now, b.now));
+    c.features = 16; CHECK(!pending(b.now));
+    CHECK(!b.binding.link && !b.binding.bound && !b.voltageRequests);
+  }
+  b.binding.begin(b.m, b.contract, 1, b.now);
+  CHECK(b.binding.link == 1 && !b.binding.bound && !b.voltageRequests);
+  b.mippsPending = false; b.type = PIANO_CHG_T_PPS;
+  b.fwN = 3; b.fw[0][1] = 11000; b.fw[1][0] = b.fw[1][1] = 5000;
+  b.fw[2][0] = b.fw[2][1] = 9000;
+  if (high) b.fw[0][2] = 5000;
+  b.rdo = high ? 0x7301f441u : 0x7301f43cu; b.tick();
+  CHECK(!b.contract.valid && !b.voltageRequests);
+  if (high) for (unsigned i = 0; i < 6; ++i) {
+    auto m = b.m; auto c = b.contract; auto map = b.binding;
+    if (i == 0) m.value[McaPdVerified] = 0;
+    if (i == 1) m.valid &= ~(1u << McaPdVerified);
+    if (i == 2) m.pdo_raw_ma[0] = 6000;
+    if (i == 3) m.pdo_tail_nonzero = 1;
+    if (i == 4) m.pdo_raw_ma[1] = 2500;
+    if (i == 5) c.rdo = 0x7301f442u;
+    CHECK(!map.offer(m, c, 1, b.now, true) && !map.bound);
+  }
+  for (unsigned i = 0; i < 13; ++i) {
+    auto m = b.m; auto c = b.contract; auto map = b.binding;
+    switch (i) {
+      case 0: m.abi = PIANO_MCA_ABI_OS3; break;
+      case 1: m.pdo[0][2] = 2500; break;
+      case 2: m.pdos = 4; break;
+      case 3: c.rdo = high ? 0x7301f43cu : kVendorRdo7; break; // reject the other cable's bootstrap
+      case 4: c.sink = 0; break;
+      case 5: c.notify_pending = 1; break;
+      case 6: ++m.links; break;
+      case 7: ++map.attach; break;
+      case 8: m.value[McaBusVoltage] = 9000000; break;
+      case 9: m.value[McaVerify] = 1; break;
+      case 10: c.features = 16; break;
+      case 11: map = MippsPdoBinding{}; break;
+      default: break;
+    }
+    CHECK(!map.offer(m, c, 1, b.now, i != 12) && !map.bound);
+  }
+  CHECK(b.binding.offer(b.m, b.contract, 1, b.now, true));
+  CHECK(!b.contract.valid && b.contract.offer_n == 7 && !b.contract.offer_pdo[1][0]);
+  b.observe(); b.fill();
+  CHECK(b.contract.valid && b.contract.object == 7 && b.contract.protocol == PIANO_CONTRACT_PPS);
+  CHECK(b.contract.mv == 5000 && b.contract.ma == (high ? 3250u : 3000u) && b.link.in.pps9_object == 6 && b.link.in.pps9_ma == 2500);
+  CHECK(!b.link.in.fixed9_ma && b.link.in.pdos == 7 && b.m.pdos == 3);
+  CHECK(!piano_charge_listed_object(&b.link.in, 1, 9000, high ? 5050 : 3050));
+  if (high) {
+    auto map = b.binding; auto m = b.m; auto c = b.contract;
+    m.pdo[0][2] = m.pdo_raw_ma[0] = 3000;
+    CHECK(!map.offer(m, c, 1, b.now, true) && !map.bound && !c.valid);
+  }
+  for (uint32_t bad : {0x53038432u, 0x60038432u | (1u << 27), 0x6303847fu}) {
+    Bench invalid = b; invalid.rdo = bad; invalid.observe();
+    CHECK(!invalid.contract.valid && invalid.contract.last_error == PIANO_CONTRACT_RDO);
+  }
+  // SC8541 charge-pump PPS RDO on object #6 (e.g. 8840 mV @ 5000 mA) must decode cleanly when compact-bound
+  if (high) {
+    Bench cp = b;
+    cp.rdo = (6u << 28) | ((8840u / 20u) << 9) | (5000u / 50u);
+    cp.observe();
+    CHECK(cp.contract.valid && cp.contract.protocol == PIANO_CONTRACT_PPS &&
+          cp.contract.object == 6 && cp.contract.mv == 8840 && cp.contract.ma == 5000);
+  }
+  if (high && !cool) {
+    // Sensor startup can lag the first verified compact status pair. Check
+    // the first request, the resulting RDO and the bounded no-sensor case.
+    for (int mode : {0,1,2}) {
+      Bench t=b; t.wrongObject=6;
+      for (unsigned j=1; j<=22; ++j) {
+        t.now+=1500;
+        if (j==5 && mode!=0) {
+          t.skin.version=PIANO_SKIN_TEMPS_VERSION; t.skin.virtual_valid=1;
+          t.skin.virtual_milli_c=mode==1 ? 35000 : 42500;
+        }
+        CHECK(t.binding.offer(t.m,t.contract,1,t.now,true));
+        t.observe(); t.decide();
+        if (j<5) CHECK(t.bus==5000 && !t.voltageRequests);
+        if (t.bus==9000 && t.contract.mv==9000) CHECK(t.contract.ma==(mode==1 ? 2500u : 1600u));
+      }
+      CHECK(t.voltageRequests==1 && t.link.st.hv==PIANO_CHG_HV_ON && t.contract.mv==9000);
+      CHECK(t.contract.ma==(mode==1 ? 2500u : 1600u));
+    }
+  }
+  b.wrongObject = 6;
+  for (unsigned i = 0; i < 12 && b.link.st.hv != PIANO_CHG_HV_ON; ++i) {
+    b.now += 1500;
+    CHECK(b.binding.offer(b.m, b.contract, 1, b.now, true));
+    b.observe(); b.decide();
+  }
+  CHECK(b.link.st.hv == PIANO_CHG_HV_ON && b.contract.mv == 9000 && b.contract.object == 6);
+  CHECK(b.voltageRequests == 1 && b.link.st.hv_pps && b.link.st.ladder_obj == 6);
+  CHECK(b.contract.ma == (cool ? 2500u : 1600u));
+  if (high && cool) {
+    // New cable: two stable 9 V observations before thermal withdrawal to fixed 5 V / 1600 mA.
+    b.fill();
+    CHECK(b.binding.offer(b.m, b.contract, 1, b.now, true) && b.binding.observedNine);
+    // No port notification and the next periodic UCSI read is outside the
+    // sleep deadline. A voltage ACK alone must never count as a handover.
+    for (unsigned mode = 0; mode < 5; ++mode) {
+      Bench w = b;
+      auto &l = w.link;
+      l.cfg.limit = 0;
+      const auto start = w.now;
+      bool asked = false;
+      const auto reads = w.statusReads;
+      for (unsigned j = 0; j < 40 && w.now - start < 2000; ++j) {
+        w.now += 50;
+        w.fill();
+        if (mode != 0 && !asked && l.refreshSleep5V(w.m, w.contract)) {
+          CHECK(w.bus == 5000 && w.contract.mv == 9000 && w.contract.wanted);
+          asked = true;
+          const auto seq = w.contract.seq;
+          if (mode != 4) {
+            for (unsigned n = 0; n < 24 && w.contract.seq == seq; ++n) w.wire();
+            CHECK(w.contract.seq != seq);
+            w.fill();
+          }
+        }
+        l.in.sleep = PIANO_CHG_WILL_SLEEP;
+        piano_charge_decide(&l.cfg, &l.in, &l.st, &l.plan);
+        if (l.plan.sleep_ready) break;
+        for (unsigned k = 0; k < l.plan.writes; ++k) {
+          const auto a = l.plan.write[k];
+          int rc = 0;
+          switch (a.property) {
+            case PIANO_CHG_FCC: w.fcc = a.value; break;
+            case PIANO_CHG_ICL: w.icl = a.value; break;
+            case PIANO_CHG_PD_FIXED:
+              CHECK(a.value == 5000 && w.icl <= 500 && w.fcc <= 500);
+              if (mode == 2) rc = -1;
+              else { w.bus = 5000; w.rdo = mode == 3 ? 0x73038432u : 0x130280a0u; }
+              break;
+            default: CHECK(false); break;
+          }
+          piano_charge_ack(&l.st, a.property, a.value, rc);
+        }
+      }
+      CHECK(asked == (mode == 1 || mode == 3 || mode == 4));
+      CHECK(bool(l.plan.sleep_ready) == (mode == 1));
+      if (mode == 1) CHECK(w.now - start < 2000 && w.statusReads == reads + 2 && w.contract.mv == 5000);
+      if (mode == 2) CHECK(l.st.handover_fault && w.bus == 9000);
+      if (mode == 3) CHECK(!w.contract.valid && w.contract.last_error == PIANO_CONTRACT_RDO);
+      if (!mode || mode == 4) CHECK(w.bus == 5000 && w.contract.mv == 9000 && w.statusReads == reads);
+    }
+    // Keep the warm branch separate: the original hot-lock test below
+    // crosses 44 C before the standard 15 s retry can complete.
+    // A brief return to full service cannot start a retry loop. A stable
+    // full contract must allow a second independent recovery without detach.
+    for (bool stable : {false, true}) {
+      Bench w = b;
+      for (unsigned cycle = 0; cycle < 3; ++cycle) {
+        const unsigned end = !stable && !cycle ? 68 : 130;
+        for (unsigned j = 0; j < end; ++j) {
+          w.now += 1500;
+          w.skin.virtual_milli_c = j < 22 ? 42600 : 38500;
+          if (w.bus == 5000) w.rdo = 0x130280a0u;
+          CHECK(w.binding.offer(w.m, w.contract, 1, w.now, true));
+          w.observe(); w.decide();
+          if (j == 20) CHECK(w.bus == 9000 && w.contract.ma == 1600 && w.icl <= 1600);
+          if (w.link.st.hv == PIANO_CHG_HV_ASKED) CHECK(w.icl <= 500 && w.fcc <= 500);
+        }
+        CHECK(w.bus == 9000 && w.contract.ma == (stable || !cycle ? 2500u : 1600u));
+        CHECK(w.voltageRequests == (stable ? 3u + 2u * cycle : cycle ? 4u : 3u));
+      }
+    }
+    for (int mode : {0,1,2,3}) {
+      Bench w=b;
+      for (unsigned j=0; j<68; ++j) {
+        w.now+=1500;
+        w.skin.virtual_milli_c=j<22 ? 42600 : mode==1 ? 44000 : mode==2 ? 41000 : 38500;
+        if (w.bus==5000) w.rdo=0x130280a0u;
+        CHECK(w.binding.offer(w.m,w.contract,1,w.now,true));
+        w.observe(); w.decide();
+        if (j==6 && mode==3) w.m.hv_fault_latched=1;
+        if (mode==3 && j==6) {
+          CHECK(!w.binding.offer(w.m,w.contract,1,w.now,true));
+          CHECK(!w.binding.bound && !w.binding.observedFull); break;
+        }
+        if (j==20) {
+          CHECK(w.link.st.hv==PIANO_CHG_HV_ON && w.contract.mv==9000 && w.contract.ma==1600 && w.icl<=1600);
+          CHECK(w.voltageRequests==2 && w.contract.rdo==0x63038420u);
+        }
+        if (w.link.st.hv==PIANO_CHG_HV_ASKED && w.voltageRequests==2) {
+          Bench lag=w; lag.now+=100; lag.decide();
+          CHECK(lag.link.st.hv==PIANO_CHG_HV_ASKED && lag.icl<=500 && lag.fcc<=500);
+          Bench hot=w; hot.skin.virtual_milli_c=44000; hot.now+=100; hot.decide();
+          CHECK(!hot.link.in.pps9_ma && hot.link.st.hv!=PIANO_CHG_HV_ON);
+        }
+      }
+      if (mode==0) CHECK(w.bus==9000 && w.contract.ma==2500 && w.icl==2500 && w.voltageRequests==3);
+      if (mode==1) CHECK(w.bus==5000 && w.voltageRequests==2 && w.link.st.pps_skin_hot);
+      if (mode==2) CHECK(w.bus==9000 && w.contract.ma==1600 && w.icl<=1600 && w.voltageRequests==2);
+    }
+    for (int i = 0; i < 36; ++i) {
+      b.now += 1500;
+      b.skin.virtual_milli_c = i < 5 ? 42600 : i < 10 ? 44000 : i < 15 ? 43500 : 38000;
+      if (b.bus == 5000) b.rdo = 0x130280a0u;
+      CHECK(b.binding.offer(b.m, b.contract, 1, b.now, true));
+      b.observe(); b.decide();
+      if (i >= 3 && i < 15) CHECK(b.bus == 5000 && b.voltageRequests == 1 && !b.link.in.pps9_ma);
+      if (b.voltageRequests == 2 && b.link.st.hv == PIANO_CHG_HV_ASKED) {
+        // The write ACK precedes both the VBUS sample and the new UCSI pair.
+        // Exercise the old, still-fresh 5 V contract on both sides of the ramp.
+        for (unsigned mv : {5000u, 9000u}) {
+          Bench lag = b;
+          lag.bus = mv;
+          lag.now += 100;
+          lag.decide();
+          CHECK(lag.link.st.hv == PIANO_CHG_HV_ASKED && lag.icl <= 500 && lag.fcc <= 500);
+          CHECK(lag.voltageRequests == 2 && lag.contract.mv == 5000);
+          lag.bus = 9000;
+          lag.now += 250;
+          lag.observe(); lag.decide();
+          CHECK(lag.link.st.hv == PIANO_CHG_HV_ON && lag.contract.ma == 2500);
+        }
+        Bench hot = b; hot.skin.virtual_milli_c = 44500; hot.now += 100; hot.decide();
+        CHECK(!hot.link.in.pps9_ma && hot.link.st.hv != PIANO_CHG_HV_ON);
+        Bench fault = b; fault.m.hv_fault_latched = 1; fault.now += 100; fault.decide();
+        CHECK(!fault.link.in.pps9_ma && fault.link.st.hv != PIANO_CHG_HV_ON);
+      }
+      if (i == 14) {
+        CHECK(b.binding.observedFull);
+        Bench lost = b;
+        CHECK(!lost.binding.offer(lost.m, lost.contract, 1, lost.now, false));
+        CHECK(!lost.binding.observedFull && !lost.binding.bound && !lost.contract.valid);
+        Bench limited = b;
+        limited.binding.observedFull = false;
+        limited.skin.virtual_milli_c = 38000;
+        for (int j = 0; j < 20; ++j) {
+          limited.now += 1500;
+          CHECK(limited.binding.offer(limited.m, limited.contract, 1, limited.now, true));
+          limited.observe(); limited.decide();
+        }
+        CHECK(limited.contract.mv == 9000 && limited.contract.ma == 1600);
+        Bench noHistory = b; noHistory.binding.observedNine = false;
+        noHistory.skin.virtual_milli_c = 38000;
+        for (int j = 0; j < 16; ++j) {
+          noHistory.now += 1500;
+          CHECK(noHistory.binding.offer(noHistory.m, noHistory.contract, 1, noHistory.now, true));
+          noHistory.observe(); noHistory.decide();
+          CHECK(noHistory.bus == 5000 && noHistory.voltageRequests == 1);
+        }
+      }
+    }
+    CHECK(b.voltageRequests == 2 && b.link.st.hv == PIANO_CHG_HV_ON && b.contract.mv == 9000 &&
+          b.contract.ma == 2500 && b.contract.object == 6 && b.contract.rdo == 0x63038432u);
+    for (int j = 0; j < 8; ++j) {
+      b.now += 1500;
+      b.skin.virtual_milli_c = 44000;
+      if (b.bus == 5000) b.rdo = 0x130280a0u;
+      CHECK(b.binding.offer(b.m, b.contract, 1, b.now, true));
+      b.observe(); b.decide();
+    }
+    CHECK(b.bus == 5000 && b.voltageRequests == 2 && !b.link.in.pps9_ma);
+  }
+  b.m.pdo[0][2] = 2000;
+  CHECK(!b.binding.offer(b.m, b.contract, 1, b.now, true));
+  CHECK(!b.contract.valid && !b.binding.bound && !b.contract.offer_n);
+}
+
 int main() {
+  compactOs4Pps(false);
+  compactOs4Pps(true);
+  compactOs4Pps(true, true);
+  compactOs4Pps(false, true);
   ladderOrder();
   pcUsbFixed5vEmptyMcaList();
   mippsVendorObject();

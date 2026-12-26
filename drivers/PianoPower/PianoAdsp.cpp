@@ -373,6 +373,7 @@ void traceBell(bool rx, uint32_t id) {
         gGlink.rx.head ? *gGlink.rx.head : 0, gGlink.rx.tail ? *gGlink.rx.tail : 0);
 }
 
+volatile uint32_t gSleepReq, gSleepParked;
 void wake(uint32_t bits) {
     __atomic_fetch_or(&gPending, bits, __ATOMIC_RELEASE);
     thread_wakeup((event_t)&gPending);
@@ -406,6 +407,7 @@ uint32_t waitEvents(uint32_t ms) {
     uint64_t deadline;
     clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
     for (;;) {
+        if (__atomic_load_n(&gSleepReq, __ATOMIC_ACQUIRE)) return 0;
         uint32_t bits = __atomic_exchange_n(&gPending, 0, __ATOMIC_ACQ_REL) | pollHardware();
         // Observe on the existing polling cadence; do not add service/QRTR ticks or alter event deadlines.
         if (gGlinkStarted) intentSummary();
@@ -1267,6 +1269,24 @@ void adspThread(void *, wait_result_t) {
     // From here on the thread only answers doorbells and client sends; while a send waits for an intent or FIFO room it looks again
     // every second.
     for (;;) {
+        if (__atomic_load_n(&gSleepReq, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&gSleepParked, 1u, __ATOMIC_RELEASE);
+            thread_wakeup((event_t)&gSleepParked);
+            while (__atomic_load_n(&gSleepReq, __ATOMIC_ACQUIRE)) {
+                assert_wait((event_t)&gSleepReq, THREAD_UNINT);
+                if (!__atomic_load_n(&gSleepReq, __ATOMIC_ACQUIRE)) {
+                    clear_wait(current_thread(), THREAD_AWAKENED);
+                    break;
+                }
+                thread_block(THREAD_CONTINUE_NULL);
+            }
+            __atomic_store_n(&gSleepParked, 0u, __ATOMIC_RELEASE);
+            serviceSmp2p();
+            serviceGlink();
+            say("sleep: resumed (slave-kernel %#x, ready %u, glink %u)", gSlave,
+                (gSlave & kReady) ? 1u : 0u, gGlinkStarted ? 1u : 0u);
+            continue;
+        }
         bool pending = gGlinkStarted && gGlink.retry_pending;
         for (unsigned i = 0; i < gClientCount; ++i) pending |= gClients[i].count != 0;
         service(waitEvents(pending ? 1000 : 3600u * 1000u) | (pending ? kEvSend : 0));
@@ -1364,6 +1384,33 @@ extern "C" int piano_adsp_on_thread(void) {
 extern "C" void piano_adsp_wake(void) {wake(kEvSend);}
 
 extern "C" uint64_t piano_adsp_now_ms(void) {return nowMs();}
+
+extern "C" int piano_adsp_sleep_enter(uint32_t timeout_ms) {
+    if (!__atomic_load_n(&gThread, __ATOMIC_ACQUIRE)) return 0;
+    __atomic_store_n(&gSleepReq, 1u, __ATOMIC_RELEASE);
+    wake(kEvSend);
+    uint32_t waited = 0;
+    while (!__atomic_load_n(&gSleepParked, __ATOMIC_ACQUIRE) && waited < timeout_ms) {
+        IOSleep(5);
+        waited += 5;
+    }
+    const bool parked = __atomic_load_n(&gSleepParked, __ATOMIC_ACQUIRE) != 0;
+    bool dropped = false;
+    if (gVoted) {
+        (void)vote(0, 0, "proxy votes off for system sleep");
+        gVoted = false;
+        dropped = true;
+    }
+    say("sleep: parked %u after %u ms (proxy_dropped %u, slave %#x)",
+        parked ? 1u : 0u, waited, dropped ? 1u : 0u, gSlave);
+    return parked ? 0 : -60;
+}
+
+extern "C" void piano_adsp_sleep_exit(void) {
+    if (!__atomic_exchange_n(&gSleepReq, 0u, __ATOMIC_ACQ_REL)) return;
+    thread_wakeup((event_t)&gSleepReq);
+    wake(kEvSend);
+}
 
 extern "C" void piano_adsp_slow_callback(const char *who, uint32_t ms) {
     const uint32_t n = __atomic_add_fetch(&gSlowCallbacks, 1u, __ATOMIC_RELAXED);

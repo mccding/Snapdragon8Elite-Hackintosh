@@ -795,6 +795,7 @@ class PianoKeyboard : public IOService {
   IONotifier *fDisplayInterest = nullptr;
   volatile uint32_t fDisplayChanged = 0;
   uint64_t fPolicyLookupMs = 0, fDisplayLookupMs = 0, fDisplayReadMs = 0;
+  int fDisplayState = -1;
   // system sleep: the serving thread parks between kOff and kOn
   IOLock *fSleepLock = nullptr;
   volatile bool fServing = false;
@@ -844,6 +845,7 @@ class PianoKeyboard : public IOService {
   void lidNotify(bool closed);
   void acceptHall(int level, uint64_t now, const char *when);
   bool policyAnswer(bool *latch, bool *now);
+  void notifyDisplayWake(const char *why);
   void readDisplay(uint64_t now);
   void applyCover(CoverPower::Step step, const char *why);
   void blank(const char *why);
@@ -1997,11 +1999,15 @@ void PianoKeyboard::dispatch(const Report &r)
     const uint64_t now = nowMs();
     const bool rollover = fKeyFilter.filter(r.bytes, out);
     if (!rollover) {
-      if (Keys::newKey(fLastKeys, r.bytes)) fPointer.keyTyped(now);   // the typing guard
+      const bool pressed = Keys::newKey(fLastKeys, r.bytes);
+      if (pressed) {
+        fPointer.keyTyped(now);   // the typing guard
+        if (fDisplayState == 0) notifyDisplayWake("keyboard key");
+      }
       if (pianobacklight::keysEnabled()) pianobacklight::step(fBrightness.keyboard(r.bytes), "the cover");   // raw usages
       memcpy(fLastKeys, r.bytes, kKeyboardBytes);
     }
-    backlight(fBacklight.input(now), "backlight (a key after idle)");
+    if (fDisplayState != 0) backlight(fBacklight.input(now), "backlight (a key after idle)");
     const bool changed = memcmp(out, r.bytes, kKeyboardBytes) != 0;
     const IOReturn rc = send(Kind::keyboard, out, kKeyboardBytes);
     if (show)
@@ -2014,6 +2020,7 @@ void PianoKeyboard::dispatch(const Report &r)
   case kIdConsumer: {
     ++fConsumer;
     if (!fGate.pass()) return;
+    if (le16(r.bytes + 1) != 0 && fDisplayState == 0) notifyDisplayWake("keyboard consumer");
     const IOReturn rc = send(Kind::keyboard, r.bytes, kConsumerBytes);
     backlight(fBacklight.consumer(le16(r.bytes + 1), nowMs()), "backlight (keyboard-brightness key)");
     if (pianobacklight::keysEnabled()) pianobacklight::step(fBrightness.consumer(le16(r.bytes + 1)), "the cover");
@@ -2029,9 +2036,10 @@ void PianoKeyboard::dispatch(const Report &r)
     fTouchSeen = true;
     if (show && (fTouch <= 120 || fTouch % 25 == 0)) note("touch %u: %s", fTouch, hex(r.bytes, r.length, line, sizeof line));
     const uint64_t now = nowMs();
-    backlight(fBacklight.input(now), "backlight (a touch after idle)");
+    if (fDisplayState != 0) backlight(fBacklight.input(now), "backlight (a touch after idle)");
     uint8_t out[2][kPointerBytes];
     const unsigned n = fPointer.touch(r.bytes, now, out);
+    if (n > 0 && fDisplayState == 0) notifyDisplayWake("touchpad");
     for (unsigned i = 0; i < n; ++i) {
       const IOReturn rc = send(Kind::touchpad, out[i], kPointerBytes);
       if (fHid[1] && ++fPointerSent <= 3) note("pointer report %u to macOS: %s", fPointerSent, rc ? "handleReport FAILED" : "handleReport ok");
@@ -2165,10 +2173,8 @@ void PianoKeyboard::serve()
       edge = false;
     }
     const uint64_t now = nowMs();
-    if (fCover.enabled()) {   // piano-keyboard-blank=1: the display's power, on its message or every 2 s
-      if (__atomic_exchange_n(&fDisplayChanged, 0u, __ATOMIC_ACQ_REL) || now >= fDisplayReadMs) readDisplay(now);
-      applyCover(fCover.tick(now), "the display stayed off after the early wake");
-    }
+    if (__atomic_exchange_n(&fDisplayChanged, 0u, __ATOMIC_ACQ_REL) || now >= fDisplayReadMs) readDisplay(now);
+    if (fCover.enabled()) applyCover(fCover.tick(now), "the display stayed off after the early wake");
     if (edge) {
       if (!fEdgeSeen) note("first gpio97 edge after %llu ms", (unsigned long long)(now - fStartMs));
       fEdgeSeen = true;
@@ -2300,6 +2306,15 @@ bool PianoKeyboard::policyAnswer(bool *latch, bool *now)
   return true;
 }
 
+void PianoKeyboard::notifyDisplayWake(const char *why)
+{
+  bool l = false, n = false;
+  (void)policyAnswer(&l, &n);
+  if (fPolicy)
+    fPolicy->callPlatformFunction("piano-policy-user-wake", false, const_cast<char *>(why),
+                                  nullptr, nullptr, nullptr);
+}
+
 // NativeGopDisplay's message (any context, inside its gated power change): only noted for the serving thread.
 IOReturn PianoKeyboard::displayInterest(void *target, void *, UInt32 type, IOService *, void *, vm_size_t)
 {
@@ -2340,7 +2355,17 @@ void PianoKeyboard::readDisplay(uint64_t now)
     if (OSBoolean *b = OSDynamicCast(OSBoolean, o)) state = b->isTrue() ? 1 : 0;
     OSSafeReleaseNULL(o);
   }
-  applyCover(fCover.display(state, now), state == 1 ? "display on" : state == 0 ? "display off" : "display not known");
+  if (state != fDisplayState) {
+    fDisplayState = state;
+    if (state == 0 && fAttached && fCover.running()) {
+      sendCommand(kCmdBacklight, 0, "keyboard backlight off (display off)");
+    } else if (state == 1 && fAttached && fCover.running()) {
+      backlight(fBacklight.input(now), "backlight (display on)");
+    }
+  }
+  // Keep the MCU reading I2C while awake with the display off so any single keypress wakes immediately
+  // even if gpio95 is still high; sleepPark() blanks the MCU and arms gpio95 when entering s2idle.
+  if (state != 0) applyCover(fCover.display(state, now), state == 1 ? "display on" : "display not known");
 }
 
 void PianoKeyboard::applyCover(CoverPower::Step step, const char *why)
@@ -2353,6 +2378,7 @@ void PianoKeyboard::applyCover(CoverPower::Step step, const char *why)
 // Ubuntu's panel blank (the stock offsets): keyboard power 0x25 = 0, then the sleep line (gpio3, active low) asserted.
 void PianoKeyboard::blank(const char *why)
 {
+  if (fAttached) sendCommand(kCmdBacklight, 0, "keyboard backlight off (blank)");
   const bool sent = sendCommand(kCmdKeyboardPower, 0, "keyboard power off (blank)");
   drive(kSleep, false);
   note("blank %u (%s): keyboard power 0x25 = 0 %s, sleep line asserted; no keep-alive and no frame read until the unblank",

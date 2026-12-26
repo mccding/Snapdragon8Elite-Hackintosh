@@ -71,6 +71,7 @@ typedef struct {
     uint8_t soc_entry_max;   /* start only below this charge, % (0: 91, the stock gate); piano_charge_cp_sys() lowers it to the
                               * health limit's stop - 3 while that limit is on */
     uint8_t mipps;           /* the MiPPS engine runs on this boot: the session waits for drv->mipps_done (else 5 A, no wait) */
+    uint8_t thermal_high;    /* opt-in 55 degC JEITA envelope (start <= 53 degC, exit >= 55 degC, 67 W curve; default 0) */
 } PianoCpConfig;
 
 /* the system side of one call (the buck policy, the gauges, the source); piano_charge_cp_sys() fills it from ChargePolicy */
@@ -126,6 +127,8 @@ typedef struct {
     PianoChargeCpState curve;
     uint32_t sessions;
     uint64_t contract_ok_ms;         /* the last call with a validated PPS contract (PPS sessions) */
+    uint8_t session_src_kind;        /* latched at IDLE -> BUCK_HOLD so transient UCSI refresh gaps never flip PPS into QC */
+    uint32_t session_apdo_min_mv, session_apdo_max_mv, session_apdo_ma;
 } PianoCpState;
 
 typedef struct {

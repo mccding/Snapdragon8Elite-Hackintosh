@@ -41,6 +41,7 @@ static const struct {uint32_t property; uint8_t pd;} kFields[McaFields] = {
     [McaVerify] = {PIANO_MCA_VERIFY, 0},   /* always: a stuck adapter authentication holds the bus at 5 V (Ubuntu #20) */
     [McaPdos] = {PIANO_MCA_PDOS, 1},
     [McaLpd] = {PIANO_MCA_LPD_STATUS, 0},
+    [McaPdVerified] = {PIANO_MCA_PD_VERIFIED, 1},
 };
 
 _Static_assert(McaFields <= 32, "PianoMca.valid has one bit per field");
@@ -97,6 +98,14 @@ static void reset_attach(PianoMca *m)
 
 void piano_mca_link(PianoMca *m, int up)
 {
+    /* The owner resets its deadline on a relink. Retire the old auxiliary
+     * transaction too: it must neither wait forever nor replay on a new link. */
+    if (m->aux && (m->aux->wanted || m->aux->in_flight)) {
+        m->aux->wanted = m->aux->in_flight = 0;
+        m->aux->reply_len = 0;
+        m->aux->result = -60;
+        m->aux->done = 1;
+    }
     m->cursor = NO_CYCLE;
     m->in_flight = m->refresh_wanted = 0;
     m->queued = m->sent_write = 0;
@@ -123,13 +132,20 @@ void piano_mca_link(PianoMca *m, int up)
 
 static int wanted(const PianoMca *m, unsigned field)
 {
+    if (field == McaPdVerified)
+        return m->abi_guarded && m->abi == PIANO_MCA_ABI_OS4 && piano_mca_has(m, McaType) &&
+               m->value[McaType] == PIANO_MCA_TYPE_PD_PPS && piano_mca_has(m, McaPdState) && m->value[McaPdState] == 2 &&
+               piano_mca_has(m, McaPdos) && m->pdos && piano_mca_has(m, McaVerify) && !m->value[McaVerify];
     if (!kFields[field].pd || m->external) return 1;
     return piano_mca_has(m, McaType) && is_pd(m->value[McaType]);
 }
 
 static void skip_to_wanted(PianoMca *m)
 {
-    while (m->cursor < McaFields && !wanted(m, m->cursor)) m->cursor++;
+    while (m->cursor < McaFields && !wanted(m, m->cursor)) {
+        if (m->cursor == McaPdVerified) m->valid &= ~(1u << McaPdVerified);
+        m->cursor++;
+    }
 }
 
 void piano_mca_refresh(PianoMca *m)
@@ -207,7 +223,10 @@ int piano_mca_write_allowed_for(const PianoMca *m, uint32_t property, uint32_t v
     case PIANO_MCA_FCC:
         if (m->fcc_fast) return bytes == 4 && value >= 100 && value <= PIANO_MCA_FCC_FAST;
         return piano_mca_write_allowed(property, value, bytes);
-    case PIANO_MCA_TERM_VOLT: return bytes == 4 && m->fv_hot && (value == PIANO_MCA_FV_DEFAULT || value == PIANO_MCA_FV_HOT);
+    case PIANO_MCA_TERM_VOLT:
+        return bytes == 4 &&
+               ((m->fv_hot && (value == PIANO_MCA_FV_DEFAULT || value == PIANO_MCA_FV_HOT)) ||
+                (m->fv_full && (value == PIANO_MCA_FV_DEFAULT || value == PIANO_MCA_FV_FULL || value == PIANO_MCA_FV_HOT)));
     default: return piano_mca_write_allowed(property, value, bytes);
     }
 }
@@ -306,12 +325,29 @@ uint32_t piano_mca_next(PianoMca *m, uint8_t out[PIANO_MCA_REQUEST_BYTES])
     if (m->in_flight) return 0;
     if (m->aux && m->aux->wanted) {
         PianoMcaAux *a = m->aux;
+        /* The auxiliary allowlist and engine use logical OS3 IDs. Resolve the
+         * wire ID at dispatch, just like regular PD transactions. On OS4 the
+         * old UVDM_STATE address contains the 5 V PDO, not a completion code.
+         * A lost ABI must not redirect a write to another property. */
+        uint32_t wire = a->property;
+        if (wire >= PIANO_MCA_SCAN_RANGE_START) {
+            const PianoMcaAbi abi = (PianoMcaAbi)m->abi;
+            wire = a->write ? piano_mca_pd_id(abi, wire) : piano_mca_pd_read_id(abi, wire);
+            if (!wire) {
+                a->wanted = 0;
+                a->reply_len = 0;
+                a->result = -1;
+                a->done = 1;
+                a->refused++;
+                return 0;
+            }
+        }
         zero(out, PIANO_MCA_REQUEST_BYTES);
         header(out, PIANO_MCA_OWNER, a->write ? PIANO_MCA_OP_WRITE : PIANO_MCA_OP_READ);
-        put32(out + 12, a->property);
+        put32(out + 12, wire);
         put32(out + 16, ++m->seq);
         if (a->write) for (unsigned i = 0; i < a->len; i++) out[20 + i] = a->data[i];
-        m->sent_property = a->property;
+        m->sent_property = wire;
         m->sent_opcode = a->write ? PIANO_MCA_OP_WRITE : PIANO_MCA_OP_READ;
         m->in_flight = 1;
         a->in_flight = 1;
@@ -479,6 +515,11 @@ void piano_mca_allow_fast(PianoMca *m, int fcc_fast, int fv_hot)
 {
     m->fcc_fast = (uint8_t)(m->policy && m->external && fcc_fast);
     m->fv_hot = (uint8_t)(m->policy && m->external && fv_hot);
+}
+
+void piano_mca_allow_fv_full(PianoMca *m, int allow)
+{
+    m->fv_full = (uint8_t)(m->policy && m->external && allow);
 }
 
 void piano_mca_allow_icl(PianoMca *m, uint32_t max_ma)
@@ -841,7 +882,13 @@ int piano_mca_receive(PianoMca *m, const uint8_t *data, uint32_t length)
         uint8_t odd8 = 0u, fmt = PIANO_MCA_PDO_FMT_NONE;
         const int good = have >= 7 * 12;
         if (good) {
-            piano_mca_decode_pdo_payload(payload, have, m->pdo_fmt, m->pdo_clamp, m->pdo, 0, &m->pdos, &odd8, &fmt);
+            uint32_t raw[7][3];
+            piano_mca_decode_pdo_payload(payload, have, m->pdo_fmt, m->pdo_clamp, m->pdo, raw, &m->pdos, &odd8, &fmt);
+            for (unsigned i = 0; i < 7; ++i) m->pdo_raw_ma[i] = raw[i][2];
+            /* Count only; never publish unknown bytes from the fixed-size GLINK padding. */
+            m->pdo_tail_nonzero = 0;
+            const uint32_t end = fmt == PIANO_MCA_PDO_FMT_16B_TYPE_QUAD ? 112u : 84u;
+            for (uint32_t i = end; i < have && i < 256u; ++i) if (payload[i]) m->pdo_tail_nonzero++;
             if (!m->pdo_fmt && fmt) m->pdo_fmt = fmt;
         } else {
             m->pdos = 0;

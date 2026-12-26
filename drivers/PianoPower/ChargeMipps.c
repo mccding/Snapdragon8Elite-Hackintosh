@@ -147,7 +147,7 @@ enum { V_WRITE = 0, V_SETTLE, V_VBUS, V_STATE, V_PAUSE };
 
 static uint32_t vdm_timeout_ms(uint32_t cmd, uint32_t flag)
 {
-    static const uint32_t t[] = {0, 500, 500, 1000, 1500, 2500, 1000, 1000, 1000};
+    static const uint32_t t[] = {0, 500, 1000, 1000, 1500, 2500, 1000, 1000, 1000};
     if (cmd == 6 && flag == 1) return 500;
     return cmd < sizeof t / sizeof t[0] ? t[cmd] : 0;
 }
@@ -356,8 +356,17 @@ void piano_mipps_reply(PianoMipps *m, uint64_t now_ms, int status, const uint8_t
         case V_STATE: {
             const uint32_t st = (data && len >= 4) ? le32(data) : 0;
             if (st == m->cmd) { advance(m); return; }
+            /* Xiaomi ADSP reports 100 + cmd (e.g. 101 for VDM1, 107 for VDM7) when the
+             * PD stack explicitly NAKs/aborts that VDM command; back off and resend
+             * instead of burning the entire deadline polling the latched error. */
+            if (st == 100u + m->cmd) {
+                if (++m->attempt < 4) { m->sub = V_WRITE; m->wait_until_ms = now_ms + 200u; return; }
+                if (m->state == PIANO_MIPPS_RUNNING) { m->verified = 0; goto_finish(m, PIANO_MIPPS_E_TIMEOUT); }
+                else { m->step = F_CLEAR; m->sub = V_WRITE; }
+                return;
+            }
             if (now_ms < m->deadline_ms) { m->sub = V_PAUSE; m->wait_until_ms = now_ms + PIANO_MIPPS_POLL_MS; return; }
-            if (++m->attempt < 2) { m->sub = V_WRITE; return; }   /* one resend */
+            if (++m->attempt < 3) { m->sub = V_WRITE; m->wait_until_ms = now_ms + 50u; return; }   /* two resends with settle */
             if (m->state == PIANO_MIPPS_RUNNING) { m->verified = 0; goto_finish(m, PIANO_MIPPS_E_TIMEOUT); }
             else { m->step = F_CLEAR; m->sub = V_WRITE; }
             return;
@@ -366,9 +375,19 @@ void piano_mipps_reply(PianoMipps *m, uint64_t now_ms, int status, const uint8_t
         }
     }
     switch (m->step) {
-    case P_VERIFY1: case P_UNVERIFY0: case P_VERIFIED1:
+    case P_VERIFY1:
         if (status) { failed_hard(m); return; }
         advance(m);
+        m->wait_until_ms = now_ms + 50u;   /* let ADSP enter verify mode before VDM1 */
+        return;
+    case P_VERIFIED1:
+        if (status) { failed_hard(m); return; }
+        advance(m);
+        return;
+    case P_UNVERIFY0:
+        if (status) { failed_hard(m); return; }
+        advance(m);
+        m->wait_until_ms = now_ms + 50u;   /* let ADSP settle after PD_VERIFIED=0 before VDM cmd 2 */
         return;
     case P_VERSION: {
         if (status || !data || len < 4) { failed_hard(m); return; }

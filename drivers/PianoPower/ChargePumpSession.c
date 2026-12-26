@@ -21,6 +21,7 @@ static int32_t dc_ceil(int32_t dc) {return dc >= 0 ? (dc + 9) / 10 : -(-dc / 10)
 #define OPEN_IBUS_MA 600           /* until the pump carries this on the bus */
 #define CC_MS 700u
 #define CV_MS 500u
+#define PPS_KEEPALIVE_MS 4000u     /* USB-PD 3.0 tPPSRequest (<= 10 s): re-send steady PPS word every 4 s to prevent Hard_Reset */
 #define REG_STEP_MV 20u
 #define REG_DOWN_MAX_MV 200u
 #define REG_BAND_BELOW_MA 200      /* the bus held within 200 mA below the target */
@@ -84,6 +85,27 @@ const char *piano_cp_exit_name(int reason) {return reason >= 0 && reason < PIANO
 static int is_fault(int reason) {return reason >= PIANO_CPS_EXIT_FAULT_FIRST;}
 static int in_session(int state) {return state >= PIANO_CPS_BUCK_HOLD && state <= PIANO_CPS_CV;}
 static int qc_kind(uint8_t k) {return k == PIANO_CPS_SRC_QC3B || k == PIANO_CPS_SRC_QC35;}
+static uint8_t eff_src_kind(const PianoCpSys *y, const PianoCpState *s)
+{
+    if (s && (in_session(s->state) || s->state == PIANO_CPS_STOPPING) && s->session_src_kind)
+        return s->session_src_kind;
+    return y->src_kind;
+}
+static uint32_t eff_apdo_min_mv(const PianoCpSys *y, const PianoCpState *s)
+{
+    if (y->src_kind == PIANO_CPS_SRC_PPS && y->apdo_min_mv) return y->apdo_min_mv;
+    return (s && s->session_src_kind == PIANO_CPS_SRC_PPS) ? s->session_apdo_min_mv : 0u;
+}
+static uint32_t eff_apdo_max_mv(const PianoCpSys *y, const PianoCpState *s)
+{
+    if (y->src_kind == PIANO_CPS_SRC_PPS && y->apdo_max_mv) return y->apdo_max_mv;
+    return (s && s->session_src_kind == PIANO_CPS_SRC_PPS) ? s->session_apdo_max_mv : 0u;
+}
+static uint32_t eff_apdo_ma(const PianoCpSys *y, const PianoCpState *s)
+{
+    if (y->src_kind == PIANO_CPS_SRC_PPS && y->apdo_ma) return y->apdo_ma;
+    return (s && s->session_src_kind == PIANO_CPS_SRC_PPS) ? s->session_apdo_ma : 0u;
+}
 static uint32_t qc_step_mv(uint8_t k) {return k == PIANO_CPS_SRC_QC3B ? PIANO_CPS_QC3B_STEP_MV : PIANO_CPS_QC35_STEP_MV;}
 static uint32_t qc_ibat_ma(uint8_t k) {return k == PIANO_CPS_SRC_QC3B ? PIANO_CPS_QC3B_IBAT_MA : PIANO_CPS_QC35_IBAT_MA;}
 static uint32_t make_word(uint32_t mv, uint32_t ma) {return (mv / 20u) << 16 | (ma / 50u);}
@@ -98,21 +120,28 @@ static uint32_t source_budget(const struct piano_cp_in *d)
     return umin(d->source_budget_ma ? d->source_budget_ma : PIANO_CP_BUDGET_VERIFIED_MA, PIANO_CP_BUDGET_VERIFIED_MA);
 }
 
-uint32_t piano_cp_ibus_budget(const PianoCpSys *sys, const struct piano_cp_in *drv, uint32_t mv)
+static uint32_t ibus_budget_for(const PianoCpSys *sys, const struct piano_cp_in *drv, const PianoCpState *s, uint32_t mv)
 {
+    const uint8_t kind = eff_src_kind(sys, s);
     uint32_t ma;
-    if (sys->src_kind == PIANO_CPS_SRC_PPS) ma = umin(sys->apdo_ma, source_budget(drv));
-    else if (qc_kind(sys->src_kind)) ma = qc_ibat_ma(sys->src_kind) / 2u;
+    if (kind == PIANO_CPS_SRC_PPS) ma = umin(eff_apdo_ma(sys, s), source_budget(drv));
+    else if (qc_kind(kind)) ma = qc_ibat_ma(kind) / 2u;
     else return 0;
     ma = umin(ma, PIANO_CPS_POWER_MW * 1000u / umax(mv, PIANO_CPS_REQ_MIN_MV));
     ma = umin(ma, PIANO_CPS_STAGE_IBUS_MA);
     return ma / 50u * 50u;
 }
 
+uint32_t piano_cp_ibus_budget(const PianoCpSys *sys, const struct piano_cp_in *drv, uint32_t mv)
+{
+    return ibus_budget_for(sys, drv, 0, mv);
+}
+
 uint32_t piano_cp_ibat_target(const PianoCpConfig *c, const PianoCpSys *sys, const struct piano_cp_in *drv, PianoCpState *s,
                               int run, uint32_t vbus_mv)
 {
     if (!sys->gauges_valid || !sys->cells_valid) return 0;
+    const uint8_t kind = eff_src_kind(sys, s);
     PianoChargeCpInput ci;
     zero(&ci, sizeof ci);
     ci.now_ms = sys->now_ms;
@@ -127,12 +156,14 @@ uint32_t piano_cp_ibat_target(const PianoCpConfig *c, const PianoCpSys *sys, con
     ci.t_warm_c = dc_ceil(sys->t_warm_dc);
     ci.soc_max_pct = sys->soc_pct;
     ci.cell_ma_max = iabs(sys->ibat_a_ma) > iabs(sys->ibat_b_ma) ? sys->ibat_a_ma : sys->ibat_b_ma;
-    ci.apdo_ma = piano_cp_ibus_budget(sys, drv, vbus_mv);
+    ci.apdo_ma = ibus_budget_for(sys, drv, s, vbus_mv);
     ci.vbus_mv = vbus_mv;
+    ci.thermal_high = c->thermal_high;
     uint32_t ma = piano_charge_cp_ibat_ma(&ci, &s->curve);
-    if (qc_kind(sys->src_kind)) ma = umin(ma, qc_ibat_ma(sys->src_kind));
+    if (qc_kind(kind)) ma = umin(ma, qc_ibat_ma(kind));
     ma = umin(ma, PIANO_CPS_IBAT_MAX_MA);
-    ma = umin(ma, 2u * PIANO_CPS_STAGE_IBUS_MA);
+    const uint32_t stage_ibus = c->thermal_high ? PIANO_CP_BUDGET_VERIFIED_MA : PIANO_CPS_STAGE_IBUS_MA;
+    ma = umin(ma, 2u * stage_ibus);
     ma = umin(ma, s->derate_ma);
     return ma;
 }
@@ -168,7 +199,10 @@ static void set_state(Ctx *x, uint8_t st)
 static uint32_t ceiling_mv(const Ctx *x)
 {
     uint32_t top = PIANO_CPS_REQ_MAX_MV;
-    if (x->sys->src_kind == PIANO_CPS_SRC_PPS) top = umin(top, x->sys->apdo_max_mv);
+    if (eff_src_kind(x->sys, x->s) == PIANO_CPS_SRC_PPS) {
+        const uint32_t amax = eff_apdo_max_mv(x->sys, x->s);
+        if (amax) top = umin(top, amax);
+    }
     if (x->sys->vbat_max_mv > 0) top = umin(top, 2u * (uint32_t)x->sys->vbat_max_mv + VBUS_REQ_MARGIN_MV);
     return top;
 }
@@ -178,7 +212,7 @@ static int volt_free(const Ctx *x) {return !x->sys->volt_pending && !x->sys->mip
 /* the request's current (PPS): the source budget, at least 1000 */
 static uint32_t req_ma(const Ctx *x)
 {
-    return umax(1000u, umin(x->sys->apdo_ma, source_budget(x->drv)) / 50u * 50u);
+    return umax(1000u, umin(eff_apdo_ma(x->sys, x->s), source_budget(x->drv)) / 50u * 50u);
 }
 
 /* PPS: one word for mv; QC: one pulse up or down. 1 when a request goes out this call. */
@@ -201,12 +235,13 @@ static int ask_pps(Ctx *x, uint32_t mv)
 
 static int ask_pulse(Ctx *x, int up)
 {
-    if (!volt_free(x)) return 0;
-    if (up && x->s->req_mv + qc_step_mv(x->sys->src_kind) > ceiling_mv(x)) return 0;
+    const uint8_t kind = eff_src_kind(x->sys, x->s);
+    if (!volt_free(x) || !qc_kind(kind)) return 0;
+    if (up && x->s->req_mv + qc_step_mv(kind) > ceiling_mv(x)) return 0;
     x->p->out.req_valid |= PIANO_CPS_REQ_QC_PULSE;
     x->p->qc_pulse = up ? PIANO_CHG_QC_UP : PIANO_CHG_QC_DOWN;
     x->s->qc_pulses_want += up ? 1 : -1;
-    x->s->req_mv = up ? x->s->req_mv + qc_step_mv(x->sys->src_kind) : x->s->req_mv - qc_step_mv(x->sys->src_kind);
+    x->s->req_mv = up ? x->s->req_mv + qc_step_mv(kind) : x->s->req_mv - qc_step_mv(kind);
     x->s->request_ms = x->now;
     return 1;
 }
@@ -218,7 +253,7 @@ static int ask_pulse(Ctx *x, int up)
 static int up_confirmed(const Ctx *x)
 {
     const PianoCpSys *y = x->sys;
-    if (qc_kind(y->src_kind)) return !y->volt_pending;
+    if (qc_kind(eff_src_kind(y, x->s))) return !y->volt_pending;
     if (y->volt_pending || y->pps_taken_word != x->s->req_word || !y->bus_valid || hard_faults(x->drv)) return 0;
     const int32_t req = (int32_t)x->s->req_mv;
     return y->vbus_mv >= req - 1200 && y->vbus_mv <= req + 300;
@@ -228,7 +263,7 @@ static void step(Ctx *x, int dir, unsigned n)
 {
     if (!dir) return;
     if (dir > 0 && !up_confirmed(x)) {x->p->events |= PIANO_CPS_EV_UNCONFIRMED; return;}
-    if (qc_kind(x->sys->src_kind)) {(void)ask_pulse(x, dir > 0); return;}
+    if (qc_kind(eff_src_kind(x->sys, x->s))) {(void)ask_pulse(x, dir > 0); return;}
     const uint32_t d = REG_STEP_MV * (n ? n : 1u);
     const uint32_t mv = dir > 0 ? x->s->req_mv + REG_STEP_MV : (x->s->req_mv > d + PIANO_CPS_REQ_MIN_MV ? x->s->req_mv - d
                                                                                                      : PIANO_CPS_REQ_MIN_MV);
@@ -240,12 +275,13 @@ static void finish(Ctx *x)
 {
     PianoCpState *s = x->s;
     PianoCpPlan *p = x->p;
+    const uint8_t kind = eff_src_kind(x->sys, s);
     /* the request the session left in force goes back to the buck's barrier */
-    const int raised = qc_kind(x->sys->src_kind) ? (x->sys->qc_pulses_taken > 0 || s->qc_pulses_want > 0)
-                                                 : (s->req_word != 0 || x->sys->pps_taken_word != 0);
+    const int raised = qc_kind(kind) ? (x->sys->qc_pulses_taken > 0 || s->qc_pulses_want > 0)
+                                     : (s->req_word != 0 || x->sys->pps_taken_word != 0);
     if (raised) {
         p->handback = 1;
-        if (qc_kind(x->sys->src_kind)) {
+        if (qc_kind(kind)) {
             p->handback_prop = PIANO_CHG_QC_VOLT;
             p->handback_value = s->req_mv ? s->req_mv : 9000u;
         } else {
@@ -257,6 +293,7 @@ static void finish(Ctx *x)
     if (is_fault(s->exit_reason)) s->faults_this_attach++;
     const unsigned latch = x->c->latch_faults ? x->c->latch_faults : PIANO_CPS_LATCH_DEFAULT;
     s->req_word = 0; s->req_mv = 0; s->req_ma = 0; s->qc_pulses_want = 0;
+    s->session_src_kind = 0; s->session_apdo_min_mv = s->session_apdo_max_mv = s->session_apdo_ma = 0;
     s->start_sent = 0; s->busocp_set = 0; s->busocp_ma = 0; s->tries = 0; s->start_tries = 0; s->ocp_strikes = 0;
     s->ibat_target_ma = s->ibus_target_ma = 0;
     s->derate_ma = PIANO_CPS_IBAT_MAX_MA;
@@ -305,7 +342,8 @@ static uint8_t stop_reason(Ctx *x, uint32_t *faults)
     if (!d->present) return PIANO_CPS_EXIT_LOST;
     if (y->health_hold) return PIANO_CPS_EXIT_HEALTH;
     if (!y->gauges_valid || !y->cells_valid) return PIANO_CPS_EXIT_GAUGE;
-    if (dc_floor(y->t_cool_dc) < PIANO_CPS_TBAT_EXIT_MIN || dc_ceil(y->t_warm_dc) >= PIANO_CPS_TBAT_EXIT_MAX)
+    const int32_t tbat_exit_max = x->c->thermal_high ? 55 : PIANO_CPS_TBAT_EXIT_MAX;
+    if (dc_floor(y->t_cool_dc) < PIANO_CPS_TBAT_EXIT_MIN || dc_ceil(y->t_warm_dc) >= tbat_exit_max)
         return PIANO_CPS_EXIT_TBAT;
     if (!y->conn_valid || dc_ceil(y->t_conn_dc) >= PIANO_CPS_CONN_MAX_C) return PIANO_CPS_EXIT_CONN;
     if (iabs(y->ibat_a_ma) >= PIANO_CPS_CELL_OCP_MA || iabs(y->ibat_b_ma) >= PIANO_CPS_CELL_OCP_MA) return PIANO_CPS_EXIT_CELL_OCP;
@@ -325,7 +363,7 @@ static uint8_t stop_reason(Ctx *x, uint32_t *faults)
         return PIANO_CPS_EXIT_BUS_HIGH;
     /* the contract: once the start voltage was taken, a validated PPS contract all the time; a request in flight (and the UCSI
      * re-read after it) may hide it for at most START_TIMEOUT_MS, counted from the last call that saw it valid */
-    if (s->state >= PIANO_CPS_ENABLING && y->src_kind == PIANO_CPS_SRC_PPS) {
+    if (s->state >= PIANO_CPS_ENABLING && eff_src_kind(y, s) == PIANO_CPS_SRC_PPS) {
         if (y->contract_valid && !y->contract_pps && !y->volt_pending) return PIANO_CPS_EXIT_CONTRACT;
         if (x->now >= s->contract_ok_ms + START_TIMEOUT_MS) return PIANO_CPS_EXIT_CONTRACT;
     }
@@ -355,7 +393,8 @@ static int may_start(Ctx *x)
     if (y->vbat_min_mv < PIANO_CPS_VBAT_MIN_MV || y->vbat_max_mv <= 0 ||
         y->vbat_max_mv >= PIANO_CPS_VBAT_START_MAX_MV - START_HYS_MV || y->vbat_max_mv >= cv_mv(c) - CV_ENTER_MV)
         return 0;
-    if (dc_floor(y->t_cool_dc) < PIANO_CPS_TBAT_START_MIN || dc_ceil(y->t_warm_dc) > PIANO_CPS_TBAT_START_MAX) return 0;
+    const int32_t tbat_start_max = c->thermal_high ? 53 : PIANO_CPS_TBAT_START_MAX;
+    if (dc_floor(y->t_cool_dc) < PIANO_CPS_TBAT_START_MIN || dc_ceil(y->t_warm_dc) > tbat_start_max) return 0;
     if (!y->conn_valid || dc_ceil(y->t_conn_dc) >= PIANO_CPS_CONN_MAX_C) return 0;
     if (adc_has(d, PIANO_CP_ADC_TDIE) && dc_ceil(d->adc.tdie_dc) >= PIANO_CPS_TDIE_START_MAX) return 0;
     if (iabs(y->ibat_a_ma) >= PIANO_CPS_CELL_OCP_MA || iabs(y->ibat_b_ma) >= PIANO_CPS_CELL_OCP_MA) return 0;
@@ -416,6 +455,16 @@ static int regulate(Ctx *x, int cv)
     const PianoCpSys *y = x->sys;
     const struct piano_cp_in *d = x->drv;
     derate(x);
+    /* During a PPS voltage step (volt_pending) or a transient UCSI contract re-read gap
+     * (within stop_reason()'s START_TIMEOUT_MS grace window), y->src_kind/apdo_ma may
+     * momentarily drop to 0. Wait for readback instead of computing target=0 and falsely
+     * triggering a 300 s PIANO_CPS_EXIT_TAPER lockout. */
+    if (y->volt_pending || (eff_src_kind(y, s) == PIANO_CPS_SRC_PPS && !y->contract_valid)) {
+        if (y->volt_pending && x->now >= s->request_ms + VOLT_PENDING_MS) {
+            s->errors++; x->p->events |= PIANO_CPS_EV_ERROR; s->request_ms = x->now;
+        }
+        return 1;
+    }
     uint32_t target = piano_cp_ibat_target(x->c, y, d, s, 1, s->req_mv);
     if (cv) {
         /* the taper: the bus target comes down while the higher pack sits at the limit */
@@ -424,7 +473,7 @@ static int regulate(Ctx *x, int cv)
         else target = umin(target, was);
     }
     if (target <= PIANO_CPS_EXIT_IBAT_MA) {begin_exit(x, PIANO_CPS_EXIT_TAPER, 0); return 0;}
-    const uint32_t ibus_target = umin(target / 2u, piano_cp_ibus_budget(y, d, s->req_mv));
+    const uint32_t ibus_target = umin(target / 2u, ibus_budget_for(y, d, s, s->req_mv));
     s->ibat_target_ma = target;
     s->ibus_target_ma = ibus_target;
     x->p->ibat_target_ma = target;
@@ -456,6 +505,8 @@ static int regulate(Ctx *x, int cv)
         step(x, -1, n);
     } else if (ibus > t + REG_ABOVE_MA || ibat > (int32_t)target + REG_WELL_ABOVE_MA) step(x, -1, 1);
     else if (ibus < t - REG_BAND_BELOW_MA && vbus < window - 100 && !(cv && y->vbat_max_mv >= cv_mv(x->c) - CV_HOLD_MV)) step(x, +1, 1);
+    else if (eff_src_kind(y, s) == PIANO_CPS_SRC_PPS && s->req_mv >= PIANO_CPS_REQ_MIN_MV &&
+             x->now >= s->request_ms + PPS_KEEPALIVE_MS) (void)ask_pps(x, s->req_mv);
     return 1;
 }
 
@@ -494,6 +545,11 @@ void piano_cp_decide(const PianoCpConfig *c, const PianoCpSys *sys, const struct
     }
 
     if (sys->src_kind == PIANO_CPS_SRC_PPS && sys->contract_valid && sys->contract_pps) s->contract_ok_ms = now;
+    if (in_session(s->state) && s->session_src_kind == PIANO_CPS_SRC_PPS && sys->src_kind == PIANO_CPS_SRC_PPS && sys->apdo_ma) {
+        s->session_apdo_min_mv = sys->apdo_min_mv;
+        s->session_apdo_max_mv = sys->apdo_max_mv;
+        s->session_apdo_ma = sys->apdo_ma;
+    }
     uint32_t faults = 0;
     if (in_session(s->state)) {
         const uint8_t why = stop_reason(&x, &faults);
@@ -515,6 +571,11 @@ void piano_cp_decide(const PianoCpConfig *c, const PianoCpSys *sys, const struct
             s->errors = 0; s->tries = 0; s->start_tries = 0; s->ocp_strikes = 0; s->start_sent = 0;
             s->req_word = 0; s->req_mv = 0; s->qc_pulses_want = 0; s->exit_reason = 0; s->exit_faults = 0;
             s->derate_ma = PIANO_CPS_IBAT_MAX_MA;
+            s->session_src_kind = sys->src_kind;
+            s->session_apdo_min_mv = sys->apdo_min_mv;
+            s->session_apdo_max_mv = sys->apdo_max_mv;
+            s->session_apdo_ma = sys->apdo_ma;
+            s->contract_ok_ms = now;
             s->sessions++;
             p->events |= PIANO_CPS_EV_START;
         }
@@ -530,9 +591,10 @@ void piano_cp_decide(const PianoCpConfig *c, const PianoCpSys *sys, const struct
         break;
     case PIANO_CPS_SET_START: {
         const uint32_t start = (2u * (uint32_t)sys->vbat_max_mv + START_OFFSET_MV + 19u) / 20u * 20u;
-        if (sys->src_kind == PIANO_CPS_SRC_PPS) {
+        const uint8_t kind = eff_src_kind(sys, s);
+        if (kind == PIANO_CPS_SRC_PPS) {
             if (!s->request_ms) {
-                if (!ask_pps(&x, umax(start, sys->apdo_min_mv))) {
+                if (!ask_pps(&x, umax(start, eff_apdo_min_mv(sys, s)))) {
                     if (volt_free(&x)) begin_exit(&x, PIANO_CPS_EXIT_CONTRACT, 0);   /* the start is outside what may be asked */
                 }
                 break;
@@ -550,16 +612,18 @@ void piano_cp_decide(const PianoCpConfig *c, const PianoCpSys *sys, const struct
                 if (volt_free(&x)) s->request_ms = 0;   /* ask once more */
                 else s->request_ms = now;              /* still not answered: one more wait, then the end */
             }
-        } else {
+        } else if (qc_kind(kind)) {
             /* QC3-B / 3.5: pulses from 5 V up to the start voltage, one per call, each answered before the next */
             if (!s->req_mv) {s->req_mv = 5000u; s->request_ms = now;}
-            const int32_t want = (int32_t)((start > 5000u ? start - 5000u : 0) + qc_step_mv(sys->src_kind) - 1u) /
-                                 (int32_t)qc_step_mv(sys->src_kind);
+            const int32_t want = (int32_t)((start > 5000u ? start - 5000u : 0) + qc_step_mv(kind) - 1u) /
+                                 (int32_t)qc_step_mv(kind);
             if (sys->qc_pulses_taken < want && sys->qc_pulses_taken >= s->qc_pulses_want) (void)ask_pulse(&x, 1);
             const int bus = sys->bus_valid && sys->vbus_mv >= (int32_t)start - START_BUS_BELOW_MV &&
-                            sys->vbus_mv <= (int32_t)start + (int32_t)qc_step_mv(sys->src_kind) + START_BUS_ABOVE_MV;
+                            sys->vbus_mv <= (int32_t)start + (int32_t)qc_step_mv(kind) + START_BUS_ABOVE_MV;
             if (sys->qc_pulses_taken >= want && bus && !sys->volt_pending) {set_state(&x, PIANO_CPS_ENABLING); break;}
             if (now >= s->state_ms + START_TIMEOUT_MS + (uint64_t)want * 200u) begin_exit(&x, PIANO_CPS_EXIT_START_FAIL, 0);
+        } else {
+            begin_exit(&x, PIANO_CPS_EXIT_CONTRACT, 0);
         }
         break;
     }
@@ -603,7 +667,7 @@ void piano_cp_decide(const PianoCpConfig *c, const PianoCpSys *sys, const struct
             s->next_ms = now + OPEN_STEP_MS;
             break;
         }
-        if (qc_kind(sys->src_kind)) {
+        if (qc_kind(eff_src_kind(sys, s))) {
             if (!ask_pulse(&x, 1)) {begin_exit(&x, PIANO_CPS_EXIT_OPEN_FAIL, 0); break;}
         } else if (!ask_pps(&x, s->req_mv + OPEN_STEP_MV)) {
             if (volt_free(&x)) {begin_exit(&x, PIANO_CPS_EXIT_OPEN_FAIL, 0); break;}

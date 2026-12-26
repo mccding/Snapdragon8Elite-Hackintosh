@@ -85,6 +85,7 @@
 #include "UsbHandoff.h"       // PianoDwc3's side of the hand-off (package/PianoDwc3)
 #include <PianoUsbcContract.h>   // PianoPower's USB-C relay (UCSI)
 #include <PianoAdspContract.h>   // PianoPower's USB-C port events (the port notifications, read only)
+#include <PianoPowerContract.h>  // System sleep power-tree contract (kOff/kOn + cancelSystemSleep)
 
 SYSCTL_DECL(_kern);
 
@@ -1559,6 +1560,9 @@ void portEvent(void *, const PianoPortEvent *e)
   rxPush(1, e->data, e->length < PIANO_PORT_EVENT_MAX ? e->length : PIANO_PORT_EVENT_MAX);
 }
 
+volatile uint32_t gSleepAsk = 0, gSleepParked = 0;
+bool gPmJoined = false;
+
 // Sleeps until woken or the deadline (ms since boot; 0: no timeout at all).
 void portWait(uint32_t seen, uint64_t deadline)
 {
@@ -2008,6 +2012,32 @@ void portManager(IOService *self)
   stage(41, "port manager: running (event-driven)");
   bool first = true;   // the properties from the start ("waiting for PianoPower's DSP channel")
   for (;;) {
+    if (__atomic_load_n(&gSleepAsk, __ATOMIC_ACQUIRE)) {
+      if (gLive.active) {
+        const bool stopped = liveDown(gLive);
+        const QmpPowerDownResult qpd = qmpPowerDown(gHal);
+        const bool reclaimed = stopped && dwc3Ask(pianousb::kAskReclaim, 3000) == pianousb::kHoDevice;
+        if (gLoan.returning()) gLoan.returned(stopped, stopped, reclaimed);
+        rs.done(SwitchAction::toDevice, reclaimed);
+        note("sleep: host parked stopped=%u reclaimed=%u qmp=%s (stores=%u)",
+             unsigned(stopped), unsigned(reclaimed), qpd.why, qpd.stores);
+      } else if (!v.connected) {
+        const QmpPowerDownResult qpd = qmpPowerDown(gHal);
+        note("sleep: idle unplugged parked qmp=%s (stores=%u)", qpd.why, qpd.stores);
+      } else {
+        note("sleep: device-mode parked (deferring role switches; PHY owned by PianoDwc3)");
+      }
+      __atomic_store_n(&gSleepParked, 1u, __ATOMIC_RELEASE);
+      while (__atomic_load_n(&gSleepAsk, __ATOMIC_ACQUIRE)) {
+        const uint32_t s = gPortWake.now();
+        if (!__atomic_load_n(&gSleepAsk, __ATOMIC_ACQUIRE)) break;
+        portWait(s, 0);
+      }
+      __atomic_store_n(&gSleepParked, 0u, __ATOMIC_RELEASE);
+      first = true;
+      note("sleep: resumed (post-resume role sync scheduled)");
+      continue;
+    }
     const uint32_t seen = gPortWake.now();
     const uint64_t now = nowMs();
     bool viewDirty = first;
@@ -2259,6 +2289,8 @@ class PianoUsbHost : public IOService {
  public:
   IOService *probe(IOService *provider, SInt32 *score) override;
   bool start(IOService *provider) override;
+  void stop(IOService *provider) override;
+  IOReturn setPowerState(unsigned long state, IOService *device) override;
 };
 
 OSDefineMetaClassAndStructors(PianoUsbHost, IOService)
@@ -2338,6 +2370,10 @@ bool PianoUsbHost::start(IOService *provider)
   }
   if (gArgs.smmu == 2) smmudram::collectXnu(gDram);
   setProperty("piano-usbhost", gArgs.level, 32);
+  if (gArgs.level == 3 || gArgs.level == 4) {
+    gPmJoined = (pianopower::join(this) == kIOReturnSuccess);
+    note("power: joined power tree %u", unsigned(gPmJoined));
+  }
   thread_t t = nullptr;
   if (kernel_thread_start(&PianoUsbHost::thread, this, &t) != KERN_SUCCESS) {
     stage(-1, "no thread");
@@ -2345,6 +2381,38 @@ bool PianoUsbHost::start(IOService *provider)
   }
   thread_deallocate(t);
   return true;
+}
+
+void PianoUsbHost::stop(IOService *provider)
+{
+  if (gPmJoined) {
+    PMstop();
+    gPmJoined = false;
+  }
+  IOService::stop(provider);
+}
+
+IOReturn PianoUsbHost::setPowerState(unsigned long state, IOService *)
+{
+  if (gArgs.level != 3 && gArgs.level != 4) return pianopower::kAckNow;
+  if (state == pianopower::kOff) {
+    __atomic_store_n(&gSleepAsk, 1u, __ATOMIC_RELEASE);
+    gPortWake.kick();
+    unsigned waited = 0;
+    while (!__atomic_load_n(&gSleepParked, __ATOMIC_ACQUIRE) && waited < 6000) {
+      IOSleep(5);
+      waited += 5;
+    }
+    const bool parked = __atomic_load_n(&gSleepParked, __ATOMIC_ACQUIRE) != 0;
+    note("power: kOff parked=%u waited=%u ms live=%u", unsigned(parked), waited, unsigned(gLive.active));
+    if (!parked && gLive.active) {
+      (void)pianopower::cancelSystemSleep("PianoUsbHost", "USB host quiesce timed out");
+    }
+    return pianopower::kAckNow;
+  }
+  __atomic_store_n(&gSleepAsk, 0u, __ATOMIC_RELEASE);
+  gPortWake.kick();
+  return pianopower::kAckNow;
 }
 
 void PianoUsbHost::thread(void *self, wait_result_t)

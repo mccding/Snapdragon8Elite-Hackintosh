@@ -351,6 +351,58 @@ QmpOrientResult qmpSwitchOrientation(Hal &h, bool reverse, const QmpUsb3Snapshot
   return r;
 }
 
+struct QmpPowerDownResult {
+  bool ok = false;
+  bool skippedDp = false;
+  bool unclocked = false;
+  uint32_t beforeMode = 0, beforePcs = 0;
+  unsigned stores = 0;
+  const char *why = "";
+};
+
+// Power down QMP USB3 PCS and drop DP_COM keep-alive for system sleep so XO/CX (aosd) is not held.
+// Skips cleanly when DP Alt-Mode is active or the USB30 glue clocks are already off.
+template <class Hal>
+QmpPowerDownResult qmpPowerDown(Hal &h)
+{
+  using namespace pianohw;
+  QmpPowerDownResult r;
+  if (!h.glueClocked()) {
+    r.unclocked = true;
+    r.why = "glue not clocked";
+    return r;
+  }
+  auto qrd = [&](uint32_t off) { return h.rd(kQmp + off); };
+  auto qwr = [&](uint32_t off, uint32_t v) {
+    h.wr(kQmp + off, v);
+    ++r.stores;
+  };
+  r.beforeMode = qrd(kDpComPhyMode) & 0xffu;
+  r.beforePcs = qrd(kPcs + kPcsPowerDown) & 0xffu;
+  if (r.beforeMode & kPhyModeDp) {
+    r.skippedDp = true;
+    r.ok = true;
+    r.why = "DP mode active";
+    return r;
+  }
+  if (!utmiAsPipeBits(h.rd(kQscratch + kQsGeneralCfg))) {
+    unsigned gStores = 0;
+    if (!selectUtmiAsPipe(h, r.stores, gStores)) {
+      r.unclocked = true;
+      r.why = "glue not clocked for UTMI park";
+      return r;
+    }
+  }
+  qwr(kPcs + kPcsSwReset, (qrd(kPcs + kPcsSwReset) & 0xffu) | 1u);
+  qwr(kPcs + kPcsStart, (qrd(kPcs + kPcsStart) & 0xffu) & ~3u);
+  qwr(kPcs + kPcsPowerDown, (qrd(kPcs + kPcsPowerDown) & 0xffu) & ~1u);
+  qwr(kDpComPowerDown, (qrd(kDpComPowerDown) & 0xffu) & ~1u);
+  h.delayUs(20);
+  r.ok = true;
+  r.why = "ok";
+  return r;
+}
+
 // Device (the firmware's, or PianoDwc3's before a timed hand-off) -> host. Order: the device controller stopped and its event
 // interrupt masked; the glue (VBUS/session override off: the host role; the UTMI clock as PIPE clock, before the soft reset so the
 // PIPE domain has a clock); the device-side soft reset (DCTL.CSFTRST, as Linux's core init from a non-host role); GCTL.CORESOFTRESET

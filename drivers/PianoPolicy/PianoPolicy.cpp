@@ -60,6 +60,7 @@
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPrivate.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
+#include <PianoPowerContract.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
@@ -118,7 +119,7 @@ void readArgs()
   if (gArgs.gpuMhz) gArgs.gpuMhz = clampArg(gArgs.gpuMhz, 160, 1100);
   gArgs.powerKey = bootArg("piano-policy-powerkey", 1);
   gArgs.kbd = bootArg("piano-policy-kbd", 1);
-  gArgs.holdoffMs = clampArg(bootArg("piano-policy-kbd-holdoff", 1000), 0, 10000);
+  gArgs.holdoffMs = clampArg(bootArg("piano-policy-kbd-holdoff", 350), 0, 10000);
   gArgs.lpm = bootArg("piano-policy-lpm", 0) == 1 ? 1 : 0;
   gArgs.displayTick = bootArg("piano-policy-display-tick", 0) == 1 ? 1 : 0;
   // The other drivers' own arguments, read here as they read them (no call needed): PianoKeyboard's clamshell mode, PianoA830's
@@ -279,6 +280,7 @@ class PianoPolicy : public IOService {
  public:
   IOService *probe(IOService *provider, SInt32 *score) override;
   bool start(IOService *provider) override;
+  IOReturn setPowerState(unsigned long state, IOService *device) override;
   IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2, void *param3,
                                 void *param4) override;
   enum : uint32_t { kKeyboard = 1, kPower = 2, kLpm = 4, kRoot = 8, kService = 16, kDisplay = 32 };   // what woke the thread (log)
@@ -316,6 +318,9 @@ class PianoPolicy : public IOService {
   bool fDisplayPollLogged = false;
   volatile uint32_t fStatusRises = 0, fRootClamshell = 0, fRootClamshellSeen = 0;
   uint32_t fStatusRisesSeen = 0;
+  volatile uint64_t fSleepAskedMs = 0, fWakeAskedMs = 0;
+  volatile uint32_t fCancelWakePending = 0;
+  bool fPmJoined = false, fWentOff = false;
   bool fSleepOn = false;
   uint32_t fWakeMask = 0;
   // Counters.
@@ -442,6 +447,7 @@ bool PianoPolicy::start(IOService *provider)
     match->release();
   }
   if (IOPMrootDomain *root = getPMRootDomain()) root->registerInterest(gIOGeneralInterest, &PianoPolicy::rootInterest, this, nullptr);
+  if (pianopower::join(this) == kIOReturnSuccess) fPmJoined = true;
   registerService();
   kick(kService);   // the first turn, whatever is published yet
   thread_t t = nullptr;
@@ -520,6 +526,12 @@ IOReturn PianoPolicy::rootInterest(void *target, void *, UInt32 type, IOService 
     return kIOReturnSuccess;
   }
   if (type == kIOMessageSystemHasPoweredOn) {
+    if (__atomic_exchange_n(&self->fCancelWakePending, 0u, __ATOMIC_ACQ_REL)) {
+      if (IOPMrootDomain *root = getPMRootDomain()) {
+        root->requestUserActive(self, "power-key cancel wake");
+        note("root domain: user active re-requested after cancelled sleep: the display wakes");
+      }
+    }
     self->kick(kRoot);   // after a wake: everything read again
     return kIOReturnSuccess;
   }
@@ -655,14 +667,33 @@ void PianoPolicy::perform(const Actions &a, const Inputs &in, bool fromThread)
     switch (x.kind) {
       case Kind::root:
         __atomic_add_fetch(&fRootSent, 1u, __ATOMIC_RELAXED);
+        if (fConfig.act && x.value == kSleepNow) {
+          __atomic_store_n(&fSleepAskedMs, nowMs(), __ATOMIC_RELEASE);
+          __atomic_store_n(&fCancelWakePending, 0u, __ATOMIC_RELEASE);
+        }
         if (fConfig.act && root) root->receivePowerNotification(x.value);
         note("root domain: %s%s (%s)", would, rootName(x.value), x.why);
         break;
-      case Kind::userActive:
+      case Kind::userActive: {
         __atomic_add_fetch(&fUserActive, 1u, __ATOMIC_RELAXED);
-        if (fConfig.act && root) root->requestUserActive(this, x.why);
+        const uint64_t now = nowMs();
+        if (fConfig.act) __atomic_store_n(&fWakeAskedMs, now, __ATOMIC_RELEASE);
+        if (fConfig.act && root) {
+          const uint64_t sleepMs = __atomic_load_n(&fSleepAskedMs, __ATOMIC_ACQUIRE);
+          if (in.screen == Screen::off || (sleepMs && now >= sleepMs && now - sleepMs < 45000)) {
+            const IOReturn cr = static_cast<IOService *>(root)->callPlatformFunction(
+                "piano-sleep-cancel", false, const_cast<char *>("PianoPolicy"),
+                const_cast<char *>(x.why), nullptr, nullptr);
+            if (cr == kIOReturnSuccess) {
+              __atomic_store_n(&fCancelWakePending, 1u, __ATOMIC_RELEASE);
+              note("root domain: cancelled in-flight sleep/darkwake on user wake (%s)", x.why);
+            }
+          }
+          root->requestUserActive(this, x.why);
+        }
         note("root domain: %s (%s): the display wakes", fConfig.act ? "user active requested" : "would request user active", x.why);
         break;
+      }
       case Kind::thermalProfile: {
         ++fProfileCalls;
         const Result r = fConfig.act ? call("PianoThermal", "piano-thermal-profile", x.value) : Result::taken;
@@ -843,11 +874,50 @@ void PianoPolicy::run()
   }
 }
 
+IOReturn PianoPolicy::setPowerState(unsigned long state, IOService *)
+{
+  if (!fPmJoined) return pianopower::kAckNow;
+  if (state == pianopower::kOff) {
+    fWentOff = true;
+    const uint64_t sleepMs = __atomic_load_n(&fSleepAskedMs, __ATOMIC_ACQUIRE);
+    const uint64_t wakeMs = __atomic_load_n(&fWakeAskedMs, __ATOMIC_ACQUIRE);
+    const uint64_t now = nowMs();
+    if (fConfig.act && wakeMs && wakeMs > sleepMs && now >= wakeMs && now - wakeMs < 45000) {
+      if (IOPMrootDomain *root = getPMRootDomain()) {
+        const IOReturn cr = static_cast<IOService *>(root)->callPlatformFunction(
+            "piano-sleep-cancel", false, const_cast<char *>("PianoPolicy"),
+            const_cast<char *>("user wake requested during sleep entry"), nullptr, nullptr);
+        if (cr == kIOReturnSuccess) {
+          __atomic_store_n(&fCancelWakePending, 1u, __ATOMIC_RELEASE);
+          note("sleep: cancelled in-flight suspend (user wake %llu ms after sleep request)",
+               static_cast<unsigned long long>(wakeMs - sleepMs));
+        }
+      }
+    }
+    return pianopower::kAckNow;
+  }
+  if (!fWentOff) return pianopower::kAckNow;
+  fWentOff = false;
+  if (__atomic_exchange_n(&fCancelWakePending, 0u, __ATOMIC_ACQ_REL)) {
+    if (IOPMrootDomain *root = getPMRootDomain()) {
+      root->requestUserActive(this, "power-key cancel wake");
+      note("wake: user active re-requested after cancelled sleep");
+    }
+  }
+  return pianopower::kAckNow;
+}
+
 IOReturn PianoPolicy::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2,
                                            void *param3, void *param4)
 {
   if (functionName && functionName->isEqualTo("piano-policy-power-key")) {
-    const Inputs in = gather(false);
+    Inputs in = gather(false);
+    const uint64_t now = nowMs();
+    const uint64_t sleepMs = __atomic_load_n(&fSleepAskedMs, __ATOMIC_ACQUIRE);
+    const uint64_t wakeMs = __atomic_load_n(&fWakeAskedMs, __ATOMIC_ACQUIRE);
+    if (in.screen == Screen::on && sleepMs > wakeMs && now >= sleepMs && now - sleepMs < 1500) {
+      in.screen = Screen::off;
+    }
     Actions out;
     const char *why = "";
     const uint32_t held = uint32_t(uintptr_t(param1));
@@ -864,6 +934,20 @@ IOReturn PianoPolicy::callPlatformFunction(const OSSymbol *functionName, bool wa
     const View v = view(fConfig, in, false);
     if (param1) *static_cast<bool *>(param1) = fConfig.act && v.keyboardLatch;
     if (param2) *static_cast<bool *>(param2) = fConfig.act && v.keyboardWake;
+    return kIOReturnSuccess;
+  }
+  if (functionName && functionName->isEqualTo("piano-policy-user-wake")) {
+    if (!fConfig.act) return kIOReturnUnsupported;
+    const Inputs in = gather(false);
+    if (in.screen != Screen::off || in.lid == Lid::closed) return kIOReturnSuccess;
+    const uint64_t now = nowMs();
+    const uint64_t sleepMs = __atomic_load_n(&fSleepAskedMs, __ATOMIC_ACQUIRE);
+    if (sleepMs && now >= sleepMs && now - sleepMs < 500) return kIOReturnSuccess;
+    const uint64_t prevWake = __atomic_load_n(&fWakeAskedMs, __ATOMIC_ACQUIRE);
+    if (prevWake && now >= prevWake && now - prevWake < 250) return kIOReturnSuccess;
+    Actions out;
+    out.add(Kind::userActive, 0, param1 ? static_cast<const char *>(param1) : "keyboard");
+    perform(out, in, false);
     return kIOReturnSuccess;
   }
   return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);

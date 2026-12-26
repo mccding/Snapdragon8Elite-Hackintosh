@@ -49,6 +49,143 @@ struct LinkOptions {
   bool fvHot = false;              // piano-power-fv-hot: 4060 mV from 48 degC and the warm hold (cfg.fv_hot)
   bool ownBus = false;             // piano-power-own-bus: our own VBUS (a USB device on the port) is no source (cfg.own_bus)
   bool hvPdoStep = false;          // piano-power-hv-pdo-icl: guarded Fixed-9V Source-PDO stepping above RDO (cfg.hv_pdo_step)
+  bool thermalHigh = false;        // piano-power-thermal-high: opt-in 55 degC JEITA charging envelope (cfg.thermal_high)
+  bool bypassHv = false;           // piano-power-bypass-hv: opt-in 9 V power-path retention on SOC hold (cfg.bypass_hv)
+};
+
+// OS4 can report a compact list after MiPPS, not PD object order. Bind only
+// the previously confirmed vSafe5V and the one APDO selected by the observed
+// PPS RDO. Never infer extra current, fixed 9 V positions or missing objects.
+// The regular UCSI status pair must still validate the offer before use.
+struct MippsPdoBinding {
+  uint32_t link = 0, attach = 0;
+  bool bound = false;
+  uint32_t bootstrap = 0;
+  uint64_t boundMs = 0;
+  // Do not lock in the reduced request just because the first thermal
+  // sample is late. Never postpone a live PPS refresh or withdrawal.
+  bool samplingWindow(uint64_t now) const {
+    return bound && !observedNine && bootstrap == 0x7301f441u && now >= boundMs && now-boundMs < 10000u;
+  }
+  bool observedNine = false, observedFull = false;
+  // Only the verified 6.1 A profile previously confirmed at full buck
+  // current can use the ordinary reduced PPS rung after thermal withdrawal.
+  bool reducedReturn(const PianoChargeState &s, uint64_t now) const {
+    if (!s.hv_retry_ms || now < s.hv_retry_ms) return false;
+    return bound && bootstrap == 0x7301f441u && observedNine && observedFull && !s.pps_skin_hot &&
+           !s.pps_failed && s.hv == PIANO_CHG_HV_OFF && s.volt_set_prop == PIANO_CHG_PD_FIXED &&
+           s.volt_set_value == 5000 && s.hv_skin_tier != 0;
+  }
+  bool cooledReturn(const PianoChargeState &s) const {
+    return bound && observedNine && !s.pps_skin_hot && !s.hv_skin_tier && !s.pps_failed &&
+           s.hv == PIANO_CHG_HV_OFF && s.volt_set_prop == PIANO_CHG_PD_FIXED && s.volt_set_value == 5000;
+  }
+  // Preserve the live proposal only during the same bounded PPS transaction.
+  // The previous fixed contract cannot grant higher current. The policy owns
+  // expiry, readback, withdrawal, and the transition current barrier.
+  bool awaitingNine(const PianoChargeState &s, uint64_t now) const {
+    const bool reduced = observedFull && bootstrap == 0x7301f441u &&
+                         s.volt_want_value == piano_charge_pps_word(9000, 1600);
+    return bound && observedNine && !s.pps_skin_hot && (!s.hv_skin_tier || reduced) && !s.pps_failed &&
+           s.hv == PIANO_CHG_HV_ASKED && s.hv_pps && s.ladder_obj == 6 && s.contract_transition &&
+           s.volt_want_prop == PIANO_CHG_PPS && now >= s.hv_asked_ms && !piano_charge_pps_expired(&s, now) &&
+           (s.volt_want_value == piano_charge_pps_word(9000, 1600) ||
+            (observedFull && s.volt_want_value == piano_charge_pps_word(9000, 2500)));
+  }
+  static bool slot(const uint32_t p[3], uint32_t lo, uint32_t hi) {
+    return p[0] == lo && p[1] == hi && p[2] == 3000;
+  }
+  static bool compact(const PianoMca &m) {
+    return m.abi_guarded && m.abi == PIANO_MCA_ABI_OS4 && m.pdo_fmt == PIANO_MCA_PDO_FMT_12B_TRIPLET &&
+           piano_mca_has(&m, McaPdos) && m.pdos == 3 && m.value[McaPdos] == 3 &&
+           slot(m.pdo[1], 5000, 5000) && slot(m.pdo[2], 9000, 9000) &&
+           (slot(m.pdo[0], 5000, 11000) ||
+            (m.pdo[0][0] == 5000 && m.pdo[0][1] == 11000 && m.pdo[0][2] == 5000 &&
+             m.pdo_raw_ma[0] == 6100 && m.pdo_raw_ma[1] == 3000 && m.pdo_raw_ma[2] == 3000 &&
+             !m.pdo_tail_nonzero && piano_mca_has(&m, McaPdVerified) && m.value[McaPdVerified] == 1));
+  }
+  static void sparse(const PianoMca &m, uint32_t out[7][3]) {
+    for (unsigned i = 0; i < 7; ++i) for (unsigned k = 0; k < 3; ++k)
+      out[i][k] = i == 0 ? m.pdo[1][k] : i == 6 ? m.pdo[0][k] : 0;
+  }
+  void begin(const PianoMca &m, const PianoChargeContract &c, uint32_t seq, uint64_t now) {
+    *this = MippsPdoBinding{};
+    if (m.abi != PIANO_MCA_ABI_OS4 || !m.abi_guarded || !seq || !m.links || !piano_contract_fresh(&c, now) ||
+        !c.connected || !c.sink || !c.pd || c.pdo_origin != PIANO_CONTRACT_PDO_FIRMWARE || c.pdos != 2 ||
+        c.object != 1 || c.protocol != PIANO_CONTRACT_FIXED || c.mv != 5000 || c.source_ma != 3000 ||
+        c.ma < 500 || c.ma > 3000 ||
+        c.source_pdo[0] != piano_contract_firmware_pdo_word(5000,5000,3000) ||
+        c.source_pdo[1] != piano_contract_firmware_pdo_word(9000,9000,3000)) return;
+    link = m.links; attach = seq;
+  }
+  // A two-object OS4 offer can arrive before UCSI finishes the fixed 5 V
+  // status pair. Do not spend the single authentication attempt in that gap.
+  // Wait only on the exact compact precursor. At the deadline the original
+  // authentication path still requires begin() and offer(); no inferred PDO.
+  static bool deferStart(const PianoMca &m, const PianoChargeContract &c, uint32_t seq,
+                         uint64_t now, uint64_t since) {
+    if (!seq || !m.links || !m.abi_guarded || m.abi != PIANO_MCA_ABI_OS4 ||
+        m.pdo_fmt != PIANO_MCA_PDO_FMT_12B_TRIPLET || !c.pdo_fallback || (c.features & 16u) ||
+        !piano_mca_has(&m, McaPdos) || m.pdos != 2 || m.value[McaPdos] != 2 ||
+        !slot(m.pdo[0], 5000, 5000) || !slot(m.pdo[1], 9000, 9000) ||
+        now < since || now - since >= 7500u) return false;
+    MippsPdoBinding probe{};
+    probe.begin(m, c, seq, now);
+    return !probe.link || c.connector_event || c.quarantined || c.offer_misses;
+  }
+  static bool fixed5vRdo(const PianoMca &m, uint32_t rdo) {
+    const uint32_t pdo1 = piano_contract_firmware_pdo_word(m.pdo[1][0], m.pdo[1][1], m.pdo[1][2]);
+    PianoContractDecoded d{};
+    return pdo1 != 0 && piano_contract_decode(&pdo1, 1, rdo, &d) &&
+           d.protocol == PIANO_CONTRACT_FIXED && d.object == 1 && d.mv == 5000;
+  }
+  bool offer(const PianoMca &m, PianoChargeContract &c, uint32_t seq, uint64_t now, bool verified) {
+    if (!link || link != m.links || attach != seq) { *this = MippsPdoBinding{}; return false; }
+    const bool match = verified && compact(m) && c.pdo_fallback && !(c.features & 16u) &&
+        c.connected && c.sink && c.pd && !c.quarantined && piano_mca_has(&m, McaType) &&
+        m.value[McaType] == PIANO_MCA_TYPE_PD_PPS && piano_mca_has(&m, McaPdState) && m.value[McaPdState] == 2 &&
+        piano_mca_has(&m, McaVerify) && !m.value[McaVerify] && piano_mca_has(&m, McaBusVoltage) &&
+        m.value[McaBusVoltage] >= 4000000 && !m.hv_fault_latched;
+    const uint32_t initial = match ? piano_contract_compact_boot(m.pdo[0][2]) : 0;
+    if (bound && (!match || !initial || bootstrap != initial)) {
+      piano_contract_drop_offer(&c);
+      if (c.pdo_origin == PIANO_CONTRACT_PDO_FIRMWARE) piano_contract_invalidate(&c, PIANO_CONTRACT_CHANGED, 1);
+      *this = MippsPdoBinding{};
+      return false;
+    }
+    if (!bound) {
+      // Initial binding at the measured 5 V bus: accept either the OS4
+      // vendor bootstrap RDO (object 7) or a valid vSafe5V Fixed RDO (object 1
+      // matching m.pdo[1], which OS4 keeps on hot-replug after MiPPS succeeds).
+      if (!match || !piano_contract_status_fresh(&c, now) || c.connector_event || !initial ||
+          (c.rdo != initial && !fixed5vRdo(m, c.rdo)) ||
+          m.value[McaBusVoltage] < 4500000 || m.value[McaBusVoltage] > 5500000) return false;
+      bootstrap = initial; boundMs = now; bound = true;
+    }
+    // A confirmed selected object on THIS attach can be reconsidered after
+    // withdrawal (or after an SC8541 direct-charge session on object #6 hands
+    // back to 5 V). No remembered RDO ever grants voltage or input current.
+    if (c.compact_pps && piano_contract_fresh(&c, now) && !c.connector_event &&
+        c.pdo_origin == PIANO_CONTRACT_PDO_FIRMWARE && c.protocol == PIANO_CONTRACT_PPS &&
+        c.object == 6) {
+      const bool buck9 = c.mv == 9000 && piano_contract_compact_9v(c.rdo) &&
+                         m.value[McaBusVoltage] >= 8000000 && m.value[McaBusVoltage] <= 9600000;
+      const bool cpPps = c.mv >= 8000 && c.mv <= 11000 && c.ma >= 2500 &&
+                         m.value[McaBusVoltage] >= 8000000 && m.value[McaBusVoltage] <= 11000000;
+      if (buck9 || cpPps) {
+        observedNine = true;
+        // History of an actual full RDO (>= 2500 mA on object #6), never an authorization to draw it.
+        if ((buck9 && c.rdo == 0x63038432u && c.ma == 2500) || (cpPps && m.pdo_raw_ma[0] == 6100u))
+          observedFull = true;
+      }
+    }
+    if (c.connector_event) observedNine = observedFull = false;
+    uint32_t list[7][3]; sparse(m, list);
+    piano_contract_offer_pdos(&c, list, 7, 1);
+    c.compact_pps = 1;
+    c.compact_pps_max_ma = (m.pdo_raw_ma[0] == 6100u && verified) ? 6100u : 0u;
+    return true;
+  }
 };
 
 // What the owner knows besides the codec, for one decision.
@@ -66,6 +203,10 @@ struct LinkView {
   const piano_skin_temps *skin = nullptr;     // virtual skin reading for the PPS buck
   uint32_t wakes = 0;                         // system wakes so far
   bool willSleep = false, shutdown = false;   // a handover is asked for
+  bool compactNineSeen = false, compactFullSeen = false, compactAwaiting = false;
+  bool compactReduced = false;
+  bool compactSampling = false;
+  bool compactPps = false;                  // selected APDO in a verified OS4 compact list
   bool mippsBusy = false;                     // MiPPS runs or owes its 0x21002 = 0: no voltage step (an authentication)
   bool cpFirst = false;                       // charge/mipps2: the armed pump would start from this 5 V (no 9 V request now)
   bool mippsPending = false;                  // charge/mipps2: MiPPS will run on this attach and has not finished (no 9 V first)
@@ -147,6 +288,8 @@ class ChargeLink {
     cfg.fv_hot = o.strictContract && o.fvHot ? 1 : 0;
     cfg.own_bus = o.ownBus ? 1 : 0;
     cfg.hv_pdo_step = o.strictContract && o.hvCaps && o.hvPdoStep ? 1 : 0;
+    cfg.thermal_high = o.thermalHigh ? 1 : 0;
+    cfg.bypass_hv = o.bypassHv ? 1 : 0;
     healthRefused = o.health && piano_charge_config_limit(&cfg, 1, o.stopPct, o.resumePct) != 0;
     piano_charge_init(&st);
     // 0x2003 = 0 through the codec only for battery health's stop and the charging restart's
@@ -192,6 +335,14 @@ class ChargeLink {
       x.pdos = m.pdos < 7 ? m.pdos : 7;
       for (unsigned i = 0; i < x.pdos; ++i)
         for (unsigned k = 0; k < 3; ++k) x.pdo[i][k] = m.pdo[i][k];
+    }
+    if (v.compactPps && MippsPdoBinding::compact(m)) {
+      MippsPdoBinding::sparse(m, x.pdo);
+      x.pdos = 7;
+      if (v.contract && v.contract->compact_pps && v.contract->object == 6) {
+        for (unsigned k = 0; k < 3; ++k) { x.pdo[5][k] = x.pdo[6][k]; x.pdo[6][k] = 0; }
+        x.pdos = 6;
+      }
     }
     if (v.contract) {
       x.contract_notify_pending = v.contract->notify_pending;
@@ -239,18 +390,59 @@ class ChargeLink {
           if (lo < hi && lo <= 9000 && hi >= 9000 && lo >= 3000 && hi <= 21000 && ma >= 500 && ma <= 5000) {
             // With firmware PDOs, check the selected slot against this cycle's list too. An older UCSI snapshot can
             // outlive a new firmware offer until the next agreeing GET_CONNECTOR_STATUS pair.
+            PianoContractDecoded cd{};
+            const bool compact = v.compactPps && c.compact_pps && c.pdo_origin == PIANO_CONTRACT_PDO_FIRMWARE &&
+                                 MippsPdoBinding::compact(m) &&
+                                 ((i == 5 && piano_contract_compact_decode(raw, c.compact_pps_max_ma, c.rdo, 6u, &cd)) ||
+                                  (i == 6 && c.rdo == piano_contract_compact_boot(m.pdo[0][2])));
+            if (c.compact_pps && !compact) continue;
+            const unsigned slot = compact ? 6 : i;
             const bool matches = c.pdo_origin != PIANO_CONTRACT_PDO_FIRMWARE ||
-                                 (i < c.offer_n && piano_contract_firmware_pdo_word(c.offer_pdo[i][0],
-                                      c.offer_pdo[i][1], c.offer_pdo[i][2]) == raw);
+                                 (slot < c.offer_n && piano_contract_firmware_pdo_word(c.offer_pdo[slot][0],
+                                      c.offer_pdo[slot][1], c.offer_pdo[slot][2]) == raw);
             if ((x.valid & PIANO_CHG_IN_PDOS) &&
                 (i >= x.pdos || piano_contract_firmware_pdo_word(x.pdo[i][0], x.pdo[i][1], x.pdo[i][2]) !=
                   piano_contract_firmware_pdo_word(lo, hi, ma))) continue;
             if (matches && ma > x.pps9_ma) {
-              x.pps9_ma = ma;
-              x.pps9_object = uint8_t(i + 1);
+              // Keep the requested object check: only #6 is evidenced at 9 V.
+              x.pps9_ma = compact && ma > 2500 ? 2500 : ma;
+              x.pps9_object = compact ? 6 : uint8_t(i + 1);
+              x.compact_full_history = compact && v.compactFullSeen && !c.connector_event && !c.offer_misses &&
+                  m.pdo_raw_ma[0] == 6100 && c.mv == 9000 && i == 5 &&
+                  ((c.rdo == 0x63038420u && c.ma == 1600) || (c.rdo == 0x63038432u && c.ma == 2500));
+              x.compact_sampling = compact && v.compactSampling && i == 6 && c.mv == 5000 &&
+                                   c.rdo == 0x7301f441u && !c.connector_event;
             }
           }
         }
+      }
+      // After a thermal withdrawal or SC8541 handback, the selected fixed contract has only
+      // object #1. Reconsider the observed PPS object as a candidate only, after cooling,
+      // with the same live firmware offer and its latch. Also allow initial 5 V 3 A Fixed
+      // hot-replug RDO (0x1304b12c, c.ma == 3000) on verified 6.1 A MiPPS compact lists.
+      // Do not change the current fixed contract or create a second APDO.
+      const bool compactHotReplug5v = !v.compactNineSeen && c.ma == 3000 &&
+          m.pdo_raw_ma[0] == 6100 && MippsPdoBinding::fixed5vRdo(m, c.rdo);
+      const bool compactReturn5v = v.compactNineSeen &&
+          ((c.rdo == 0x130280a0u && c.ma == 1600) || MippsPdoBinding::fixed5vRdo(m, c.rdo));
+      if (fixed5 && v.compactPps && (compactReturn5v || compactHotReplug5v) && c.compact_pps && !c.connector_event &&
+          c.pdo_origin == PIANO_CONTRACT_PDO_FIRMWARE && c.protocol == PIANO_CONTRACT_FIXED &&
+          c.pdos == 1 && c.object == 1 && c.mv == 5000 &&
+          c.offer_n == 7 && !c.offer_misses && MippsPdoBinding::compact(m) &&
+          has(McaPdVerified) && m.value[McaPdVerified] == 1 && !m.hv_fault_latched &&
+          has(McaBusVoltage) && m.value[McaBusVoltage] >= 4500000 &&
+          (m.value[McaBusVoltage] <= 5500000 || (v.compactAwaiting && m.value[McaBusVoltage] <= 9600000)) &&
+          has(McaPdState) && m.value[McaPdState] == 2 && has(McaVerify) && !m.value[McaVerify] &&
+          has(McaType) && m.value[McaType] == PIANO_MCA_TYPE_PD_PPS &&
+          c.offer_pdo[6][0] == 5000 && c.offer_pdo[6][1] == 11000 && c.offer_pdo[6][2] == m.pdo[0][2] &&
+          v.skin && v.skin->version == PIANO_SKIN_TEMPS_VERSION && v.skin->virtual_valid &&
+          v.skin->virtual_milli_c >= 0 && (v.skin->virtual_milli_c < 40000 ||
+            (v.compactReduced && v.compactFullSeen && m.pdo_raw_ma[0] == 6100 && v.skin->virtual_milli_c < 44000))) {
+        // Only nominate the full buck budget after the same cable has held
+        // an object #6 full RDO (or on fresh verified 6.1 A 5 V 3 A hot-replug).
+        // Policy still checks the live thermal cap, current barrier and new contract.
+        x.pps9_ma = !v.compactReduced && (v.compactFullSeen || compactHotReplug5v) && m.pdo_raw_ma[0] == 6100 ? 2500 : 1600;
+        x.pps9_object = 6;
       }
       if (fixed5 && has(McaPdState) &&
           piano_mca_pd_sink_ready((PianoMcaAbi)m.abi, m.value[McaPdState],
@@ -326,6 +518,21 @@ class ChargeLink {
         x.t_skin_dc = int16_t(dc);
       }
     }
+  }
+
+  // A sleep handover only has 2 s. The periodic UCSI poll may be 5 s
+  // away, even after an acknowledged withdrawal and a 5 V MCA readback.
+  // Queue one normal status pair; only its real replies can confirm 5 V.
+  bool refreshSleep5V(const PianoMca &m, PianoChargeContract &c) const
+  {
+    if (!cfg.strict_contract || !st.sleeping || !st.attached || st.handover_fault ||
+        st.volt_set_prop != PIANO_CHG_PD_FIXED || st.volt_set_value != 5000 ||
+        !piano_mca_has(&m, McaBusVoltage) || m.value[McaBusVoltage] < 4500000 ||
+        m.value[McaBusVoltage] > 5500000 || m.hv_fault_latched ||
+        !c.linked || !c.initialized || c.quarantined || !c.connected || !c.sink ||
+        !c.pd || !c.valid || c.mv != 9000 || c.connector_event || c.notify_pending) return false;
+    piano_contract_refresh(&c);
+    return true;
   }
 
   // A decision is due: a codec cycle ended since the last one, or (handing over) the first time and after each write answer.
@@ -412,12 +619,15 @@ class ChargeLink {
   // A configuration/contract change revokes unsent policy writes. The single
   // already-sent transaction is still matched and its ACK reported; board
   // setup is never cancelled. No stale unsent enable/HV/up-current escapes.
-  void cancelQueued(PianoMca &m)
+  // When preserveCp is set (an active SC8541 session whose own PPS step caused
+  // a UCSI contract generation bump), keep the pump's queued PPS/QC request.
+  void cancelQueued(PianoMca &m, bool preserveCp = false)
   {
     unsigned dst = m.sent_write ? 1 : 0;
     for (unsigned i = dst; i < m.queued; ++i) {
       const uint32_t prop = m.queue[i].property;
-      if (prop == PIANO_MCA_CP_STATE || prop == PIANO_MCA_OTG_CFG || prop == PIANO_MCA_CID_CFG) {
+      if (prop == PIANO_MCA_CP_STATE || prop == PIANO_MCA_OTG_CFG || prop == PIANO_MCA_CID_CFG ||
+          (preserveCp && (prop == PIANO_MCA_PPS || prop == PIANO_MCA_QC_PULSE))) {
         m.queue[dst++] = m.queue[i];
       } else {
         const int slot = prop == PIANO_CHG_ENABLE ? PIANO_CHG_S_ENABLE : prop == PIANO_CHG_FCC ? PIANO_CHG_S_FCC :

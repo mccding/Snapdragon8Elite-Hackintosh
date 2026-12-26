@@ -165,7 +165,8 @@ struct Bench {
 
   void readCycle() {
     if (mca.cursor >= McaFields) piano_mca_refresh(&mca);
-    for (unsigned i = 0; i < McaFields; ++i) {
+    // This unguarded model never queries the optional OS4-only verification latch.
+    for (unsigned i = 0; i <= McaLpd; ++i) {
       uint8_t wire[PIANO_MCA_REQUEST_BYTES];
       auto reply = request(wire, PIANO_MCA_OP_READ);
       uint8_t *payload = reply.data() + 24;
@@ -199,7 +200,7 @@ struct Bench {
 
   void continueRead(const Reply &reply, unsigned index) {
     CHECK(piano_mca_receive(&mca, reply.data(), reply.size()) ==
-          (index + 1 == McaFields ? McaCycleDone : McaAnswer));
+          (index == McaLpd ? McaCycleDone : McaAnswer));
   }
 
   Reply transmit() {

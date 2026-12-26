@@ -200,7 +200,7 @@ class Engine {
     if (in.lid == Lid::open) seenOpen_ = true;
     if (in.screen != screen_) {
       if (in.screen == Screen::off) screenOffMs_ = nowMs;
-      else keyboardWoke_ = false;
+      else { keyboardWoke_ = false; keyboardWokeMs_ = 0; }
       screen_ = in.screen;
     }
     const View v = view(c_, in, seenOpen_);
@@ -299,7 +299,7 @@ class Engine {
     return *why = in.screen == Screen::on ? "the display is on: sleep now" : "display state unknown: sleep now", Key::sleep;
   }
 
-  // gpio95 went high (PianoKeyboard's piano-keyboard-status 0 -> 1). One display wake per display-off period.
+  // gpio95 went high (PianoKeyboard's piano-keyboard-status 0 -> 1). Allow a retry after 1500 ms if the display stays off.
   bool keyboardRise(const Inputs &in, uint64_t nowMs, Actions &out, const char **why)
   {
     const View v = view(c_, in, seenOpen_);
@@ -308,8 +308,10 @@ class Engine {
     if (in.lid != Lid::open) return *why = in.lid == Lid::closed ? "the cover is closed" : "no hall reading", false;
     if (!v.keyboardWake) return *why = "no cover attached", false;
     if (screen_ != Screen::off || nowMs - screenOffMs_ < c_.holdoffMs) return *why = "within the hold-off after the display went off", false;
-    if (keyboardWoke_) return *why = "a wake was already asked for", false;
+    if (keyboardWoke_ && nowMs >= keyboardWokeMs_ && nowMs - keyboardWokeMs_ < 1500)
+      return *why = "a wake was already asked for", false;
     keyboardWoke_ = true;
+    keyboardWokeMs_ = nowMs;
     out.add(Kind::userActive, 0, "keyboard");
     return *why = "display off, cover open: wake the display", true;
   }
@@ -371,6 +373,7 @@ class Engine {
   bool ownSlot_ = false;                        // PianoA830's slot 1 is ours (kGpuClientPolicy)
   Screen screen_ = Screen::unknown;
   uint64_t screenOffMs_ = 0;
+  uint64_t keyboardWokeMs_ = 0;
   bool keyboardWoke_ = false;
 };
 

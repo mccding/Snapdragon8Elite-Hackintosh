@@ -117,6 +117,8 @@ typedef struct {
      * RDO, status_valid also covers an observed non-PD/disconnected source. */
     uint32_t generation, seq;
     uint8_t valid, status_valid, connector, connected, sink, pd, protocol, object, pdos;
+    uint8_t compact_pps; /* verified OS4 offer only; cleared with the offer */
+    uint16_t compact_pps_max_ma; /* raw verified APDO ceiling (e.g. 6100 mA) for compact_pps only */
     uint16_t version, status_change;
     uint32_t cci, rdo, source_pdo[7], mv, ma, source_ma;
     uint32_t status_flags, capabilities;
@@ -212,11 +214,11 @@ static inline void piano_contract_link(PianoChargeContract *c, int up) {
 static inline void piano_contract_refresh(PianoChargeContract *c) { c->wanted = 1; }
 static inline void piano_contract_allow_firmware_pdos(PianoChargeContract *c, int allow) {
     c->pdo_fallback = (uint8_t)(allow != 0);
-    if (!allow) { c->offer_n = c->offer_misses = 0; }
+    if (!allow) { c->offer_n = c->offer_misses = c->compact_pps = 0; c->compact_pps_max_ma = 0; }
 }
 static inline void piano_contract_drop_offer(PianoChargeContract *c) {
     if (c->offer_n && c->offer_withdrawals < 255) ++c->offer_withdrawals;
-    c->offer_n = c->offer_misses = 0;
+    c->offer_n = c->offer_misses = c->compact_pps = 0; c->compact_pps_max_ma = 0;
     if (c->valid && c->pdo_origin == PIANO_CONTRACT_PDO_FIRMWARE) c->wanted = 1;
 }
 /* Once per finished charger-firmware cycle: ready = this cycle read the
@@ -237,6 +239,7 @@ static inline void piano_contract_offer_pdos(PianoChargeContract *c, const uint3
         return;
     }
     c->offer_misses = 0; if (c->offers < 65535) ++c->offers;
+    c->compact_pps = 0; c->compact_pps_max_ma = 0;
     same = c->offer_n == n;
     for (i = 0; same && i != n; ++i) for (k = 0; k != 3; ++k) if (c->offer_pdo[i][k] != pdo[i][k]) same = 0;
     if (same) return;
@@ -363,21 +366,70 @@ static inline void piano_contract_reject(PianoChargeContract *c, int error) {
     c->pending_error = (uint8_t)error;
     piano_contract_ack_stage(c, PianoContractRejected, 0);
 }
+/* Captured bootstrap pairs. These are sink status words, not current targets.
+ * The 6100 mA firmware entry stays clamped at 5000 mA in the PDO codec. */
+static inline uint32_t piano_contract_compact_boot(uint32_t bounded_ma) {
+    return bounded_ma == 3000u ? 0x7301f43cu : bounded_ma == 5000u ? 0x7301f441u : 0u;
+}
+/* Only the measured 9 V PPS selector at the two bounded buck budgets. */
+static inline int piano_contract_compact_9v(uint32_t rdo) {
+    return rdo == 0x63038432u || rdo == 0x63038420u; /* 2500 or reduced 1600 mA */
+}
+/* Any valid PPS RDO on object #6 or #7 (buck 9 V or SC8541 charge pump 5-11 V)
+ * decoded against the bound compact APDO word, allowing up to max_ma (e.g. 6100 mA)
+ * when verified via MiPPS. */
+static inline int piano_contract_compact_decode(uint32_t raw_apdo, uint16_t max_ma, uint32_t rdo, unsigned obj,
+                                                PianoContractDecoded *out) {
+    PianoContractDecoded d = {0, 0, 0, 0, 0, 0, 0};
+    uint32_t kind = raw_apdo >> 30, src_ma;
+    if (!out || ((rdo >> 28) & 15u) != obj || kind != 3u || ((raw_apdo >> 28) & 3u) != 0u) return 0;
+    d.object = (uint8_t)obj;
+    d.protocol = PIANO_CONTRACT_PPS;
+    d.source_min_mv = ((raw_apdo >> 8) & 255u) * 100u;
+    d.source_max_mv = ((raw_apdo >> 17) & 255u) * 100u;
+    src_ma = (raw_apdo & 127u) * 50u;
+    if (max_ma > src_ma && max_ma <= 6100u) src_ma = max_ma;
+    d.source_ma = src_ma;
+    d.mv = ((rdo >> 9) & 4095u) * 20u;
+    d.ma = (rdo & 127u) * 50u;
+    if ((rdo & ((1u << 27) | (3u << 7) | (3u << 21))) ||
+        d.source_min_mv < 3000 || d.source_max_mv > 21000 || d.source_min_mv > d.source_max_mv ||
+        d.source_ma < 500 || d.source_ma > 6100 || d.mv < d.source_min_mv || d.mv > d.source_max_mv ||
+        d.ma < 50 || d.ma > d.source_ma) return 0;
+    *out = d;
+    return 1;
+}
+static inline int piano_contract_compact_slot_pps(uint32_t raw_apdo, uint32_t rdo, unsigned obj) {
+    PianoContractDecoded d;
+    return piano_contract_compact_decode(raw_apdo, 0u, rdo, obj, &d);
+}
 static inline void piano_contract_publish(PianoChargeContract *c, uint64_t now_ms) {
-    PianoContractDecoded d; unsigned i; int changed, valid; uint8_t origin = PIANO_CONTRACT_PDO_NONE;
+    PianoContractDecoded d; unsigned i; int changed, valid, compact_decoded = 0; uint8_t origin = PIANO_CONTRACT_PDO_NONE;
     if (c->stage_connected && c->stage_sink && c->stage_pd) {
         if (c->stage_pdos) origin = PIANO_CONTRACT_PDO_UCSI;
         else if (c->pdo_fallback && !(c->features & 16u) && c->offer_n) {
             uint32_t raw[7] = {0}, list[7][3] = {{0}}; unsigned n, k;
             for (i = 0; i != 7; ++i) for (k = 0; k != 3; ++k) list[i][k] = c->offer_pdo[i][k];
             n = piano_contract_firmware_pdos((const uint32_t (*)[3])list, c->offer_n, raw);
+            /* The authenticated compact profile has one observed APDO, not
+             * two. UCSI reports #7 for its 5 V bootstrap and #6 (or #7) for
+             * PPS requests. Bind only the selected one, never alias an
+             * arbitrary out-of-list RDO. Fixed 5 V remains available. */
+            if (c->compact_pps && n == 7 && raw[6] && !raw[5]) {
+                if (piano_contract_compact_decode(raw[6], c->compact_pps_max_ma, c->stage_rdo, 6u, &d)) {
+                    raw[5] = raw[6]; raw[6] = 0; n = 6;
+                    compact_decoded = 1;
+                } else if (c->stage_rdo != piano_contract_compact_boot(list[6][2])) {
+                    n = 1;
+                }
+            }
             for (i = 0; i != n; ++i) c->stage_pdo[i] = raw[i];
             c->stage_pdos = (uint8_t)n;
             if (n) origin = PIANO_CONTRACT_PDO_FIRMWARE;
         }
     }
     valid = c->stage_connected && c->stage_sink && c->stage_pd &&
-            piano_contract_decode(c->stage_pdo, c->stage_pdos, c->stage_rdo, &d);
+            (compact_decoded || piano_contract_decode(c->stage_pdo, c->stage_pdos, c->stage_rdo, &d));
     changed = c->status_valid && (c->connected != c->stage_connected || c->sink != c->stage_sink ||
               c->pd != c->stage_pd || c->rdo != c->stage_rdo || c->pdos != c->stage_pdos);
     for (i = 0; i != c->stage_pdos; ++i) if (c->status_valid && c->source_pdo[i] != c->stage_pdo[i]) changed = 1;

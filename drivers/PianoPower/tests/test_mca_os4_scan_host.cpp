@@ -51,7 +51,7 @@ static void wr_pdo(uint8_t *payload, uint32_t slot, uint32_t lo, uint32_t hi, ui
 }
 
 struct MockFw {
-    int mode = 4;               // 3=OS3, 4=OS4, 5=future (0x21028 rc=0), 6=double-insert anomaly
+    int mode = 4;               // 3=OS3, 4=OS4, 5=future (+2 property shift), 6=double-insert anomaly
     bool has_67w_pps = false;
     bool sink = true;
     std::vector<uint32_t> read_props;
@@ -92,6 +92,7 @@ struct MockFw {
                 }
                 return make_resp(req, 0, pl, 84);
             case 0x21015u: wr32(pl, 3u); break;
+            case 0x21016u: wr32(pl, 1u); break; // CC orientation on OS3
             case 0x21018u: wr32(pl, 5000u); break;
             case 0x21020u: wr32(pl, 0u); break;
             case 0x21022u: wr32(pl, 1u); break;
@@ -109,7 +110,7 @@ struct MockFw {
         case 0x2100eu: wr32(pl, sink ? 2u : 0u); break;  // PD_STATE = SNK_Ready
         case 0x21011u: return make_resp(req, 0, pl, 84); // PD_VERIFIED=0 zero-filled (reproduces McaPDONow=0)
         case 0x21012u:
-            if (sink) {
+            if (sink && mode != 5) {
                 // Xiaomi single USB-A 67W Fixed PDOs
                 wr_pdo(pl, 0, 5000, 5000, 3000);
                 wr_pdo(pl, 1, 9000, 9000, 3000);
@@ -118,7 +119,11 @@ struct MockFw {
                 if (has_67w_pps) wr_pdo(pl, 4, 3300, 11000, 6100);
             }
             return make_resp(req, 0, pl, 84);
+        case 0x21013u:
+            if (sink && mode == 5) wr_pdo(pl, 0, 5000, 5000, 3000);
+            return make_resp(req, 0, pl, 84);
         case 0x21016u: wr32(pl, mode == 6 ? 0u : 3u); break; // TYPEC_MODE (mode 6 simulates second insert before 0x21016)
+        case 0x21017u: wr32(pl, 1u); break;                 // CC_ORI
         case 0x21019u: wr32(pl, 5000u); break;               // PD_FIXED active readback
         case 0x21020u: wr32(pl, 1u); break;                  // neighbouring flag causing OS3 0x21020 OTG flap
         case 0x21021u: wr32(pl, mode == 6 ? 1u : 0u); break; // OTG_PLUGIN
@@ -210,6 +215,23 @@ static void test_sequence_and_os4_67w()
           scan.pdo_raw[1][4][2] == 6100u && scan.pdo_cand[1][4][2] == 5000u,
           "raw >5A APDO preserved while clamped to 5000mA");
 
+    // Reproduce the post-sleep scalar footprint and two fixed OS4 offers.
+    for (int variant = 0; variant < 9; ++variant) {
+        PianoMcaScan wake = scan;
+        uint8_t flag[256] = {}, list[256] = {}, tail[256] = {};
+        flag[0] = variant == 1 ? 2 : 1;
+        if (variant == 2) flag[255] = 1;
+        if (variant == 3) wr_pdo(flag, 0, 5000, 5000, 3000);
+        if (variant != 4) wr_pdo(list, 0, 5000, 5000, 3000);
+        wr_pdo(list, 1, 9000, 9000, 3000);
+        if (variant == 5) tail[100] = 1;
+        piano_mca_scan_record(&wake, piano_mca_scan_index(0x21011u), 0, flag, variant == 6 ? 4u : 256u);
+        piano_mca_scan_record(&wake, piano_mca_scan_index(0x21012u), 0, list, 256u);
+        piano_mca_scan_record(&wake, piano_mca_scan_index(0x21013u), 0, tail, 256u);
+        if (variant == 7) wake.w[piano_mca_scan_index(0x2100du)][0] = 0;
+        CHECK(piano_mca_scan_classify_ex(&wake, 1, variant != 8, 1, 2) ==
+              (variant ? PIANO_MCA_ABI_UNKNOWN : PIANO_MCA_ABI_OS4), "wake scalar requires intact shifted sink evidence");
+    }
     const PianoMcaAbi abi = piano_mca_scan_classify(&scan, 1, 1, 1);
     CHECK(abi == PIANO_MCA_ABI_OS4, "classified as PIANO_MCA_ABI_OS4");
     CHECK(piano_mca_pd_id(abi, 0x21018u) == 0x21019u, "OS4 PD_FIXED mapped to 0x21019");
@@ -266,7 +288,7 @@ static void test_negatives_and_timeouts()
     CHECK(piano_mca_pd_id(PIANO_MCA_ABI_UNKNOWN, 0x21002u) == 0u, "UNKNOWN returns 0 below 0x2100b too");
     CHECK(piano_mca_pd_id(PIANO_MCA_ABI_UNKNOWN, 0x21018u) == 0u, "UNKNOWN blocks PD_FIXED");
 
-    // Future firmware where 0x21028 also succeeds -> UNKNOWN
+    // Hypothetical +2 property shift puts the PDO at 0x21013 -> UNKNOWN
     fw.mode = 5;
     piano_mca_init(&m, 0, 0);
     piano_mca_allow_scan(&m, &scan);
@@ -276,7 +298,8 @@ static void test_negatives_and_timeouts()
         if (piano_mca_receive(&m, resp.data(), (uint32_t)resp.size()) == McaCycleDone) break;
     }
     CHECK(piano_mca_scan_start(&m) == 0 && run_scan_to_end(&m, &fw, &scan) == 1, "mode 5 scan completes");
-    CHECK(piano_mca_scan_classify(&scan, 1, 1, 1) == PIANO_MCA_ABI_UNKNOWN, "0x21028 rc==0 -> UNKNOWN");
+    CHECK(scan.pdo_cand_n[2] == 1u && piano_mca_scan_classify(&scan, 1, 1, 1) == PIANO_MCA_ABI_UNKNOWN,
+          "PDO at 0x21013 rejects the hypothetical +2 shift");
 
     // Double-insertion anomaly (0x21016==0 and 0x21021==1 under active PD sink) -> UNKNOWN
     fw.mode = 6;

@@ -128,6 +128,11 @@ typedef struct {
                             * own boost's (we source VBUS for a USB device), it is no source: decided as nothing attached */
     uint8_t hv_pdo_step;   /* r9.14 guarded Fixed-9V Source-PDO stepping above RDO operating current (default 0; opt-in with hv_caps):
                             * steps 1600 -> 2000 -> 2500 mA within SourcePDO headroom, skin/board thermals, and Hard_Reset/sag latch */
+    uint8_t thermal_high;  /* piano-power-thermal-high (default 0): opt-in high-thermal charging envelope up to the 55 degC JEITA
+                            * ceiling (skin derate/stop 55/58 degC, HV skin tiers 55/56/57 degC, FCC/FV hot 55/53 degC, HV pack max
+                            * 54 degC, kick max 54 degC). 0 keeps the conservative 41-48 degC defaults. */
+    uint8_t bypass_hv;     /* piano-power-bypass-hv (default 0): opt-in 9 V PD/PPS power-path retention during battery-health SOC
+                            * hold (PIANO_CHG_OFF_LIMIT; battery charging stays disabled while 9 V carries system load). */
 } PianoChargeConfig;
 
 /* writes on, hv off, float off, limit off (80/75 kept for when it is turned on), sleep stop, the stage A ceilings, no steps, the
@@ -186,6 +191,8 @@ typedef struct {
     int32_t tbat_c;         /* 0x202a */
     int32_t aicl_ma;        /* 0x2029 (PIANO_CHG_IN_AICL) */
     uint8_t pdos;           /* 0x21011: {min mV, max mV, max mA}, fixed when min == max */
+    uint8_t compact_full_history; /* verified same-attach full or reduced contract with prior full RDO */
+    uint8_t compact_sampling; /* first verified OS4 5 V RDO, bounded thermal startup window */
     uint8_t pps9_object;    /* position of the selected 9 V APDO in the validated source list */
     int16_t t_skin_dc;      /* validated virtual skin temperature in 0.1 degC */
     uint32_t pdo[7][3];
@@ -232,6 +239,7 @@ typedef struct {
     uint32_t volt_want_prop, volt_want_value;   /* the voltage request wanted (0: none) */
     uint8_t touched;              /* bit per slot: written and taken since the generation (restored on detach) */
     uint8_t pending;              /* bit per slot: planned, no answer yet */
+    uint16_t fcc_pending_full;    /* thermal baseline committed on PIANO_CHG_S_FCC ACK */
     uint64_t pending_ms[PIANO_CHG_SLOTS];
     uint32_t want[PIANO_CHG_SLOTS];       /* the value the tries count for */
     uint8_t tries[PIANO_CHG_SLOTS];       /* refusals of that value in a row */
@@ -242,6 +250,7 @@ typedef struct {
     uint64_t fcc_raise_ms;
     /* 9 V */
     uint8_t hv, hv_pps, hv_qc, hv_renegs, hv_checks;
+    uint8_t fixed9_refusals;       /* matching, explicit firmware refusals in this fixed 9 V request */
     uint8_t hv_icl_relocks;       /* clean-room 9 V USBIN_ICL re-lock counter (rate-limited, <= 3 per attach/gen) */
     uint64_t hv_icl_relock_ms;
     /* charge/mipps2 ladder: the stage (PIANO_CHG_LAD_*), the source object position the voltage request in force was planned for
@@ -251,6 +260,8 @@ typedef struct {
     uint8_t pps_acked, pps_failed, pps_skin_hot;
     /* For PPS, the initial plan time, then the plan time of the last acknowledged write. */
     uint64_t hv_asked_ms, hv_retry_ms;
+    uint64_t compact_cool_ms, compact_last_ms;
+    uint8_t compact_retried;
     /* Preserve Battery Health */
     uint8_t hold, hot, cold, disabled, soc_lost, stop_noted, fw_noted;
     uint64_t soc_lost_ms, off_since_ms;
@@ -513,6 +524,7 @@ typedef struct {
     int32_t soc_max_pct;
     int32_t cell_ma_max;                /* the larger pack current, absolute */
     uint32_t apdo_ma, vbus_mv;          /* the APDO's current; the PPS voltage asked */
+    uint8_t thermal_high;               /* opt-in 55 degC JEITA envelope + 67 W normal curve (default 0: conservative stock curve) */
 } PianoChargeCpInput;
 typedef struct {uint8_t profile, stage, warm_valid; uint32_t warm_ma; uint64_t warm_ms;} PianoChargeCpState;
 enum {PIANO_CHG_CP_NORMAL = 0, PIANO_CHG_CP_FFC = 1};

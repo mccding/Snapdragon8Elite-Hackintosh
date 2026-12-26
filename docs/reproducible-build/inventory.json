@@ -2515,7 +2515,7 @@
     {
       "path": "k27/patches/k273/README.md",
       "old_sha256": "2c7a69d048b3698de6cadf35b42f06fd117297fe957db62fbfccfeb6219c5980",
-      "new_sha256": "cf69999c2df8e527da7553f0f074acd0a80e00a1b5f8c5d6d3e51f0d672f158d",
+      "new_sha256": "7c72a2af31ca1e222a19f53ba01f39ea9ca244c977a148d9aebe910d3c9dd163",
       "source": "public-main",
       "class": "A",
       "status": "committed"

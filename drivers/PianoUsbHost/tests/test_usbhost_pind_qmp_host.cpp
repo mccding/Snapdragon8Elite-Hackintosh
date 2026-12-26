@@ -391,6 +391,39 @@ void testPatchedQmpPinD()
     const BackResult back = backToDevice(m, sw, p);
     CHECK(back.ok && m.regs[kDwc3 + kGusb3PipeCtl] == sw.found.gusb3 && m.regs[kDwc3 + kGusb2PhyCfg] == sw.found.gusb2);
   }
+
+  // qmpPowerDown: powers down USB3 PCS + DP_COM keep-alive, skips DP mode, refuses unclocked glue.
+  {
+    MockHal m;
+    m.regs[kGcc + kGccUsb30Gdsc] = kGdscPwrOn;
+    m.regs[kGcc + kGccUsb30Master] = kCbcrClkEnable;
+    m.regs[kGcc + kGccUsb30Sleep] = kCbcrClkEnable;
+    m.regs[kGcc + kGccCfgNocUsb3Axi] = kCbcrClkEnable;
+    m.regs[kGcc + kGccAggreUsb3Axi] = kCbcrClkEnable;
+    m.regs[kQmp + kDpComPhyMode] = kPhyModeUsb3;
+    m.regs[kQmp + kDpComPowerDown] = 1u;
+    m.regs[kQmp + kPcs + kPcsPowerDown] = 1u;
+    m.regs[kQmp + kPcs + kPcsStart] = 3u;
+    m.regs[kQmp + kPcs + kPcsSwReset] = 0u;
+    const QmpPowerDownResult r = qmpPowerDown(m);
+    CHECK(r.ok && !r.skippedDp && !r.unclocked);
+    CHECK((m.regs[kQmp + kPcs + kPcsSwReset] & 1u) == 1u);
+    CHECK((m.regs[kQmp + kPcs + kPcsStart] & 3u) == 0u);
+    CHECK((m.regs[kQmp + kPcs + kPcsPowerDown] & 1u) == 0u);
+    CHECK((m.regs[kQmp + kDpComPowerDown] & 1u) == 0u);
+
+    // DP Alt-Mode active: must skip without writing QMP power-down registers.
+    m.regs[kQmp + kDpComPhyMode] = kPhyModeUsb3 | kPhyModeDp;
+    m.regs[kQmp + kDpComPowerDown] = 1u;
+    const QmpPowerDownResult dp = qmpPowerDown(m);
+    CHECK(dp.ok && dp.skippedDp && dp.stores == 0);
+    CHECK((m.regs[kQmp + kDpComPowerDown] & 1u) == 1u);
+
+    // Unclocked glue: must refuse without MMIO writes.
+    m.regs[kGcc + kGccUsb30Gdsc] = 0u;
+    const QmpPowerDownResult unclk = qmpPowerDown(m);
+    CHECK(!unclk.ok && unclk.unclocked && unclk.stores == 0);
+  }
 }
 #endif
 

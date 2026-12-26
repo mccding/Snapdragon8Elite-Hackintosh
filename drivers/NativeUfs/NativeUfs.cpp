@@ -1403,6 +1403,7 @@ static bool hostRecoverOwner (void)
 static constexpr unsigned kDeliveryWorkers = 8;
 static thread_call_t gDeliveryCalls[kDeliveryWorkers] = {};
 static thread_call_t gTimeoutCall = nullptr, gRecoverCall = nullptr;
+static thread_t gTimeoutThread = nullptr;
 static thread_call_t gRequeueCalls[kSlots] = {};
 static IOSimpleLock *gIrqLock = nullptr;
 static IOLock *gTimeoutLock = nullptr;
@@ -1474,7 +1475,14 @@ struct XnuUfsAsyncPort {
       thread_call_enter (gDeliveryCalls[(base + i) % kDeliveryWorkers]);
   }
   void armTimeout (uint64_t deadline) { thread_call_enter_delayed (gTimeoutCall, deadline); }
-  void cancelTimeout () { thread_call_cancel_wait (gTimeoutCall); }
+  void cancelTimeout ()
+  {
+    // checkTimeouts cancels its own watchdog on expiry. Only other threads can wait for it to return.
+    if (__atomic_load_n (&gTimeoutThread, __ATOMIC_ACQUIRE) == current_thread ())
+      thread_call_cancel (gTimeoutCall);
+    else
+      thread_call_cancel_wait (gTimeoutCall);
+  }
   void lockTimeout () { IOLockLock (gTimeoutLock); }
   void unlockTimeout () { IOLockUnlock (gTimeoutLock); }
   void scheduleRecovery () { if (gRecoverCall) thread_call_enter (gRecoverCall); }
@@ -1552,7 +1560,9 @@ static void hostDeliveryWorker (void *param, void *ref)
 static void hostTimeoutRun (void *param, void *ref)
 {
   (void) param; (void) ref;
+  __atomic_store_n (&gTimeoutThread, current_thread (), __ATOMIC_RELEASE);
   gAsyncEngine.checkTimeouts (mach_absolute_time ());
+  __atomic_store_n (&gTimeoutThread, static_cast<thread_t> (nullptr), __ATOMIC_RELEASE);
 }
 
 // The store windows' async context: one per slot (the engine keeps a slot's command singular), the callback's

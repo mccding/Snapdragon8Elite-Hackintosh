@@ -23,6 +23,9 @@ void piano_adsp_slow_callback(const char *who, uint32_t ms);
 void piano_adsp_wake(void);
 /* Milliseconds since boot (mach_absolute_time). */
 uint64_t piano_adsp_now_ms(void);
+/* System sleep coordination (kOff / kOn): parks GLINK/SMP2P polling and ensures lcx/lmx proxy votes are off. */
+int piano_adsp_sleep_enter(uint32_t timeout_ms);
+void piano_adsp_sleep_exit(void);
 
 /* What the boot stages left, read only: the windows are mapped and read, nothing is written (piano-power=1, and the first step of 2). */
 typedef struct {

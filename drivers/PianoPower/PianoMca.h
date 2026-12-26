@@ -87,6 +87,7 @@ extern "C" {
 #define PIANO_MCA_REAL_TYPE 0x2000cu      /* the charger type the firmware detected (PIANO_MCA_TYPE_*) */
 #define PIANO_MCA_VERIFY 0x21002u         /* non-zero while a charger authentication runs */
 #define PIANO_MCA_LPD_STATUS 0x2000au /* read-only u32: zero dry, nonzero wet */
+#define PIANO_MCA_PD_VERIFIED 0x21010u   /* firmware latch readback only in the normal polling cycle */
 #define PIANO_MCA_PDOS 0x21011u           /* up to 7 x {min mV, max mV, max mA} */
 #define PIANO_MCA_QC_PULSE 0x201du       /* QC3 pulse: 0x20 up, 0x10 down (the charge-pump session only) */
 #define PIANO_MCA_PPS 0x21017u            /* ask a PPS source for an APDO voltage: (mV / 20) << 16 | mA / 50 (external policy, hv 2) */
@@ -114,7 +115,7 @@ enum {
 enum {
     McaBusVoltage, McaBusCurrent, McaType, McaIcl, McaTbat, McaChargeEnable, McaStatus, McaPackVoltage, McaPackCurrent,
     McaInputSuspend, McaAiclEnable, McaAiclStatus, McaOtgBoost, McaOtgGate, McaTypecMode, McaSnkSrc, McaUsbType, McaTermVolt,
-    McaCpState, McaOtgCfg, McaCidCfg, McaOtgPlugin, McaCcToggle, McaDataRole, McaPdState, McaVerify, McaPdos, McaLpd, McaFields
+    McaCpState, McaOtgCfg, McaCidCfg, McaOtgPlugin, McaCcToggle, McaDataRole, McaPdState, McaVerify, McaPdos, McaLpd, McaPdVerified, McaFields
 };
 
 /* receive results */
@@ -123,6 +124,13 @@ enum {
  * what it was. */
 enum {McaIgnored = 0, McaAnswer = 1, McaCycleDone = 2, McaNotified = 3, McaWritten = 4, McaPanNotified = 5, McaPanDone = 6,
       McaUcsiDone = 7, McaUcsiNotified = 8, McaLateWritten = 9, McaAuxDone = 10, McaScanDone = 11};
+/* Only a matched completion releases the owner's shared MCA deadline. A late
+ * write or port notification must not cancel a different outstanding request. */
+static inline int piano_mca_completes_request(int result)
+{
+    return result == McaAnswer || result == McaCycleDone || result == McaWritten ||
+           result == McaAuxDone || result == McaScanDone;
+}
 /* events for the owner's log (piano_mca_take_events) */
 enum {
     McaEvAttach = 1u << 0, McaEvDetach = 1u << 1, McaEvWrite = 1u << 2, McaEvHvOn = 1u << 3, McaEvHvBlocked = 1u << 4,
@@ -134,6 +142,9 @@ enum {McaHvOff = 0, McaHvAsked = 1, McaHvOn = 2, McaHvBlocked = 3};
 typedef struct {
     int32_t value[McaFields];
     uint32_t valid;                  /* bit per field */
+    /* Diagnostics only. Never use an unclamped current or tail data to set a budget. */
+    uint32_t pdo_raw_ma[7];
+    uint8_t pdo_tail_nonzero;
     uint32_t pdo[7][3];              /* min mV, max mV, max mA; slot n - 1 is the source's object n (an empty slot is all zero) */
     uint8_t pdos;                    /* the last object's position (value[McaPdos] bits 8-14: slots left empty as unusable) */
     /* the cycle */
@@ -161,7 +172,7 @@ typedef struct {
     uint8_t icl_tries, fcc_tries, enable_tries;
     /* external, charge/pd1: fcc_fast admits the charge current up to 3500 mA (piano-power-hv-caps: the stock 9 V rows), fv_hot the
      * float voltage 0x2007 = 4400 or 4060 mV (piano-power-fv-hot: the warm row); both 0 by default */
-    uint8_t fcc_fast, fv_hot, late_pending, hv_fault_latched;
+    uint8_t fcc_fast, fv_hot, fv_full, late_pending, hv_fault_latched;
     uint32_t icl_want, fcc_want;     /* what the last cycle wanted (tries restart when it changes) */
     uint32_t icl_set, fcc_set;       /* what the firmware took since its start (0: nothing yet) */
     int32_t ext_tbat_c;              /* the gauges' temperature, from the owner */
@@ -209,8 +220,10 @@ void piano_mca_clamp_pdos(PianoMca *m, int on);
  * (fv_hot); both refused otherwise, as before. */
 #define PIANO_MCA_FCC_FAST 3500u
 #define PIANO_MCA_FV_DEFAULT 4400u
+#define PIANO_MCA_FV_FULL 4480u
 #define PIANO_MCA_FV_HOT 4060u
 void piano_mca_allow_fast(PianoMca *m, int fcc_fast, int fv_hot);
+void piano_mca_allow_fv_full(PianoMca *m, int allow);
 /* A message from the channel (any of the three owners); returns a Mca* result. */
 int piano_mca_receive(PianoMca *m, const uint8_t *data, uint32_t length);
 /* The owner's timer gave up on the request (or the port request) in flight. */

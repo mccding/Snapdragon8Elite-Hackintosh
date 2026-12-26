@@ -4,6 +4,7 @@
 // cycle) and the MiPPS engine (ChargeMipps.c) driven end to end through it against a firmware + adapter model. TEST keys only.
 #include "ChargeMipps.h"
 #include "PianoMca.h"
+#include "PianoMcaScan_v2.h"
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -76,8 +77,34 @@ static void test_channel()
     CHECK(piano_mca_next(&m, out) != PIANO_MCA_REQUEST_BYTES || rd(out + 12) != 0x21012, "withdrawn when disallowed");
 }
 
+static void test_request_lifetime()
+{
+    for (int r : {McaAnswer, McaCycleDone, McaWritten, McaAuxDone, McaScanDone})
+        CHECK(piano_mca_completes_request(r), "completion %d releases request deadline", r);
+    for (int r : {McaIgnored, McaNotified, McaPanNotified, McaPanDone, McaUcsiDone, McaUcsiNotified, McaLateWritten})
+        CHECK(!piano_mca_completes_request(r), "unrelated event %d preserves deadline", r);
+    for (bool dispatched : {false, true}) {
+        PianoMca m{}; PianoMcaAux a{}; uint8_t req[PIANO_MCA_REQUEST_BYTES]{}, flag[4] = {1};
+        piano_mca_init(&m, 1, 1);
+        piano_mca_allow_mipps(&m, &a);
+        CHECK(!piano_mca_aux_request(&m, 1, 0x21002, flag, 4), "queued before service restart");
+        if (dispatched) CHECK(piano_mca_next(&m, req) != 0, "in flight before service restart");
+        auto stale = answer(req, 0, nullptr, 0);
+        piano_mca_link(&m, 0);
+        piano_mca_link(&m, 1);
+        int32_t rc = 0; uint32_t len = 99;
+        CHECK(!a.wanted && !a.in_flight && piano_mca_aux_take(&m, &rc, nullptr, &len) && rc && !len,
+              "relink retires stale command");
+        CHECK(!piano_mca_aux_take(&m, &rc, nullptr, &len), "cancel delivered only once");
+        CHECK(piano_mca_next(&m, req) && rd(req + 8) == PIANO_MCA_OP_READ, "no replay of stale write");
+        if (dispatched) CHECK(piano_mca_receive(&m, stale.data(), (uint32_t)stale.size()) == McaIgnored && m.in_flight,
+                              "previous link answer cannot complete the new read");
+    }
+}
+
 // the firmware + adapter model at the MCA level (a subset of mipps_host.cpp's)
 struct Fw {
+    bool os4 = false;
     uint8_t key[32], seed[16];
     uint32_t real_id = 0x2468, pending = 0, uvdm = 0, verify = 0, pdv = 0; uint64_t at = 0;
     uint8_t ans[16] = {}; bool sent8 = false;
@@ -85,6 +112,11 @@ struct Fw {
     {
         const uint32_t op = rd(req + 8), prop = rd(req + 12);
         uint8_t pl[16] = {};
+        // On the observed OS4 layout, reading the OS3 response slot returns the
+        // first fixed PDO voltage (5000), never a VDM completion code.
+        if (os4 && op == PIANO_MCA_OP_READ && prop == 0x21012) {
+            wr(pl,5000); return answer(req,0,pl,4);
+        }
         if (op == PIANO_MCA_OP_WRITE) {
             if (prop >= 0x21003 && prop <= 0x2100a) {
                 const uint32_t cmd = prop - 0x21003 + 1;
@@ -98,10 +130,10 @@ struct Fw {
                 }
                 pending = cmd; at = now + 20;
             } else if (prop == 0x21002) verify = rd(req + 20);
-            else if (prop == 0x21010) pdv = rd(req + 20);
+            else if (prop == (os4 ? 0x21011u : 0x21010u)) pdv = rd(req + 20);
             return answer(req, 0, nullptr, 0);
         }
-        switch (prop) {
+        switch (os4 && prop >= 0x2100c ? prop - 1 : prop) {
         case 0x20002: wr(pl, 9000000); break;
         case 0x21012: if (pending && now >= at) { uvdm = pending; pending = 0; } wr(pl, uvdm); break;
         case 0x21003: wr(pl, 0x10003); break;
@@ -113,16 +145,17 @@ struct Fw {
     }
 };
 
-static void test_end_to_end()
+static void test_end_to_end(bool os4)
 {
     PianoMippsKeys keys{}; keys.count = 1;
     for (int i = 0; i < 16; i++) keys.k[0].seed[i] = (uint8_t)(i * 5 + 1);
     for (int i = 0; i < 32; i++) keys.k[0].key[i] = (uint8_t)(0x99 ^ (i * 3));
-    Fw fw; std::memcpy(fw.key, keys.k[0].key, 32); std::memcpy(fw.seed, keys.k[0].seed, 16);
+    Fw fw; fw.os4 = os4; std::memcpy(fw.key, keys.k[0].key, 32); std::memcpy(fw.seed, keys.k[0].seed, 16);
     PianoMca mca; piano_mca_init(&mca, 1, 1); PianoMcaAux aux; piano_mca_allow_mipps(&mca, &aux);
+    piano_mca_set_abi(&mca, os4 ? PIANO_MCA_ABI_OS4 : PIANO_MCA_ABI_OS3, 0);
     PianoMipps e{}; uint8_t ch[16]; for (int i = 0; i < 16; i++) ch[i] = (uint8_t)(0x40 + i);
     piano_mipps_start(&e, &keys, 0, ch, 0);
-    uint64_t now = 0; int guard = 0;
+    uint64_t now = 0, request_due = 0; int guard = 0;
     while (e.state != PIANO_MIPPS_DONE && now < 60000 && guard++ < 200000) {
         PianoMippsRequest q; piano_mipps_next(&e, now, 1, 1, &q);
         if (q.kind == PIANO_MIPPS_REQ_NONE) { now = q.wait_until_ms > now ? q.wait_until_ms : now + 1; continue; }
@@ -131,14 +164,22 @@ static void test_end_to_end()
         }
         uint8_t out[PIANO_MCA_REQUEST_BYTES];
         CHECK(piano_mca_next(&mca, out) == PIANO_MCA_REQUEST_BYTES, "sent");
+        const uint32_t shift = os4 && (q.prop == 0x2100e || q.prop == 0x21010 || q.prop == 0x21012);
+        CHECK(rd(out+12) == q.prop + shift && aux.property == q.prop, "unexpected MiPPS property");
+        // Model the worker's 10 ms send pass and shared 1 s transport timer.
+        now += PIANO_MIPPS_POLL_MS;
+        if (now < request_due) now = request_due;
+        request_due = now + 1000;
         auto a = fw.handle(out, now);
         now += 2;
-        piano_mca_receive(&mca, a.data(), (uint32_t)a.size());
+        const int result = piano_mca_receive(&mca, a.data(), (uint32_t)a.size());
+        if (piano_mca_completes_request(result)) request_due = 0;
         int32_t rc; uint8_t data[16]; uint32_t len;
         CHECK(piano_mca_aux_take(&mca, &rc, data, &len) == 1, "answer taken");
         piano_mipps_reply(&e, now, rc, data, len);
     }
     CHECK(e.state == PIANO_MIPPS_DONE && e.verified && e.adapter_id == 0x2468 && e.cleared, "end to end: verified %u id %x err %d", e.verified, e.adapter_id, e.error);
+    CHECK(now < 1500 && !request_due, "prompt replies must not incur transport timeouts: %llu ms", (unsigned long long)now);
     CHECK(fw.verify == 0 && fw.pdv == 1 && !fw.sent8, "firmware state after: verify %u pdv %u", fw.verify, fw.pdv);
     CHECK(piano_mipps_budget_ma(&e) == 6000, "budget 6 A");
     std::printf("end to end: %llu ms of firmware time, %u aux requests\n", (unsigned long long)now, aux.sent);
@@ -148,7 +189,19 @@ int main()
 {
     test_allowlist();
     test_channel();
-    test_end_to_end();
+    test_request_lifetime();
+    test_end_to_end(false);
+    test_end_to_end(true);
+    for (int abi : {PIANO_MCA_ABI_UNKNOWN, PIANO_MCA_ABI_PENDING_SETTLE, PIANO_MCA_ABI_OS4_NOPDO}) {
+        PianoMca m{}; PianoMcaAux a{}; uint8_t buf[PIANO_MCA_REQUEST_BYTES]{}, v[4]={1};
+        piano_mca_init(&m,1,1); piano_mca_allow_mipps(&m,&a);
+        piano_mca_set_abi(&m,PIANO_MCA_ABI_OS4,0);
+        CHECK(!piano_mca_aux_request(&m,1,0x21010,v,4),"queue before ABI change");
+        piano_mca_set_abi(&m,abi,0);
+        CHECK(!piano_mca_next(&m,buf) && a.done && a.result && !a.in_flight,"no unclassified write");
+        CHECK(!piano_mca_aux_request(&m,1,0x21002,v,4) && piano_mca_next(&m,buf) && rd(buf+12)==0x21002,
+              "unshifted verify cleanup remains available");
+    }
     std::printf("mipps_mca_host: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

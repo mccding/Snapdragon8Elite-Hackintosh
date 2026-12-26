@@ -1589,6 +1589,7 @@ static void testKick()
 struct StrictSim : Sim {
   bool contractValid = true, sourceValid = true, contractFollows = true, contractObserving = false;
   bool notifyPending = false, refuseFixed5 = false;
+  int fixed9Error = 0, fixed9Attempts = 0, fixed5Attempts = 0;
   uint64_t notifyMs = 0;
   bool iclReadable = true, busReadable = true;
   uint32_t contractGen = 1, contractLink = 1, contractMv = 5000, contractMa = 3000;
@@ -1634,6 +1635,12 @@ struct StrictSim : Sim {
         CHECK((in.valid & PIANO_CHG_IN_ICL) && uint32_t(in.icl_ma) <= st.transition_ma);
         CHECK(!(st.pending & ((1u << PIANO_CHG_S_ICL) | (1u << PIANO_CHG_S_FCC))));
       }
+      if (w.property == PIANO_CHG_PD_FIXED && w.value == 9000 && fixed9Error) {
+        ++fixed9Attempts;
+        piano_charge_ack(&st, w.property, w.value, fixed9Error);
+        continue;
+      }
+      if (w.property == PIANO_CHG_PD_FIXED && w.value == 5000) ++fixed5Attempts;
       if (refuseFixed5 && w.property == PIANO_CHG_PD_FIXED && w.value == 5000) {
         piano_charge_ack(&st,w.property,w.value,1); continue;
       }
@@ -1838,6 +1845,75 @@ static void testBootRampRetry()
 
 static void testContractSession()
 {
+  // A fixed source rejects both commands. Only unequivocal refusals can leave the barrier.
+  for (int first : {512, -60, -1}) {
+    StrictSim s;
+    s.refuseFixed5 = true;
+    s.fixed9Error = first;
+    for (int i = 0; i < 70; ++i) {
+      s.step(1000);
+      if (s.fixed9Attempts) s.fixed9Error = 512;
+      if (s.st.hv == PIANO_CHG_HV_ASKED) CHECK(s.icl <= 500 && s.fcc <= 500);
+    }
+    CHECK(s.fixed9Attempts == 3 && s.busMv == 5000);
+    if (first == 512) {
+      CHECK(!s.fixed5Attempts && !s.st.contract_transition && s.icl == 1500);
+      CHECK(s.st.hv == PIANO_CHG_HV_BLOCKED && !s.st.volt_set_prop);
+      s.soc = 85; s.step(); CHECK(!s.enable);
+    } else {
+      CHECK(s.fixed5Attempts && s.st.contract_transition && s.icl <= 500);
+    }
+  }
+  // A replug can leave a generation recheck before the 9 V barrier. The UCSI
+  // status GET can then straddle the 15 s deadline, with a delayed ICL ACK.
+  for (int gap = 0; gap < 3; ++gap) {
+    StrictSim s; s.fixed9Error = 512; s.refuseFixed5 = true;
+    s.cfg.hv = 2; s.cfg.hv_order = 1; s.cfg.limit = 0; s.soc = 91;
+    s.pd({{5000,5000,3000},{9000,9000,3000}});
+    s.step(); ++s.contractGen;
+    for (int i = 0; i < 40 && s.fixed9Attempts < 3; ++i) {
+      if (!s.fixed9Attempts) s.st.contract_recheck = 1;
+      s.step(500);
+    }
+    CHECK(s.fixed9Attempts == 3);
+    s.contractValid = s.sourceValid = false; s.notifyPending = s.contractObserving = true;
+    s.contractObserving = gap != 1;
+    s.notifyMs = s.st.hv_asked_ms + 14900;
+    s.step(s.st.hv_asked_ms + 15010 - s.now);
+    CHECK(s.icl <= 100 && s.fcc <= 500);
+    if (gap == 2) {
+      s.step(6000); CHECK(s.st.contract_transition && s.icl <= 100);
+      continue;
+    }
+    s.contractValid = s.sourceValid = true; s.notifyPending = s.contractObserving = false;
+    s.iclReadable = gap == 0; s.step(50);
+    if (!s.iclReadable) CHECK(s.icl <= 500);
+    s.iclReadable = true; s.run(8);
+    CHECK(!s.fixed5Attempts && !s.st.contract_transition && s.icl >= 1500);
+  }
+  // A stale contract, late ACK, missing readback or out-of-window bus forbids cancellation.
+  for (int fault = 0; fault < 5; ++fault) {
+    StrictSim s; s.refuseFixed5 = true; s.fixed9Error = 512;
+    for (int i = 0; i < 40 && s.fixed9Attempts < 3; ++i) s.step(1000);
+    CHECK(s.fixed9Attempts == 3);
+    if (fault == 0) s.busMv = 5700;
+    if (fault == 1) s.iclReadable = false;
+    if (fault == 2) piano_charge_ack(&s.st, PIANO_CHG_PD_FIXED, 9000, 0);
+    if (fault == 3) s.contractValid = false;
+    if (fault == 4) ++s.contractGen;
+    for (int i = 0; i < 25; ++i) s.step(1000);
+    CHECK(s.st.contract_transition && s.icl <= 500 && s.fcc <= 500);
+  }
+  // A changed 5 V contract must not permanently disable short notification holds.
+  {
+    StrictSim s; s.cfg.hv = 0; s.run();
+    ++s.contractGen; s.contractMa = 1600; s.run(3);
+    CHECK(s.icl == 1500);
+    s.notifyPending = true; s.notifyMs = s.now; s.contractValid = false;
+    s.sourceValid = false; s.contractGen = 0; s.step(100);
+    CHECK(s.notifyHeld() && s.icl == 1500);
+    s.step(6000); CHECK(!s.notifyHeld() && s.icl <= 100);
+  }
   // An idle UCSI notification may be a delayedACK rather than a connector change. Inspect CCI behind100mA, without renewing a storm.
   {
     StrictSim s; s.run(); CHECK(s.st.hv == PIANO_CHG_HV_ON);
@@ -2446,6 +2522,53 @@ static void testT14NotifyCycle()
     b.steady = 3000; b.counting = true;
     for (unsigned i = 0; i < 6; ++i) b.cycle();
     CHECK(b.lowRequests == 0 && b.iclWrites == 0 && b.s.icl == 3000);
+  }
+  {   // PPS 9 V steady-state keepalive in flight (PIANO_CHG_S_VOLT pending for identical PPS word) + UCSI notification:
+      // must hold ICL/FCC rather than dropping to 100/500 mA, while a real voltage change still breaks the hold.
+    NotifyBench b; daily(b.s);
+    b.s.cfg.hv = 2; b.s.type = 11; b.s.pps9 = 2500;
+    b.s.boardValid = PIANO_CHG_IN_CONN1 | PIANO_CHG_IN_CONN2 | PIANO_CHG_IN_CHGR;
+    b.s.chgrDc = 400;
+    for (unsigned i = 0; i < 40 && !(b.s.st.hv == PIANO_CHG_HV_ON && b.s.st.hv_pps && b.s.icl == 2500); ++i) b.s.step(1000);
+    CHECK(b.s.st.hv == PIANO_CHG_HV_ON && b.s.st.hv_pps && b.s.icl == 2500 && b.s.fcc == 3500);
+    // Simulate a same-voltage PPS keepalive write in flight when a periodic UCSI notification arrives.
+    b.s.st.pending |= (1u << PIANO_CHG_S_VOLT);
+    b.s.st.pending_ms[PIANO_CHG_S_VOLT] = b.s.now;
+    b.step(200, true);
+    CHECK(b.s.notifyHeld() && b.s.plan.icl_ma == 2500 && b.s.plan.fcc_ma == 3500 && b.s.icl == 2500 && b.s.plan.writes == 0);
+    // A real voltage change (different target word) must NOT hold across notify_pending.
+    b.s.st.volt_want_value = piano_charge_pps_word(9000, 1600);
+    b.step(200, true);
+    CHECK(!b.s.notifyHeld() && b.s.plan.icl_ma <= 100);
+  }
+  {   // Opt-in thermal_high=1 (piano-power-thermal-high=1): raises battery derating to 55 C JEITA limit and 67 W normal CP curve.
+    StrictSim s; daily(s); s.cfg.hv = 2; s.type = 11; s.pps9 = 2500;
+    s.boardValid = PIANO_CHG_IN_CONN1 | PIANO_CHG_IN_CONN2 | PIANO_CHG_IN_CHGR; s.chgrDc = 400;
+    s.cfg.thermal_high = 1;
+    s.run(40);
+    CHECK(s.busMv == 9000 && s.st.hv == PIANO_CHG_HV_ON && s.icl == 2500 && s.fcc == 3500);
+    s.temp(50); s.run(8);
+    CHECK(s.busMv == 9000 && s.st.hv == PIANO_CHG_HV_ON && s.icl == 2500 && s.fcc == 3500 && s.enable == 1);
+    s.temp(55); s.run(8);
+    CHECK(s.busMv == 5000 && s.enable == 0);   // 55 C JEITA hard stop still holds
+    PianoChargeCpState cpSt{};
+    PianoChargeCpInput cp = cpIn(3800, 30, 52, 50);
+    cp.thermal_high = 1;
+    CHECK(piano_charge_cp_ibat_ma(&cp, &cpSt) == 12000);
+    cp.t_warm_c = 53; CHECK(piano_charge_cp_ibat_ma(&cp, &cpSt) == 0);
+    cp.running = 1; cp.t_warm_c = 54; CHECK(piano_charge_cp_ibat_ma(&cp, &cpSt) == 12000);
+    cp.t_warm_c = 55; CHECK(piano_charge_cp_ibat_ma(&cp, &cpSt) == 0);
+  }
+  {   // Opt-in bypass_hv=1 (piano-power-bypass-hv=1): 80% health hold keeps 9 V PD/PPS active while charging stays off.
+    StrictSim s; daily(s); s.cfg.hv = 2; s.type = 11; s.pps9 = 2500;
+    s.boardValid = PIANO_CHG_IN_CONN1 | PIANO_CHG_IN_CONN2 | PIANO_CHG_IN_CHGR; s.chgrDc = 400;
+    s.cfg.limit = 1; s.cfg.stop_pct = 80; s.cfg.resume_pct = 75; s.cfg.bypass_hv = 1;
+    s.run(40);
+    CHECK(s.busMv == 9000 && s.st.hv == PIANO_CHG_HV_ON && s.icl == 2500);
+    s.soc = 80; s.run(20);
+    CHECK(s.busMv == 9000 && s.st.hold && s.enable == 0 && s.icl == 2500);
+    s.soc = 75; s.run(20);
+    CHECK(!s.st.hold && s.enable == 1 && s.busMv == 9000 && s.icl == 2500);
   }
 }
 

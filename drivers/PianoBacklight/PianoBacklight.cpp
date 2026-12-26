@@ -1150,9 +1150,12 @@ IOReturn PianoBacklight::setPowerState(unsigned long state, IOService *)
     dark = gDarkForSleep;
   }
   IOLockUnlock(gLock);
-  if (state == pianopower::kOff && (!taken || !dark))
-    note("system sleep: %s", !taken ? "the thread did not answer within 800 ms (the backlight may stay lit while suspended)"
-                                    : "an IC did not take BL_EN off (the backlight may stay lit while suspended)");
+  if (state == pianopower::kOff && (!taken || !dark)) {
+    const char *why = !taken ? "backlight off timed out (800 ms)" : "BL_EN did not clear";
+    note("system sleep: %s", !taken ? "the thread did not answer within 800 ms (cancelling sleep)"
+                                    : "an IC did not take BL_EN off (cancelling sleep)");
+    (void)pianopower::cancelSystemSleep("PianoBacklight", why);
+  }
   return pianopower::kAckNow;
 }
 
