@@ -2665,6 +2665,183 @@ int main() {
             }
         }
     }
+    // GMEM IB2 stencil-only pass: IB2 records draws before IB1 emits gmem_pass_begin,
+    // so nmv2_pm4_configure_pass_stream_flags must set NMV2_STREAM_FLAG_STENCIL_ONLY_PASS
+    // up front and emit NMV2_LATE_Z (1) on stencil-enabled draws with a fragment shader
+    // (while keeping NMV2_EARLY_Z (0) when draw->fs == NULL / FS bypass).
+    {
+        for (int with_fs : {1, 0}) {
+            BatchBuilder bb;
+            const uint32_t w = 256u, h = 256u;
+            const uint32_t c_stride = w * 4u;
+            const uint64_t c_size = static_cast<uint64_t>(c_stride) * h;
+            bb.add_resource(0x10000000ULL, c_size, NM_FMT_BGRA8_UNORM, w, h, c_stride);
+
+            NmRenderPassBeginPayload rp{};
+            rp.color_count = 1u;
+            rp.has_depth_stencil = 1u;
+            rp.render_width = w;
+            rp.render_height = h;
+            rp.sample_count = 1u;
+            rp.render_mode = NM_RENDER_MODE_GMEM;
+            rp.colors[0].va = 0x10000000ULL;
+            rp.colors[0].size_bytes = c_size;
+            rp.colors[0].width = w;
+            rp.colors[0].height = h;
+            rp.colors[0].stride_bytes = c_stride;
+            rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+            rp.colors[0].layout = NM_LAYOUT_TILED_6_3;
+            rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+            rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+            rp.colors[0].sample_count = 1u;
+            rp.depth_stencil.va = 0ULL;
+            rp.depth_stencil.size_bytes = static_cast<uint64_t>(w) * h;
+            rp.depth_stencil.width = w;
+            rp.depth_stencil.height = h;
+            rp.depth_stencil.stride_bytes = w;
+            rp.depth_stencil.pixel_format = NM_FMT_STENCIL8;
+            rp.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
+            rp.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+            rp.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
+            rp.depth_stencil.sample_count = 1u;
+            rp.depth_stencil.flags = NM_ATT_FLAG_MEMORYLESS;
+            const uint32_t rp_off = append_payload(bb.payload, rp);
+            bb.add_cmd(NM_CMD_BEGIN_PASS, rp_off, static_cast<uint32_t>(sizeof(rp)));
+
+            NmDepthStencilPayload ds{};
+            ds.stencil_enable = 1u;
+            ds.stencil_front_word = (1u << 16u) | 7u;
+            ds.stencil_back_word = (1u << 16u) | 7u;
+            ds.stencil_read_write_mask = 0xFFFFFFFFu;
+            ds.stencil_ref = 0x0101u;
+            const uint32_t ds_off = append_payload(bb.payload, ds);
+            bb.add_cmd(NM_CMD_SET_DEPTH_STENCIL_STATE, ds_off, static_cast<uint32_t>(sizeof(ds)));
+
+            NmRenderPipelinePayload pl{};
+            pl.vs_va = 0x100000ULL;
+            pl.fs_va = with_fs ? 0x200000ULL : 0ULL;
+            pl.vs_instrlen = 1u;
+            pl.fs_instrlen = with_fs ? 1u : 0u;
+            pl.vs_full_regs = 16u;
+            pl.fs_full_regs = with_fs ? 16u : 0u;
+            pl.vs_out_count = 1u;
+            pl.color_write_mask = 0xFu;
+            pl.mrt0_format = NM_FMT_BGRA8_UNORM;
+            pl.ps_output_regid = 0u;
+            pl.sample_count = 1u;
+            const uint32_t pl_off = append_payload(bb.payload, pl);
+            bb.add_cmd(NM_CMD_BIND_RENDER_PIPELINE, pl_off, static_cast<uint32_t>(sizeof(pl)));
+            // Emit enough draws to guarantee GMEM pass selection + IB2 recording.
+            for (uint32_t d = 0u; d < 8u; ++d) {
+                bb.add_cmd(NM_CMD_DRAW_PRIMITIVES, 0u, 0u, NM_PRIM_TRIANGLE_LIST, (uint64_t)3ULL << 32u, 1ULL);
+            }
+            bb.add_cmd(NM_CMD_END_PASS, 0u, 0u);
+
+            auto bytes = bb.finalize();
+            NmPm4SegmentedResult res{};
+            const NmEmitStatus rc = nm_pm4_a830_emit_batch_inprocess(bytes.data(), bytes.size(), 0u, nullptr, &res);
+            if (rc != NM_EMIT_OK) {
+                std::printf("FAIL gmem_ib2_stencil_only(fs=%d) rc=%d\n", with_fs, (int)rc);
+                ++failures;
+            } else {
+                const uint32_t want_z = with_fs ? static_cast<uint32_t>(NMV2_LATE_Z) : static_cast<uint32_t>(NMV2_EARLY_Z);
+                uint32_t gv = 0xDEADBEEFu, rv = 0xDEADBEEFu;
+                const int gi = find_type4_pkt(res.words, res.word_count, NMV2_REG_A8XX_GRAS_SU_DEPTH_PLANE_CNTL, 1u, &gv);
+                const int ri = find_type4_pkt(res.words, res.word_count, NMV2_REG_A6XX_RB_DEPTH_PLANE_CNTL, 1u, &rv);
+                if (gi < 0 || ri < 0 || gv != want_z || rv != want_z) {
+                    std::printf("FAIL gmem_ib2_stencil_only(fs=%d) gi=%d gv=%u ri=%d rv=%u want=%u\n",
+                                with_fs, gi, gv, ri, rv, want_z);
+                    ++failures;
+                }
+            }
+            nm_pm4_a830_result_free(&res);
+        }
+    }
+    // DEPTH16_UNORM SYSMEM A2D clear must encode R2D_FLOAT32 + OUTPUT_IFMT_2D_FLOAT
+    // + float32 clear value (0x3f800000 for 1.0f), never R2D_INT16/UINT (which hangs A830 A2D).
+    {
+        BatchBuilder bb;
+        const uint32_t w = 64u, h = 64u;
+        const uint32_t c_stride = w * 4u;
+        const uint64_t c_size = static_cast<uint64_t>(c_stride) * h;
+        const uint32_t d_stride = 128u;
+        const uint64_t d_size = static_cast<uint64_t>(d_stride) * h * 2u;
+        bb.add_resource(0x10000000ULL, c_size, NM_FMT_BGRA8_UNORM, w, h, c_stride);
+        bb.add_resource(0x20000000ULL, d_size, NM_FMT_DEPTH16_UNORM, w, h, d_stride);
+
+        NmRenderPassBeginPayload rp{};
+        rp.color_count = 1u;
+        rp.has_depth_stencil = 1u;
+        rp.render_width = w;
+        rp.render_height = h;
+        rp.sample_count = 1u;
+        rp.render_mode = NM_RENDER_MODE_SYSMEM;
+        rp.colors[0].va = 0x10000000ULL;
+        rp.colors[0].size_bytes = c_size;
+        rp.colors[0].width = w;
+        rp.colors[0].height = h;
+        rp.colors[0].stride_bytes = c_stride;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_LINEAR;
+        rp.colors[0].load_action = NM_LOAD_ACTION_LOAD;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        rp.colors[0].sample_count = 1u;
+        rp.depth_stencil.va = 0x20000000ULL;
+        rp.depth_stencil.size_bytes = d_size;
+        rp.depth_stencil.width = w;
+        rp.depth_stencil.height = h;
+        rp.depth_stencil.stride_bytes = d_stride;
+        rp.depth_stencil.pixel_format = NM_FMT_DEPTH16_UNORM;
+        rp.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
+        rp.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+        rp.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+        rp.depth_stencil.sample_count = 1u;
+        const float dclr = 1.0f;
+        std::memcpy(&rp.depth_stencil.clear_value[0], &dclr, 4u);
+        const uint32_t rp_off = append_payload(bb.payload, rp);
+        bb.add_cmd(NM_CMD_BEGIN_PASS, rp_off, static_cast<uint32_t>(sizeof(rp)));
+
+        NmRenderPipelinePayload pl{};
+        pl.vs_va = 0x100000ULL;
+        pl.fs_va = 0x200000ULL;
+        pl.vs_instrlen = 1u;
+        pl.fs_instrlen = 1u;
+        pl.vs_full_regs = 16u;
+        pl.fs_full_regs = 16u;
+        pl.vs_out_count = 1u;
+        pl.color_write_mask = 0xFu;
+        pl.mrt0_format = NM_FMT_BGRA8_UNORM;
+        pl.ps_output_regid = 0u;
+        pl.sample_count = 1u;
+        const uint32_t pl_off = append_payload(bb.payload, pl);
+        bb.add_cmd(NM_CMD_BIND_RENDER_PIPELINE, pl_off, static_cast<uint32_t>(sizeof(pl)));
+        bb.add_cmd(NM_CMD_DRAW_PRIMITIVES, 0u, 0u, NM_PRIM_TRIANGLE_LIST, (uint64_t)3ULL << 32u, 1ULL);
+        bb.add_cmd(NM_CMD_END_PASS, 0u, 0u);
+
+        auto bytes = bb.finalize();
+        NmPm4SegmentedResult res{};
+        const NmEmitStatus rc = nm_pm4_a830_emit_batch_inprocess(bytes.data(), bytes.size(), 0u, nullptr, &res);
+        if (rc != NM_EMIT_OK) {
+            std::printf("FAIL depth16_unorm_a2d_clear rc=%d\n", (int)rc);
+            ++failures;
+        } else {
+            uint32_t blt = 0u, sp_a2d = 0u, clr_dw[4] = {};
+            const int bi = find_type4_pkt(res.words, res.word_count, NMV2_REG_A6XX_RB_A2D_BLT_CNTL, 1u, &blt);
+            const int si = find_type4_pkt(res.words, res.word_count, NMV2_REG_A7XX_SP_A2D_OUTPUT_INFO, 1u, &sp_a2d);
+            const int ci_clr = find_type4_pkt(res.words, res.word_count, NMV2_REG_A6XX_RB_A2D_CLEAR_COLOR_DW0, 4u, clr_dw);
+            const uint32_t r2d_ifmt = (blt >> 24) & 0x7u;
+            const uint32_t out_type = (sp_a2d >> 1) & 0x3u;
+            if (bi < 0 || si < 0 || ci_clr < 0 ||
+                r2d_ifmt != static_cast<uint32_t>(NMV2_R2D_FLOAT32) ||
+                out_type != static_cast<uint32_t>(NMV2_OUTPUT_IFMT_2D_FLOAT) ||
+                clr_dw[0] != 0x3F800000u) {
+                std::printf("FAIL depth16_unorm_a2d_clear bi=%d si=%d ci=%d ifmt=%u out=%u clr=0x%08x\n",
+                            bi, si, ci_clr, r2d_ifmt, out_type, clr_dw[0]);
+                ++failures;
+            }
+        }
+        nm_pm4_a830_result_free(&res);
+    }
     std::printf("pm4_a830_flex_test: failures=%d\n", failures);
     return failures == 0 ? 0 : 1;
 }

@@ -105,6 +105,11 @@ struct EncParams {
   bool hevc = false;
   bool stage1 = false;
   bool qpValid = false;
+
+  bool configureGeometry(EncGeometry &g) const
+  {
+    return g.configure(width, height, stage1, rateControl == 2 || rateControl == 3, hevc, bitDepth);
+  }
 };
 
 struct EncOutput {
@@ -296,10 +301,15 @@ public:
 
   int start(uint32_t sid, const EncParams &p)
   {
-    if (!sid || !geom.configure(p.width, p.height, p.stage1,
-                                p.rateControl == 2 || p.rateControl == 3, p.hevc, p.bitDepth))
-      return fail(kErrHfi);
-    if (!populateEncLayout(layout, geom)) return fail(kErrNoMemory);
+    if (stats.opened || stats.started || stats.error) return kErrHfi;
+    if (!sid || !p.configureGeometry(geom)) return fail(kErrHfi);
+    // V11 maps individual RAW and BITSTREAM slots before start(). Rebuilding
+    // the layout here would clear their CPU pointers in Layout::add().
+    if (!layout.used) {
+      if (!populateEncLayout(layout, geom)) return fail(kErrNoMemory);
+    } else if (!validateEncLayout(layout, geom)) {
+      return fail(kErrNoMemory);
+    }
     sessionId = sid;
     params = p;
 

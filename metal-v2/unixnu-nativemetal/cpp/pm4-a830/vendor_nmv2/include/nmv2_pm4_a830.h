@@ -396,6 +396,9 @@ nmv2_status_t nmv2_pm4_emit_gmem_pass_end(nmv2_pm4_stream_t *stream,
                                           const nmv2_render_pass_desc_t *desc,
                                           const nmv2_gmem_plan_t *plan);
 
+void nmv2_pm4_configure_pass_stream_flags(nmv2_pm4_stream_t *stream,
+                                          const nmv2_render_pass_desc_t *desc);
+
 nmv2_status_t nmv2_pm4_emit_compute_dispatch(nmv2_pm4_stream_t *stream,
                                              const nmv2_compute_dispatch_desc_t *disp);
 

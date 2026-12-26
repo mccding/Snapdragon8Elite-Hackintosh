@@ -325,6 +325,65 @@ struct MockOwner {
   }
 };
 
+void testMappedEncodeLayout()
+{
+  for (bool hevc : {false, true}) {
+    EncParams p;
+    p.width = 320;
+    p.height = 240;
+    p.hevc = hevc;
+    p.bitDepth = hevc ? 10 : 8;
+    p.rateControl = hevc ? 2 : 0;
+    EncGeometry g;
+    assert(p.configureGeometry(g));
+    assert(g.width == 320 && g.height == 240 && g.hevc == hevc && g.bitDepth == p.bitDepth);
+    assert(g.cq == hevc);
+
+    MockOwner<MockHw<false>> owner;
+    owner.dma.arena = nullptr;
+    Layout layout;
+    assert(populateEncLayout(layout, g));
+    for (unsigned i = 0; i < layout.used; ++i) {
+      Buffer &b = layout.buf[i];
+      if (b.type != Raw && b.type != Bitstream) continue;
+      assert(b.off + b.capacity <= owner.arenaBuf.size());
+      b.cpu = owner.arenaBuf.data() + b.off;
+    }
+    EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
+    assert(enc.start(0x56360001u, p) == 0);
+    for (unsigned i = 0; i < layout.used; ++i) {
+      const Buffer &b = layout.buf[i];
+      if (b.type == Raw || b.type == Bitstream) assert(b.cpu == owner.arenaBuf.data() + b.off);
+    }
+    uint32_t idx = 0, cap = 0;
+    uint8_t *dst = nullptr;
+    assert(enc.acquireInput(idx, dst, cap) == 0 && dst == layout.find(Raw, idx)->cpu);
+    std::memset(dst, 0x5Au, g.raw);
+    assert(enc.submitInput(idx, 1000ULL, false, 0u, -1) == 0);
+    assert(enc.pump() == 0);
+    EncOutput out{};
+    assert(enc.popOutput(out) && out.bytes > 0u && out.index < EncGeometry::kOutputSlots);
+    const Buffer *bs = layout.find(Bitstream, out.index);
+    assert(bs && bs->cpu == owner.arenaBuf.data() + bs->off);
+    assert(enc.releaseOutput(out.index) == 0);
+    // Re-entering start() on an active session must be rejected.
+    assert(enc.start(0x56360002u, p) == kErrHfi);
+    assert(enc.shutdown() == 0);
+
+    // Negative: undersized pre-mapped layout (smaller resolution) must be rejected.
+    EncParams bigger = p;
+    bigger.width = 640;
+    bigger.height = 480;
+    MockOwner<MockHw<false>> badOwner;
+    badOwner.dma.arena = nullptr;
+    Layout smallLayout;
+    assert(populateEncLayout(smallLayout, g));
+    EncSession<MockOwner<MockHw<false>>> badEnc(badOwner, smallLayout);
+    assert(badEnc.start(0x56360003u, bigger) == kErrNoMemory);
+  }
+  std::printf("enc_host: mapped AVC and HEVC encoder layouts PASS\n");
+}
+
 template <class HwT>
 void testScriptedEncodeSession(bool expectInvalidate)
 {
@@ -912,6 +971,7 @@ void testV11DecodeToEncodeDynamicArenaLifecycle()
 int main()
 {
   testGeometryAndArena();
+  testMappedEncodeLayout();
   testScriptedEncodeSession<MockHw<false>>(false);
   testScriptedEncodeSession<MockHwCached>(true);
   testScriptedHevcSession();

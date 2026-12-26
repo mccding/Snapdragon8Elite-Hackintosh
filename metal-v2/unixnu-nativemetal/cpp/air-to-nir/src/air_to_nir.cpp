@@ -2093,6 +2093,9 @@ private:
                     av.ssa = raw;
                 }
                 b_.shader->num_inputs = std::max(b_.shader->num_inputs, loc + 1);
+                // VS inputs have no interpolation. Carry the destination type through
+                // reflection so VFD can scale integer formats into float/half inputs.
+                meta_.input_interp_by_slot[VERT_ATTRIB_GENERIC0 + loc] = fp ? 1u : 0u;
                 if (!arg.arg_name.empty()) {
                     meta_.input_name_by_slot[VERT_ATTRIB_GENERIC0 + loc] = arg.arg_name;
                 }
