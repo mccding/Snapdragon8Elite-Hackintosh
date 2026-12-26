@@ -1,7 +1,8 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From db074279beb69007e0a8381f6fb89128a0a9b6c0 Mon Sep 17 00:00:00 2001
 From: UniXNU-piano <noreply@unixnu-piano.invalid>
-Date: Fri, 25 Dec 2026 23:00:00 +0800
-Subject: [PATCH] k27: SM8750 deep sleep (RPMh DRV-2 batch/sleep TCS, PDC v3.2+ wake IRQs, SoCCP D3, SDAM2 forensics)
+Date: Sat, 26 Dec 2026 20:40:50 +0800
+Subject: [PATCH] k27: SM8750 deep sleep (RPMh DRV-2 batch/sleep TCS, PDC v3.2+
+ wake IRQs, SoCCP D3, SDAM2 forensics)
 
 Adds SM8750 hardware deep-sleep support on top of k27 0061..0082 and k273 0001..0031:
 - Centralized RPMh DRV-2 controller (sm8750_rpmh.h): active/sleep/wake TCS batching,
@@ -12,17 +13,79 @@ Adds SM8750 hardware deep-sleep support on top of k27 0061..0082 and k273 0001..
   GICD_ISPENDR re-pending for non-target peripheral SPIs and 3s EOI-safe power-key wait.
 - Preserves k273/0015 quick-return WFI protection, residency_ticks, and 64-count breaker,
   and keeps k27/0064 single-argument piano_s2idle_cancel_window(bool) C ABI intact.
+- Wires IOPMrootDomain clamshell-sleep cancel tracking (piano_s2idle_cancel_window_ext +
+  piano_s2idle_lid_opened on kIOPMClamshellOpened, open-lid willNotifyPowerChildren, and
+  raw Hall baseline check before WDT/SoCCP/CPU-park) so rapid lid close->reopen never
+  enters s2idle with the cover open.
 - PMIC SDAM2 sleep forensics helpers (piano_sdam_read8/write8/rmw8) built on k27 0081's
   single-map SPMI cache and s_sdam_write_lock, preserving the high nibble reset cause.
 - IPCC/blocker/stuck-CPU diagnostics (sm8750_ipcc.h, sm8750_pm_blockers.h,
   sm8750_stuck_policy.h) and restored piano-sleep-cancel + dual piano-*/sm8750-* aliases.
-
 ---
+ iokit/Kernel/IOPMrootDomain.cpp    |   14 +-
+ osfmk/arm64/machine_routines.c     |  113 +
+ osfmk/arm64/piano_pm.c             | 3296 ++++++++++++++++++++++------
+ osfmk/arm64/piano_pm.h             |   55 +-
+ osfmk/arm64/sm8750_ipcc.h          |   58 +
+ osfmk/arm64/sm8750_pdc.h           |  248 +++
+ osfmk/arm64/sm8750_pm_blockers.h   |  378 ++++
+ osfmk/arm64/sm8750_pm_policy.h     |  224 ++
+ osfmk/arm64/sm8750_rpmh.h          | 2085 ++++++++++++++++++
+ osfmk/arm64/sm8750_s2idle_policy.h |  218 ++
+ osfmk/arm64/sm8750_stuck_policy.h  |   64 +
+ 11 files changed, 6035 insertions(+), 718 deletions(-)
+ create mode 100644 osfmk/arm64/sm8750_ipcc.h
+ create mode 100644 osfmk/arm64/sm8750_pdc.h
+ create mode 100644 osfmk/arm64/sm8750_pm_blockers.h
+ create mode 100644 osfmk/arm64/sm8750_pm_policy.h
+ create mode 100644 osfmk/arm64/sm8750_rpmh.h
+ create mode 100644 osfmk/arm64/sm8750_s2idle_policy.h
+ create mode 100644 osfmk/arm64/sm8750_stuck_policy.h
+
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index 885b969..d4f6835 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -539,6 +539,8 @@ extern "C" void piano_sleep_system_up(void (*request_sleep)(void));
+ /* k27 0064: a driver's cancel of the suspend in progress (piano-sleep-cancel=1) */
+ extern "C" int piano_s2idle_cancel(const char *who, const char *why);
+ extern "C" void piano_s2idle_cancel_window(bool fresh);
++extern "C" void piano_s2idle_cancel_window_ext(bool fresh, bool lid_sleep);
++extern "C" void piano_s2idle_lid_opened(void);
+ 
+ /* piano-sleep-test: the timed sleep request, as a "Sleep Now" from a power controller would be */
+ static void
+@@ -4553,8 +4555,12 @@ IOPMrootDomain::willNotifyPowerChildren( IOPMPowerStateIndex newPowerState )
+ {
+ 	if (SLEEP_STATE == newPowerState) {
+ #if defined(XNU_VM_GUEST) && defined(__arm64__)
+-		/* piano (k27 0064): the drivers go down next; from here until the freeze one of them may cancel this suspend */
+-		piano_s2idle_cancel_window(true);
++		/* piano (k27 0064 / 0083): the drivers go down next; tag clamshell-triggered attempts so a lid reopen vetoes them */
++		const bool lid_sleep = (lastSleepReason == kIOPMSleepReasonClamshell);
++		piano_s2idle_cancel_window_ext(true, lid_sleep);
++		if (lid_sleep && !clamshellClosed) {
++			piano_s2idle_lid_opened();
++		}
+ #endif
+ 		notifierThread = current_thread();
+ 
+@@ -9018,6 +9024,10 @@ IOPMrootDomain::handlePowerNotification( UInt32 msg )
+ 		if (aborting) {
+ 			userActivityCount++;
+ 		}
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++		/* piano (k27 0083): veto an in-flight clamshell suspend if the cover reopens before freeze */
++		piano_s2idle_lid_opened();
++#endif
+ 		DLOG("clamshell tickled %d lastSleepReason %d\n", userActivityCount, lastSleepReason);
+ 	}
+ 
 diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
-index 65c00c8..6555a77 100644
+index 3c29881..0facdcc 100644
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
-@@ -1269,6 +1269,119 @@
+@@ -1268,6 +1268,119 @@ piano_arm_user_restart_reason(uint8_t reason)
  	return 0;
  }
  
@@ -143,7 +206,7 @@ index 65c00c8..6555a77 100644
  piano_get_user_restart_reason(void)
  {
 diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
-index a384a94..62a81ed 100644
+index a384a94..ebe5c2f 100644
 --- a/osfmk/arm64/piano_pm.c
 +++ b/osfmk/arm64/piano_pm.c
 @@ -1,7 +1,7 @@
@@ -3733,7 +3796,14 @@ index a384a94..62a81ed 100644
 -		piano_sleep_reasons[PIANO_WAKE_CANCELLED]++;
 -		printf("piano-sleep: suspend %u cancelled before the park by %s (%s): nothing suspended, a normal wake follows\n", n,
 +	const uint32_t n = ++sm8750_sleep_count;
-+	/* k27 0064: consume any kOff or PreSleep veto. Otherwise leave the window open for the park. */
++	struct sm8750_pm_wake base;
++	sm8750_wake_baseline(&base);
++	/* An open raw Hall baseline can precede the debounced notification; veto a lid-triggered
++	 * attempt before arming WDT, gating SoCCP, or parking secondary CPUs. */
++	if (sm8750_hall != NULL && !(base.src & SM8750_SRC_LID)) {
++		piano_s2idle_lid_opened();
++	}
++	/* k27 0064: consume any kOff, PreSleep, or lid-reopen veto. Otherwise leave the window open for the park. */
 +	char cancel_who[SM8750_CANCEL_WHO], cancel_why[SM8750_CANCEL_WHY];
 +	if (sm8750_cancel_take(false, cancel_who, cancel_why)) {
 +		sm8750_sleep_last_ms = 0;
@@ -3788,13 +3858,6 @@ index a384a94..62a81ed 100644
 +		    reserved ? "reserved (no CPU_SUSPEND: WFI)" : "NOT reserved: cl5 at most", sm8750_llcc_island < 0 ? "not read" :
 +		    sm8750_llcc_island ? "reserved" : "NOT reserved");
 +		sm8750_llcc_live_log("piano-sleep");
-+	}
-+	struct sm8750_pm_wake base;
-+	sm8750_wake_baseline(&base);
-+	/* An open raw Hall baseline can precede the debounced notification.
-+	 * After a closed baseline, the normal lid wake detector stays armed. */
-+	if (sm8750_hall != NULL && !(base.src & SM8750_SRC_LID)) {
-+		piano_s2idle_lid_opened();
 +	}
 +	sm8750_wdt_arm();
 +	printf("sm8750-sleep: suspend %u: CPUs down to %s, wake on%s%s%s%s%s%s, poll %u ms, watchdog %s\n", n,
