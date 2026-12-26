@@ -80,6 +80,7 @@ enum {
     Sm8750RpmhLockOwnerGpu = 0x41383330,    /* 'A830' */
 
     /* votes, ARCHITECTURE 4.3.2-4.3.3 */
+    Sm8750RpmhRetention = 0x10,             /* RPMH_REGULATOR_LEVEL_RETENTION: never an enable level (Linux rpmhpd.c) */
     Sm8750RpmhLowSvs = 0x40,                /* RPMH_REGULATOR_LEVEL_LOW_SVS: cx/mx with pagani-gpu-rails=0 */
     Sm8750RpmhCn0On = 0x60000001,           /* host CN0 (x 0, y enable_mask); GMU CNOC table level 1 */
     Sm8750RpmhCn0Off = 0x40000000,          /* GMU CNOC table level 0 only: never a host vote */
@@ -222,6 +223,8 @@ int Sm8750RpmhResourcesParse(const Sm8750CmdDb *db, Sm8750RpmhResources *out);
 /* First hlvl whose vlvl >= `vlvl` (LOW_SVS 0x40 for pagani-gpu-rails=0; 1 gives the lowest
  * nonzero level); Range when every level is lower. */
 int Sm8750RpmhArcLevel(const Sm8750RpmhArc *arc, uint32_t vlvl, uint32_t *hlvl);
+/* First hlvl whose vlvl is nonzero and not RETENTION (Linux rpmhpd enable level). */
+int Sm8750RpmhArcEnableLevel(const Sm8750RpmhArc *arc, uint32_t *hlvl);
 /* hlvl of the highest vlvl (pagani-gpu-rails=1, the default). */
 int Sm8750RpmhArcTop(const Sm8750RpmhArc *arc, uint32_t *hlvl);
 
@@ -303,6 +306,7 @@ typedef struct Sm8750RpmhHost {
     uint32_t mx_hlvl, cx_hlvl;              /* while Sm8750RpmhHeldRails */
     uint32_t ddr_kbps;                      /* while Sm8750RpmhHeldDdr (0 = keepalive minimum) */
     uint8_t ddr_sh1;                        /* non-zero if last DDR vote included SH1 */
+    uint32_t gx_on, gfx_hlvl, gmxc_hlvl;    /* Sm8750RpmhHostGx votes (gfx.lvl / gmxc.lvl around CX GDSC) */
     uint32_t sent;                          /* TCS transactions attempted */
     uint32_t failures;                      /* attempted host writes that did not complete/read back */
     Sm8750RpmhRequest request;              /* last request sent */
@@ -319,6 +323,8 @@ int Sm8750RpmhHostCn0(Sm8750RpmhHost *host);
  * (pagani-gpu-ddr-floor, = boot level by default, so nothing is sent; 0 = keepalive minimum). */
 int Sm8750RpmhHostDdr(Sm8750RpmhHost *host, uint32_t kbps);
 int Sm8750RpmhHostDdrEx(Sm8750RpmhHost *host, uint32_t kbps, int include_sh1);
+/* GPU CX GDSC supplies (gfx.lvl and gmxc.lvl) at enable levels (on) or 0 (off); matches sm8750.dtsi gxclkctl. */
+int Sm8750RpmhHostGx(Sm8750RpmhHost *host, int on);
 #ifdef ADRENO830_MACOS
 /* UniXNU-piano (A830Idle.h, piano-gpu-idle=2): the idle rails. Each of mx and cx at the first level of its table whose vlvl reaches
  * `vlvl`, but never above the level held (this only lowers: cx first, then mx, waits on both, one TCS, the DRV-2 lock as for every

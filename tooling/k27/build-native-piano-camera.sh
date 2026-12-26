@@ -44,8 +44,8 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoCamera "$P/PianoCamera.cpp" "
 # PianoMmVotesOps/the SPMI Io included.
 python3 "$D/tooling/k27/check-kext-stack.py" "$O/PianoCamera.o" __ZN11PianoCamera6threadEPvi --max 6144 --brief \
   --indirect loaderRd,pmicApid,pmicRead,cmdDbLookup,rscRd,rscWr,rscSleep,mmAddress,mmLevel,mmSend,mmSleep,mmReport,ioRd,ioWr,ioDelay >&2
-KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}
-# PianoA830's lock words (DRV-2, GCC votes) and the shared multimedia votes' words come from that kext (a library in
-# PianoCamera.json, linked before PianoCamera in configs/k27-native-kexts.txt), resolved by the KC link.
-[ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _sm8750_rpmh_drv2_owner \
+KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-${K27_TREE_TOP:-0066}-native.macho}
+# PianoA830's GCC lock and shared multimedia votes come from PianoA830 (a library in PianoCamera.json); _sm8750_rpmh_* are
+# validated directly against the k27/0083 kernel.
+[ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" \
   --library-prefix _sm8750_gcc_vote_owner --library-prefix _piano_mm_votes --library-prefix _piano_spmi_words | cut -c1-160 >&2

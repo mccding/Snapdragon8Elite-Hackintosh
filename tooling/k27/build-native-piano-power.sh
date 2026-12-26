@@ -131,6 +131,6 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoPower "$P/PianoPower.cpp" "$P
 . "$D/tooling/k27/k27-tree.sh"
 KERNEL=${K27_KERNEL:-$PIANO_K27_TREE/out/k27/kernel-k27-${K27_TREE_TOP:-0066}-native.macho}
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$D/out/native-kexts/PianoPower/objects.json" "$KERNEL" \
-  --library-prefix _native_ufs_part_ --library-prefix _sm8750_rpmh_drv2_owner --library-prefix _sm8750_scm_owner \
+  --library-prefix _native_ufs_part_ --library-prefix _sm8750_scm_owner \
   --library-prefix _piano_spmi_words --library-prefix _piano_a830_llcc_audit_wait \
   --library-prefix _piano_a830_llcc_island4_run | cut -c1-160 >&2

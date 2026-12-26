@@ -524,10 +524,48 @@ if not m or "\"('options')\"" not in m.group(1) or '"()"' in m.group(1):
 PYEOF
       build_src="$patch_src/ArmDTPlatform.cpp"
       src_dir="$patch_src"
+    elif [ "$name" = ArmCpu ]; then
+      # Darwin Mach-O arm64 assembler treats ';' as a comment delimiter, silently dropping
+      # everything after ';' (including 'msr icc_sgi1r_el1, %0; isb' in ArmCpu::signalCPU).
+      # Fail-closed if the patch is missing so Linux builds never produce an IPI-less kernel.
+      local armcpu_patch="$M/patches/drivers/ArmCpu-arm64-assembly.patch"
+      [ -f "$armcpu_patch" ] || { echo "Error: missing required ArmCpu patch: $armcpu_patch" >&2; return 1; }
+      patch_src="$WORK/platform/$name-src"
+      rm -rf "$patch_src"
+      mkdir -p "$patch_src"
+      cp -a "$src_dir"/. "$patch_src"/
+      git -C "$patch_src" init -q
+      git -C "$patch_src" apply "$armcpu_patch" \
+        || { echo "Error: failed to apply $armcpu_patch" >&2; rm -rf "$patch_src/.git"; return 1; }
+      rm -rf "$patch_src/.git"
+      # Hard assertion: ArmCpu.cpp must not keep ';' before 'msr icc_sgi1r_el1'.
+      python3 - "$patch_src/ArmCpu.cpp" <<'PYEOF' || { echo "Error: patched ArmCpu.cpp still has ';' before msr icc_sgi1r_el1" >&2; return 1; }
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+if not re.search(r"icc_sgi1r_el1", text, re.I) or re.search(r";\s*msr\s+icc_sgi1r_el1", text, re.I):
+    sys.exit(1)
+PYEOF
+      build_src="$patch_src/ArmCpu.cpp"
+      src_dir="$patch_src"
     fi
     PIANO_K27_TREE="$M" python3 "$D/tooling/k27/build-native-kext.py" "$name" "$build_src" \
       --out "$WORK/platform/$name" -I "$src_dir"
     xcrun libtool -static -o "$P/$name/lib$name.a" "$WORK/platform/$name"/*.o
+    if [ "$name" = ArmCpu ]; then
+      local objdump_bin=""
+      if [ -x "$TOOLCHAIN/llvm/bin/llvm-objdump" ]; then
+        objdump_bin="$TOOLCHAIN/llvm/bin/llvm-objdump"
+      elif [ -x "$TOOLCHAIN/bin/llvm-objdump" ]; then
+        objdump_bin="$TOOLCHAIN/bin/llvm-objdump"
+      elif command -v llvm-objdump >/dev/null 2>&1; then
+        objdump_bin="$(command -v llvm-objdump)"
+      else
+        echo "Error: llvm-objdump not found in $TOOLCHAIN/llvm/bin, $TOOLCHAIN/bin, or PATH (cannot verify ArmCpu SGI IPIs)" >&2
+        return 1
+      fi
+      "$objdump_bin" -d "$P/$name/lib$name.a" | grep -qi 'icc_sgi1r_el1' \
+        || { echo "Error: libArmCpu.a missing msr ICC_SGI1R_EL1 instruction in signalCPU" >&2; return 1; }
+    fi
   done
 }
 

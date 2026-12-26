@@ -51,6 +51,8 @@
 #include <kern/thread.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+#include <sys/errno.h>
+#include <sys/sysctl.h>
 #include <stdarg.h>
 #include <string.h>
 #include "DpuSliceArgs.h"
@@ -63,11 +65,17 @@
 #include "DpuFlipKernel.h"
 #include "PianoDisplayFollow.h"
 #include "SleepScanout.h"
+#include "DpuCold.h"
+#include <PianoMmVotes.h>
 
 using namespace pianodpu;
 using namespace pianodpu::slices;
 
 extern "C" {
+struct sm8750_rpmh_cmd { uint32_t addr, data, wait; };
+int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, uint32_t count);
+extern volatile uint32_t piano_mm_votes_owner;
+extern volatile uint32_t piano_mm_votes[32];
 extern volatile int32_t piano_dpu_stage;          // PianoDpu.cpp's survey: 5 when done (B1b's steps 6..8 follow), negative when failed
 volatile int32_t piano_dpu_slices_stage = 0;      // this file's breadcrumb: the step reached, negative when it failed there
 }
@@ -1269,6 +1277,297 @@ sleep_scanout::DisplayPolicy readDisplayPolicy()
   return pol;
 }
 
+constexpr uint64_t kColdCmdDb = 0x81c60000, kColdCmdDbBytes = 0x20000;
+constexpr unsigned kColdCmdDbVrm = 4;
+constexpr uint32_t kColdVrmEnable = 0x4, kColdRpmhActive = 0, kColdRpmhSleep = 2;
+constexpr uint32_t kColdMmTagDisplay = 0x44495350u;   // "DISP"
+constexpr uint32_t kColdMmcxNeed = 0x140;             // NOM_L1
+
+struct ColdRegion {
+  uint64_t pa;
+  uint32_t size;
+  IOMemoryMap *map;
+  uintptr_t va;
+};
+ColdRegion gColdRegions[] = {
+  {cold::pinCfg(kPanelIdGpio), 0x1000, nullptr, 0},
+  {cold::pinCfg(kPanelResetGpio), 0x1000, nullptr, 0}, {cold::pinCfg(kPanelVspGpio), 0x1000, nullptr, 0},
+  {cold::pinCfg(kPanelVsnGpio), 0x1000, nullptr, 0},   {kGcc + 0x27000, 0x1000, nullptr, 0},
+  {kDispCc, 0x10000, nullptr, 0},                      {kMdss, 0x98000, nullptr, 0},
+  {kVbif, 0x1000, nullptr, 0},
+};
+unsigned gColdConfigured, gColdDepth;
+bool gColdFailed, gColdOff, gColdSleepVote;
+cold::Snapshot *gColdSnap;
+PianoMmArc gColdMmcx;
+uint32_t gColdLdo;
+PianoMmVotes gColdVotes;
+[[maybe_unused]] uint32_t gColdMisses, gColdRefused;
+
+struct ColdIo {
+  uintptr_t va(uint64_t pa) const
+  {
+    for (const ColdRegion &r : gColdRegions)
+      if (r.va && pa >= r.pa && pa - r.pa < r.size) return r.va + uintptr_t(pa - r.pa);
+    return 0;
+  }
+  uint32_t rd(uint64_t pa)
+  {
+    const uintptr_t a = pa & 3u ? 0 : va(pa);
+    if (!a) { ++gColdMisses; return 0xffffffffu; }
+    return rd32(a);
+  }
+  bool wr(uint64_t pa, uint32_t v, int = -1)
+  {
+    if (!cold::storeAllowed(pa)) {
+      if (++gColdRefused <= 4) note("cold: REFUSED store %#llx = %08x", (unsigned long long)pa, v);
+      return false;
+    }
+    const uintptr_t a = va(pa);
+    if (!a) { ++gColdMisses; return false; }
+    wr32(a, v);
+    return true;
+  }
+  void delayUs(uint32_t us) { IODelay(us); }
+  void sleepMs(uint32_t ms) { IODelay(1000 * ms); }
+  uint64_t nowUs() { return ::nowUs(); }
+  uintptr_t irqOff() { return uintptr_t(ml_set_interrupts_enabled(FALSE)); }
+  void irqRestore(uintptr_t s) { ml_set_interrupts_enabled(boolean_t(s)); }
+  bool vddio(bool on)
+  {
+    const sm8750_rpmh_cmd c = {gColdLdo + kColdVrmEnable, on ? 1u : 0u, 1u};
+    return gColdLdo && sm8750_rpmh_write_batch(kColdRpmhActive, &c, 1) == 0;
+  }
+} gColdIo;
+
+uint32_t coldMmAddress(void *, unsigned r) { return r == PIANO_MM_MMCX ? gColdMmcx.addr : 0; }
+int coldMmLevel(void *, unsigned r, uint32_t vlvl, uint32_t *hlvl) { return r == PIANO_MM_MMCX ? piano_mm_arc_level(&gColdMmcx, vlvl, hlvl) : -3; }
+int coldMmSend(void *, const PianoMmCmd *cmds, unsigned n)
+{
+  sm8750_rpmh_cmd c[PIANO_MM_RESOURCES];
+  for (unsigned i = 0; i < n && i < PIANO_MM_RESOURCES; ++i) c[i] = {cmds[i].addr, cmds[i].data, 1u};
+  return n && n <= PIANO_MM_RESOURCES && sm8750_rpmh_write_batch(kColdRpmhActive, c, n) == 0 ? 0 : -5;
+}
+void coldMmSleep(void *, uint32_t ms) { IODelay(1000 * ms); }
+void coldMmReport(void *, uint32_t event, uint32_t a, uint32_t b)
+{
+  if (event == PianoMmLockBusy) note("cold: shared vote lock held by %#x for %u ms", a, b);
+  else if (event == PianoMmLockLost) note("cold: shared vote lock lost (%#x)", a);
+}
+const PianoMmVotesOps gColdMmOps = {nullptr, coldMmAddress, coldMmLevel, coldMmSend, coldMmSleep, coldMmReport};
+
+int coldMmcx(bool sleepOff, uint32_t *held)
+{
+  if (int rc = piano_mm_lock(&gColdVotes)) return rc;
+  int rc = PianoMmOk;
+  *held = piano_mm_load(&piano_mm_votes[piano_mm_sent_index(PIANO_MM_MMCX)]);
+  if (!(piano_mm_load(&piano_mm_votes[PIANO_MM_SENT_VALID]) & (1u << PIANO_MM_MMCX))) {
+    rc = PianoMmNoLevel;
+  } else if (sleepOff) {
+    const sm8750_rpmh_cmd c = {gColdMmcx.addr, 0, 0};
+    if (piano_mm_holders(&gColdVotes, PIANO_MM_MMCX) & ~(1u << PIANO_MM_DISPLAY)) rc = PianoMmBusy;
+    else if (sm8750_rpmh_write_batch(kColdRpmhSleep, &c, 1)) rc = PianoMmSend;
+  } else {
+    const sm8750_rpmh_cmd c = {gColdMmcx.addr, *held, 1u};
+    if (sm8750_rpmh_write_batch(kColdRpmhActive, &c, 1) || sm8750_rpmh_write_batch(kColdRpmhSleep, &c, 1)) rc = PianoMmSend;
+  }
+  piano_mm_unlock(&gColdVotes);
+  return rc;
+}
+
+void coldCcNote(const char *tag)
+{
+  static const char *const kSource[] = {"pll0", "pll1", "xo", "unknown"};
+  const cold::Snapshot &s = *gColdSnap;
+  note("%s: DISPCC mdp cfg %08x (%s), ahb cfg %08x (%s): PLLs%s%s%s", tag, s.rcgCfg[cold::kRcgMdp],
+       kSource[cold::ccPllOf(true, s.rcgCfg[cold::kRcgMdp])], s.rcgCfg[cold::kRcgAhb],
+       kSource[cold::ccPllOf(false, s.rcgCfg[cold::kRcgAhb])], s.ccUse & 1u ? " pll0" : "", s.ccUse & 2u ? " pll1" : "",
+       s.ccUse ? "" : " none");
+  for (unsigned p = 0; p < 2; ++p) {
+    const uint32_t *w = s.pll[p];
+    note("%s: DISPCC pll%u (%s, %s): mode %08x opmode %08x user %08x l %08x alpha %08x", tag, p,
+         s.ccUse & (1u << p) ? "in use" : "unused", cold::pllRunning(s.ccMode[p], s.ccOpmode[p]) ? "running" : "stopped",
+         s.ccMode[p], s.ccOpmode[p], w[5], w[0], w[1]);
+  }
+}
+
+int coldDepthSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  int value = int(__atomic_load_n(&gColdDepth, __ATOMIC_RELAXED));
+  const int err = sysctl_handle_int(oidp, &value, 0, req);
+  if (err || !req->newptr) return err;
+  if (value < 0 || unsigned(value) > gColdConfigured || gColdFailed) return EINVAL;
+  __atomic_store_n(&gColdDepth, unsigned(value), __ATOMIC_RELAXED);
+  note("cold: depth %d from next sleep (machdep.piano_dpu_cold; max=%u)", value, gColdConfigured);
+  return 0;
+}
+
+void registerColdDepthSysctl()
+{
+  static struct sysctl_oid oid;
+  oid.oid_parent = &sysctl__machdep_children;
+  oid.oid_number = OID_AUTO;
+  oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  oid.oid_name = "piano_dpu_cold";
+  oid.oid_handler = coldDepthSysctl;
+  oid.oid_fmt = "I";
+  oid.oid_descr = "PianoDpu cold path depth (0 .. piano-dpu-cold)";
+  oid.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&oid);
+}
+
+void coldInit()
+{
+  uint32_t n = 0;   // inert unless piano-dpu-cold=1|2|3 is set
+  PE_parse_boot_argn("piano-dpu-cold", &n, sizeof n);
+  if (!n) return;
+  gColdConfigured = n > cold::kMdssDepth ? cold::kMdssDepth : n;
+  uint32_t startDepth = gColdConfigured;
+  PE_parse_boot_argn("piano-dpu-cold-depth", &startDepth, sizeof startDepth);
+  if (startDepth > gColdConfigured) startDepth = gColdConfigured;
+  const char *why = nullptr;
+  for (ColdRegion &r : gColdRegions) {
+    IODeviceMemory *m = IODeviceMemory::withRange(r.pa, r.size);
+    r.map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (m) m->release();
+    if (!r.map) why = "display region map failed";
+    else r.va = uintptr_t(r.map->getVirtualAddress());
+  }
+  if (!why) {
+    // DpuPanelTables.h carries BOE 35-02-0b (NT36532) init & PPS tables only (kPanelIdGpio high = BOE, low = CSOT 42-02-0a).
+    const uint32_t panelId = gColdIo.rd(cold::pinIo(kPanelIdGpio));
+    if (panelId == 0xffffffffu || (panelId & 1u) == 0u) {
+      note("cold: panel ID gpio%u reads %#x (non-BOE / CSOT 42-02-0a): refusing DpuCold and keeping warm path",
+           kPanelIdGpio, panelId);
+      why = "unsupported non-BOE panel";
+    }
+  }
+  gColdSnap = why ? nullptr : static_cast<cold::Snapshot *>(IOMallocZero(sizeof(cold::Snapshot)));
+  if (!why && !gColdSnap) why = "snapshot alloc failed";
+  if (!why) {
+    uint8_t *db = static_cast<uint8_t *>(IOMallocData(kColdCmdDbBytes));
+    IODeviceMemory *m = db ? IODeviceMemory::withRange(kColdCmdDb, kColdCmdDbBytes) : nullptr;
+    IOMemoryMap *map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (m) m->release();
+    if (map) {
+      const uintptr_t va = uintptr_t(map->getVirtualAddress());
+      for (uint32_t i = 0; i < kColdCmdDbBytes; i += 4) {
+        const uint32_t w = rd32(va + i);
+        memcpy(db + i, &w, 4);
+      }
+      map->release();
+      if (piano_mm_cmd_db(db, kColdCmdDbBytes, kPanelVddio, kColdCmdDbVrm, &gColdLdo, nullptr, nullptr)) why = "cmd-db missing vddio";
+      else if (gColdConfigured >= cold::kMdssDepth && piano_mm_cmd_db_arc(db, kColdCmdDbBytes, "mmcx.lvl", &gColdMmcx))
+        why = "cmd-db missing mmcx.lvl";
+    } else {
+      why = "cmd-db map failed";
+    }
+    if (db) IOFreeData(db, kColdCmdDbBytes);
+  }
+  if (!why && gColdConfigured >= cold::kMdssDepth) {
+    gColdVotes.words = piano_mm_votes;
+    gColdVotes.lock = &piano_mm_votes_owner;
+    gColdVotes.tag = kColdMmTagDisplay;
+    gColdVotes.client = PIANO_MM_DISPLAY;
+    gColdVotes.bound_ms = 100;
+    gColdVotes.floor[PIANO_MM_MMCX] = kColdMmcxNeed;
+    gColdVotes.ops = &gColdMmOps;
+    const uint32_t need[PIANO_MM_RESOURCES] = {0, kColdMmcxNeed, 0};
+    const int rc = piano_mm_votes_update(&gColdVotes, 1u << PIANO_MM_MMCX, need);
+    note("cold: display MMCX need %#x: %s, hlvl %u, %u cmd(s)", kColdMmcxNeed, rc ? "FAILED" : "ok",
+         gColdVotes.level[PIANO_MM_MMCX], gColdVotes.count);
+    if (rc) why = "display MMCX vote failed";
+  }
+  if (why) {
+    note("cold: piano-dpu-cold=%u disabled: %s", gColdConfigured, why);
+    gColdConfigured = 0;
+    return;
+  }
+  gColdDepth = startDepth;
+  registerColdDepthSysctl();
+  note("cold: piano-dpu-cold=%u (active depth=%u): vddio %s at %#x, mmcx.lvl at %#x (%u levels), pins rst=%u vsp=%u vsn=%u",
+       gColdConfigured, gColdDepth, kPanelVddio, gColdLdo, gColdMmcx.addr, gColdMmcx.count,
+       kPanelResetGpio, kPanelVspGpio, kPanelVsnGpio);
+  if (gColdConfigured >= cold::kMdssDepth) {
+    cold::readCcPlls(gColdIo, *gColdSnap);
+    coldCcNote("cold");
+  }
+}
+
+void coldSleep(unsigned seq)
+{
+  gColdOff = gColdSleepVote = false;
+  const unsigned depth = __atomic_load_n(&gColdDepth, __ATOMIC_RELAXED);
+  if (!depth) return;
+  const char *why = "";
+  if (!cold::capture(gColdIo, depth, *gColdSnap, &why)) {
+    note("cold #%u: kept (%s)", seq, why);
+    return;
+  }
+  gColdSnap->rateHz = gHz ? gHz : 120u;
+  const cold::Report off = cold::powerOff(gColdIo, *gColdSnap);
+  if (!off.ok) {
+    const cold::Report undo = cold::powerOn(gColdIo, *gColdSnap, off.reached);
+    note("cold #%u: off FAILED at %s (%s; DCS %02x: %s, %u stores): undo from %u %s in %llu ms; cold off",
+         seq, off.step, off.failed, off.lastDcs, off.dcsWhy, off.stores, off.reached, undo.ok ? "ok" : "FAILED",
+         (unsigned long long)(undo.us / 1000));
+    gColdDepth = 0;
+    gColdFailed = true;
+    return;
+  }
+  gColdOff = true;
+  const char *vote = "not asked";
+  if (gColdSnap->depth >= cold::kMdssDepth) {
+    uint32_t held = 0;
+    const int rc = coldMmcx(true, &held);
+    gColdSleepVote = rc == PianoMmOk;
+    vote = rc == PianoMmOk ? "0 (held " : rc == PianoMmBusy ? "kept: busy (" : "kept: FAILED (";
+    note("cold #%u: off to depth %u in %llu ms (%u stores, DCS %u, PLLs%s%s); MMCX sleep %s%u)", seq, gColdSnap->depth,
+         (unsigned long long)(off.us / 1000), off.stores, off.dcsSent, gColdSnap->ccUse & 1u ? " pll0" : "",
+         gColdSnap->ccUse & 2u ? " pll1" : "", vote, held);
+    return;
+  }
+  note("cold #%u: off to depth %u in %llu ms (%u stores, DCS %u); MMCX %s", seq, gColdSnap->depth,
+       (unsigned long long)(off.us / 1000), off.stores, off.dcsSent, vote);
+}
+
+bool coldWake(unsigned seq, bool *rebuilt)
+{
+  *rebuilt = false;
+  if (!gColdConfigured) return true;
+  if (gColdSleepVote && gColdMmcx.addr) {
+    uint32_t held = 0;
+    const int rc = coldMmcx(false, &held);
+    gColdSleepVote = false;
+    if (rc) {
+      note("cold #%u: MMCX ACTIVE vote (hlvl %u) FAILED (%d)", seq, held, rc);
+      gColdOff = false;
+      gColdDepth = 0;
+      gColdFailed = true;
+      return false;
+    }
+  }
+  if (gColdOff) {
+    gColdOff = false;
+    const cold::Report on = cold::powerOn(gColdIo, *gColdSnap, gColdSnap->depth);
+    if (on.ok) {
+      *rebuilt = true;
+      note("cold #%u: on from depth %u in %llu ms (%u stores, DCS %u)", seq, gColdSnap->depth,
+           (unsigned long long)(on.us / 1000), on.stores, on.dcsSent);
+    } else {
+      note("cold #%u: on FAILED at %s (%s; DCS %02x: %s, %u sent) after %llu ms; cold off", seq, on.step, on.failed,
+           on.lastDcs, on.dcsWhy, on.dcsSent, (unsigned long long)(on.us / 1000));
+      gColdDepth = 0;
+      gColdFailed = true;
+      return false;
+    }
+  }
+  const char *why = "";
+  if (sleepClockOpen(&why)) return true;
+  note("cold #%u: display clocks closed (%s): engines stay stopped", seq, why);
+  return false;
+}
+
 void sleepScanoutInit(IOService *dpu)
 {
   if (!dpu || gSleepSvc || gA.level < 2) return;
@@ -1279,6 +1578,7 @@ void sleepScanoutInit(IOService *dpu)
   gSleepGcc = sleepMap(sleep_scanout::kGccDispPage, sleep_scanout::kGccDispPageSize, true);
   gSleepDispcc = sleepMap(sleep_scanout::kDispccPage, sleep_scanout::kDispccPageSize, true);
   gSleepIntf = sleepMap(sleep_scanout::kIntfPage, sleep_scanout::kIntfPageSize, false);
+  coldInit();
   dpu->setProperty("IOPlatformSleepAction", sleep_scanout::kPlatformActionPriority, 32);
   dpu->setProperty("IOPlatformWakeAction", sleep_scanout::kPlatformActionPriority, 32);
   gSleepProbeLock = IOLockAlloc();
@@ -1318,6 +1618,7 @@ void sleepScanoutPreSleep()
   gSleepScanoutStopped = gSleepState.stopped;
   publishScanout(gSleepSvc);
   note("sleep scanout: %s (wrote=%#x st=%#x/%#x f=%u/%u)", out.why, out.wroteMask, out.after.st[0], out.after.st[1], out.after.f[0], out.after.f[1]);
+  if (out.ok) coldSleep(gSleepState.seq);
 }
 
 void sleepScanoutPostResume()
@@ -1326,13 +1627,19 @@ void sleepScanoutPostResume()
   if (gSleepOn) {
     gSleepExternalActive = false;
     if (gSleepState.stopped) {
-      if (auto *intf = gSleepIntf ? reinterpret_cast<volatile uint32_t *>(gSleepIntf->getVirtualAddress()) : nullptr) {
+      bool rebuilt = false;
+      const bool powered = coldWake(gSleepState.seq, &rebuilt);
+      auto *intf = gSleepIntf ? reinterpret_cast<volatile uint32_t *>(gSleepIntf->getVirtualAddress()) : nullptr;
+      if (!powered) {
+        note("sleep scanout: resume skipped: display not powered");
+      } else if (intf) {
         const auto rd = [intf](uint32_t o) -> uint32_t { return intf[o >> 2]; };
         const auto wr = [intf](uint32_t o, uint32_t v) { intf[o >> 2] = v; __asm__ volatile("dsb sy" ::: "memory"); };
         const auto out = sleep_scanout::start(rd, wr, [](uint32_t us) { IODelay(us); }, gSleepState);
         note("sleep scanout: resume %s (wrote=%#x st=%#x/%#x f=%u/%u)", out.why, out.wroteMask, out.after.st[0], out.after.st[1], out.after.f[0], out.after.f[1]);
+        if (rebuilt) cold::interruptsOn(gColdIo, *gColdSnap);
       } else { gSleepState.stoppedMask = 0; gSleepState.stopped = false; }
-      flipPanelEnd(false);
+      flipPanelEnd(!powered);
     }
     gSleepScanoutStopped = gSleepState.stopped;
     publishScanout(gSleepSvc);

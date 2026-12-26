@@ -1811,7 +1811,7 @@
     {
       "path": "tooling/k27/build-native-piano-bluetooth.sh",
       "old_sha256": "caa3b8ffeb1773378b82ec43ffbe7c7852c6d96c2c7ba42a54244aa88da18fe4",
-      "new_sha256": "caa3b8ffeb1773378b82ec43ffbe7c7852c6d96c2c7ba42a54244aa88da18fe4",
+      "new_sha256": "0230c54a66da6453cb8be5646a98199b3a2e66bb11c22b461c670a749fc50cde",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"
@@ -1819,7 +1819,7 @@
     {
       "path": "tooling/k27/build-native-piano-camera.sh",
       "old_sha256": "94cf4896fa6c420fe80d21829e7d63a0541b0fef75c4bb6ce4a2042c0a660eae",
-      "new_sha256": "94cf4896fa6c420fe80d21829e7d63a0541b0fef75c4bb6ce4a2042c0a660eae",
+      "new_sha256": "f142aa274d3b48da6ff1b5b9a8d074ad159a6af70799747d119517f959392c25",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"
@@ -1834,16 +1834,16 @@
     },
     {
       "path": "tooling/k27/build-native-piano-dpu.sh",
-      "old_sha256": "fa12af9a1e7234348b6f9f91f9cfb966b922a8f734ed8048cba1ae1f8ea4eda9",
-      "new_sha256": "b837e94e82de6824c567cb9ddc0d0c3dfb90c561e52492d369ab29fb8b7b5491",
+      "old_sha256": "b837e94e82de6824c567cb9ddc0d0c3dfb90c561e52492d369ab29fb8b7b5491",
+      "new_sha256": "7f7f06390e246802765ca1bbddace5c0d78ec71078ab6b0976979c6a915c8e09",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"
     },
     {
       "path": "tooling/k27/build-native-piano-dwc3.sh",
-      "old_sha256": "38c91bcb289231f90cd62051444112e3aa909f4586155bf7393898005bf6a26d",
-      "new_sha256": "bd8aff40a8ccf16513ca99276c31a358cf2eb00eddc5c9bedcde71d250dc958f",
+      "old_sha256": "bd8aff40a8ccf16513ca99276c31a358cf2eb00eddc5c9bedcde71d250dc958f",
+      "new_sha256": "8b8ced19f412acadfe25bd5bc41e36122d8abe542885d6431bcd31a8ac28759a",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"
@@ -1866,8 +1866,8 @@
     },
     {
       "path": "tooling/k27/build-native-piano-keyboard.sh",
-      "old_sha256": "4f6cc9a35921e89c34f932dace76095eb354b1767463593394dca8410d39f460",
-      "new_sha256": "0ed6424985a8bbbe6dbfeb6c7d95531039b880ca5db744151293b9f08b7dfad0",
+      "old_sha256": "0ed6424985a8bbbe6dbfeb6c7d95531039b880ca5db744151293b9f08b7dfad0",
+      "new_sha256": "53edbec6b902b7fe81bdd20a8df5757720e94f806ceab30679e410f727657474",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"
@@ -1882,8 +1882,8 @@
     },
     {
       "path": "tooling/k27/build-native-piano-power.sh",
-      "old_sha256": "7465e637389ce702117e1d727c69c35be50c23937df2c5fc1dc8158f41a73487",
-      "new_sha256": "e4955dc82e762a06941729a90a3d46010d77ad515f898676906944395e326dc9",
+      "old_sha256": "e4955dc82e762a06941729a90a3d46010d77ad515f898676906944395e326dc9",
+      "new_sha256": "fb36417c64e1faee5b7cbda07cc8c6782e778fb47ca6bfd3247a2820bf260637",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"
@@ -1930,8 +1930,8 @@
     },
     {
       "path": "tooling/k27/build-native-piano-video.sh",
-      "old_sha256": "c658655cd7f38b0cccf5fe4e3575bfd9a49c627293f2c34719e222baff39e679",
-      "new_sha256": "384983d6fca9e5e9629f3d3b875cba6ecb062924592287b1852b1b34929c912b",
+      "old_sha256": "384983d6fca9e5e9629f3d3b875cba6ecb062924592287b1852b1b34929c912b",
+      "new_sha256": "1ef9bb7a1e3891e428c5acec546c5d17b8c44e01a68ddca060ce7c8ffc4c3f0f",
       "source": "fix/oss-linux-build-and-ci",
       "class": "A",
       "status": "committed"
@@ -1946,8 +1946,8 @@
     },
     {
       "path": "tooling/k27/build-native-piano-wifi.sh",
-      "old_sha256": "c1b375ab26924de0b28cda6dd99c2bed6439d69600f692ffaf501053c3cf60de",
-      "new_sha256": "ca3091fdedcd349190e8c3fbbe2587984af25920f4fc3a8febda8b57c20c7262",
+      "old_sha256": "ca3091fdedcd349190e8c3fbbe2587984af25920f4fc3a8febda8b57c20c7262",
+      "new_sha256": "407f224916424204031ab253f08d5588001d548ce9dd26d0b8b33f59f1bb1e7a",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"
@@ -2629,8 +2629,8 @@
       "class": "A",
       "status": "committed",
       "source": "first-party Linux bootstrap & CI artifact pipeline",
-      "old_sha256": "a489e2cedf96d91714da4b3b7b13d33edd502b742abfc77b0aa263d19369ba12",
-      "new_sha256": "4f7fd8ce1a692a206e87fe22703e816ad1dc342f50a30b7f6d7420665a905ee1"
+      "old_sha256": "4f7fd8ce1a692a206e87fe22703e816ad1dc342f50a30b7f6d7420665a905ee1",
+      "new_sha256": "e4f68890de574feaf721a215dbcd4937a203a394f1b0b5cd83b8f89adcedb1c0"
     },
     {
       "path": "container/Containerfile",
@@ -3178,8 +3178,8 @@
     },
     {
       "path": "drivers/PianoCamera/PianoCamera.cpp",
-      "old_sha256": "ca62978512bd7c9ec8c7383ab3e16a529c84866c4b6e7b32cbdc3f5c2cea756f",
-      "new_sha256": "a4606bde7c2a0d37200d535e826b35bcef63bfeb6b49209cca354dbb1b2dc988",
+      "old_sha256": "a4606bde7c2a0d37200d535e826b35bcef63bfeb6b49209cca354dbb1b2dc988",
+      "new_sha256": "80488ab3e866f0619fa9d5e8d485309afb2601c195be6eddf1c782a7c538b69f",
       "source": "public-main",
       "class": "A",
       "status": "committed"

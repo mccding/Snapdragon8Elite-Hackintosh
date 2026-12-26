@@ -14,6 +14,11 @@
 #include "CmdDb.h"
 #include "CameraPower.h"
 
+#ifdef KERNEL
+struct sm8750_rpmh_cmd { uint32_t addr; uint32_t data; uint32_t wait; };
+extern "C" int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, uint32_t count);
+#endif
+
 namespace pianocamera {
 
 using pianokeyboard::RscLayout;
@@ -62,6 +67,20 @@ inline int vrmSend(Rsc &rsc, const RscIo &io, uint32_t base, const VrmCmd *cmds,
 inline int rpmhSend(Rsc &rsc, const RscIo &io, const RpmhCmd *cmds, unsigned count, VrmResult &res)
 {
   res = VrmResult();
+#ifdef KERNEL
+  (void)rsc;
+  (void)io;
+  if (!cmds || !count || count > 3) return -22;
+  sm8750_rpmh_cmd batch[3];
+  for (unsigned c = 0; c < count; ++c) {
+    if (!cmds[c].addr) return -22;
+    batch[c] = {cmds[c].addr, cmds[c].data, 1u};
+  }
+  const int kr = sm8750_rpmh_write_batch(0u, batch, count);
+  res.tcs = 0;
+  res.done = (kr == 0);
+  return kr == 0 ? 0 : kr == 6 ? -16 : kr == 49 ? -60 : -5;
+#else
   if (!io.rd || !io.wr || !io.sleepMs || !cmds || !count || count > 3) return -22;
   for (unsigned c = 0; c < count; ++c)
     if (!cmds[c].addr) return -22;
@@ -106,6 +125,7 @@ inline int rpmhSend(Rsc &rsc, const RscIo &io, const RpmhCmd *cmds, unsigned cou
   }
   io.wr(io.ctx, 0, irqEnable);
   return res.done ? 0 : -60;
+#endif
 }
 
 }  // namespace pianocamera

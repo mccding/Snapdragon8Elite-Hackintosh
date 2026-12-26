@@ -32,7 +32,6 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoCdsp \
 KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-${K27_TREE_TOP:-0066}-native.macho}
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" \
   --library-prefix _native_ufs_part_ \
-  --library-prefix _sm8750_rpmh_drv2_owner \
   --library-prefix _sm8750_scm_owner \
   --library-prefix _sm8750_apps_smmu_owner \
   --library-prefix __ZNK9IOSurface \

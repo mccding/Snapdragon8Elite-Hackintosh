@@ -102,7 +102,6 @@ volatile int32_t piano_dwc3_cold = 0;
 // PianoDwc3 (configs/k27-native-kexts.txt) and is a library of PianoDwc3.json, so the KC resolves both to A830's single copy, as for
 // PianoTouch, PianoKeyboard, PianoWifi and PianoBluetooth. The protocol is A830's: 0 free, else the holder's tag, compare-exchange.
 extern volatile uint32_t sm8750_gcc_vote_owner;
-extern volatile uint32_t sm8750_rpmh_drv2_owner;
 // sys/conf.h's KERNEL_PRIVATE declaration (bsd_stubs.c, exported by the kernel): /dev/pianousb's cdevsw marked kqueue-capable.
 int cdevsw_setkqueueok(int, const struct cdevsw *, int);
 // The kernel's sysctl by name (bsd/kern/kern_newsysctl.c), as PianoPolicy uses it: k27 0069's machdep.piano_restart_started, by name,
@@ -1636,28 +1635,30 @@ bool coldRsc()
 }
 
 // One rail: enable = mode 7 (high power), the set point, enable 1 (PianoKeyboard's order); else enable 0 only (the test hook).
+struct sm8750_rpmh_cmd { uint32_t addr; uint32_t data; uint32_t wait; };
+extern "C" int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, uint32_t count);
+
 int coldRailVote(unsigned i, uint16_t mv, bool enable)
 {
+  (void)coldRsc;
+  (void)coldRscRd;
+  (void)coldRscWr;
+  (void)coldRscSleep;
+  (void)coldRscDelay;
   if (i >= cold::kRails) return -22;
   if (!coldCmdDb() && !gRailAddr[i]) return -19;
-  if (!gRailAddr[i] || !coldRsc()) return -19;
+  if (!gRailAddr[i]) return -19;
   const PianoWcnVrmCmd on[3] = {{PianoWcnVrmMode, PianoWcnVrmModeNpm}, {PianoWcnVrmVoltage, mv}, {PianoWcnVrmEnable, 1}};
   const PianoWcnVrmCmd off[1] = {{PianoWcnVrmEnable, 0}};
-  uint32_t waits = 0;
-  const uint32_t held = __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE);
-  if (held) note("cold: rsc: the DRV-2 lock is held by %#x: waiting (at most 2 s)", held);
-  if (!lockTake(&sm8750_rpmh_drv2_owner, 200000, &waits)) {
-    note("cold: rsc: the DRV-2 lock stayed held by %#x for 2 s: %s not voted", __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE),
-         cold::kRailTable[i].cmdDb);
-    return -16;
-  }
-  pianobt::VrmResult res;
-  const pianobt::RscIo io = {nullptr, coldRscRd, coldRscWr, coldRscSleep, coldRscDelay};
-  const int rc = pianobt::vrmSend(gRscState, io, gRailAddr[i], enable ? on : off, enable ? 3 : 1, res);
-  lockGive(&sm8750_rpmh_drv2_owner);
-  note("cold: rsc: %s (%#x) %s: TCS %d %s after %u us (status %#x %#x %#x; DRV-2 lock after %u waits of 10 us)", cold::kRailTable[i].cmdDb,
-       gRailAddr[i], enable ? "mode 7, set point, enable 1" : "enable 0", res.tcs, res.done ? "completed" : rc == -16 ? "NOT sent (no idle TCS)" :
-       "NOT completed (left in flight, not used again)", res.waitedUs, res.status[0], res.status[1], res.status[2], waits);
+  const PianoWcnVrmCmd *src = enable ? on : off;
+  const unsigned cnt = enable ? 3 : 1;
+  sm8750_rpmh_cmd batch[3];
+  for (unsigned k = 0; k < cnt; ++k) batch[k] = {gRailAddr[i] + src[k].reg, src[k].value, 1u};
+  const int kr = sm8750_rpmh_write_batch(0u, batch, cnt);
+  const int rc = kr == 0 ? 0 : kr == 6 ? -16 : kr == 49 ? -60 : -5;
+  note("cold: rsc: %s (%#x) %s via sm8750_rpmh_write_batch: %s (kr %d)", cold::kRailTable[i].cmdDb,
+       gRailAddr[i], enable ? "mode 7, set point, enable 1" : "enable 0",
+       rc == 0 ? "completed" : rc == -16 ? "NOT sent (busy)" : "NOT completed", kr);
   return rc;
 }
 

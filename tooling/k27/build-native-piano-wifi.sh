@@ -45,8 +45,7 @@ IND=$IND,linkNote,staNote,staReport,staHook,wlfwClaim,wlfwSendMessage,wlfwFileSi
 for entry in __ZN9PianoWifi6threadEPvi __ZN9PianoWifi10stopThreadEPvi __ZN9PianoWifi10parkThreadEPvi deferPrinter portSend haltWatch; do
   python3 "$D/tooling/k27/check-kext-stack.py" "$O/PianoWifi.o" "$entry" --max 6144 --brief --indirect "$IND" >&2
 done
-KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}
-# PianoA830's lock words and NativeUfs's partition reader come from those kexts (libraries in PianoWifi.json, both linked before
-# PianoWifi in configs/k27-native-kexts.txt), resolved by the KC link.
-[ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _sm8750_rpmh_drv2_owner \
+KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-${K27_TREE_TOP:-0066}-native.macho}
+# PianoA830's GCC lock and NativeUfs's partition reader come from libraries of PianoWifi.json; _sm8750_rpmh_* are validated directly against k27/0083.
+[ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" \
   --library-prefix _sm8750_gcc_vote_owner --library-prefix _piano_wcn_ --library-prefix _native_ufs_part_ --library-prefix _piano_spmi_words | cut -c1-160 >&2

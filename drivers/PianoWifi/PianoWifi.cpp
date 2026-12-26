@@ -1068,7 +1068,8 @@ void hwStep(void *, int step, const char *what)
 // PianoKeyboard (DRV-2) and PianoTouch (the GCC vote words) do.
 extern "C" {
 extern volatile uint32_t sm8750_gcc_vote_owner;
-extern volatile uint32_t sm8750_rpmh_drv2_owner;
+struct sm8750_rpmh_cmd { uint32_t addr; uint32_t data; uint32_t wait; };
+int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, uint32_t count);
 }
 constexpr uint32_t kTag = 0x57494649;   // "WIFI"
 constexpr unsigned kLockSteps = 200000, kLockStepUs = 10;
@@ -1226,32 +1227,21 @@ int tcsLocked(uint32_t base, const VrmCmd *cmds, unsigned count, TcsOutcome &out
   return out.done ? 0 : -60;
 }
 
-// One transaction of `count` commands of the resource at `base`, the DRV-2 lock around it and the line after it.
+// One transaction of `count` commands of the resource at `base` via XNU's unified RPMh transport.
 int rpmhSend(const char *resource, uint32_t base, const VrmCmd *cmds, unsigned count)
 {
-  if (!gRscVa || !base || !cmds || !count || count > 3) return -22;
-  uint32_t waits = 0;
-  const uint32_t held = __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE);
-  if (held) note("rsc: the DRV-2 lock is held by %#x; waiting (at most 2 s)", held);
-  if (!lockAcquire(&sm8750_rpmh_drv2_owner, &waits, kLockSteps)) {
-    note("rsc: the DRV-2 lock stayed held by %#x for 2 s: %s not voted",
-         __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE), resource);
-    return -16;
-  }
+  (void)tcsLocked;
+  (void)kLockSteps;
+  if (!base || !cmds || !count || count > 3) return -22;
   const uint64_t taken = nowUs();
-  TcsOutcome out;
-  const int rc = tcsLocked(base, cmds, count, out);
+  sm8750_rpmh_cmd batch[3];
+  for (unsigned i = 0; i < count; ++i) batch[i] = {base + cmds[i].reg, cmds[i].value, 1u};
+  const int kr = sm8750_rpmh_write_batch(0u, batch, count);
+  const int rc = kr == 0 ? 0 : kr == 6 ? -16 : kr == 49 ? -60 : -5;
   const uint64_t heldUs = nowUs() - taken;
-  lockRelease(&sm8750_rpmh_drv2_owner);
-  if (out.tcs < 0) {
-    note("rsc: %s (%#x): no idle ACTIVE TCS, nothing sent (the DRV-2 lock held %llu us)", resource, base,
-         (unsigned long long)heldUs);
-    return rc;
-  }
-  note("rsc: %s (%#x): %u command(s) through TCS %d %s after %u us (status %#x %#x %#x); the DRV-2 lock held %llu us, taken "
-       "after %u waits",
-       resource, base, count, out.tcs, out.done ? "completed" : "NOT completed (left in flight, not used again)", out.waitedUs,
-       out.status[0], out.status[1], out.status[2], (unsigned long long)heldUs, waits);
+  note("rsc: %s (%#x): %u command(s) via sm8750_rpmh_write_batch %s in %llu us (kr %d)",
+       resource, base, count, rc == 0 ? "completed" : rc == -16 ? "NOT sent (busy)" : "NOT completed",
+       (unsigned long long)heldUs, kr);
   return rc;
 }
 

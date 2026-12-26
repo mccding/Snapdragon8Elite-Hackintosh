@@ -82,7 +82,7 @@ MUTANTS = {
         '    for (size_t i = 0; i < WaitedCbcrs; i++)\n'
         '        if ((s = branch(c, Sm8750GpuGpuCc, waited_cbcrs[i], 1, HaltWait)))\n            return s;\n'
         '    trace->step = Sm8750GpuStepCxGdsc;')],
-    'gdsc_not_awaited': [('(s = poll(c, Sm8750GpuGpuCc, CxGdsHwCtrl, GdscPwrOn, GdscPwrOn, 2000)) || ', '')],
+    'gdsc_not_awaited': [('(s = poll(c, Sm8750GpuGpuCc, CxCfgGdscr, GdscPowerUpComplete, GdscPowerUpComplete, 2000)) || ', '')],
     'gdsc_no_retain_ff': [(
         ' ||\n        (s = update(c, Sm8750GpuGpuCc, CxGdscr, GdscRetainFf, GdscRetainFf)))', ')')],
     'rcg_root_not_forced': [(
@@ -103,7 +103,9 @@ MUTANTS = {
     'off_rcgs_not_parked': [(PARK, '')],
     'off_rcgs_parked_after_sources': [(PARK, ''), (
         "    trace->step = Sm8750GpuStepOffGdsc;", PARK + "    trace->step = Sm8750GpuStepOffGdsc;")],
-    'off_park_loses_rate': [('    return wr(c, Sm8750GpuGpuCc, cmd + 4, cfg);', '    return Sm8750GpuPowerOk;')],
+    'off_park_writes_dirty_cfg': [(
+        '    return s ? s : update(c, Sm8750GpuGpuCc, cmd, RcgRootEn, 0);',
+        '    if (s || (s = update(c, Sm8750GpuGpuCc, cmd, RcgRootEn, 0)))\n        return s;\n    return wr(c, Sm8750GpuGpuCc, cmd + 4, 0x201);')],
     'off_pll_left_running': [(PLL_OFF, '')],
     'off_cxo_timeout_fatal': [('        if (s == Sm8750GpuPowerTimeout) {', '        if (s == Sm8750GpuPowerTimeout && 0) {')],
     'off_gdsc_not_given_time': [('(s = wait_us(c, 500)) ||\n', '\n')],

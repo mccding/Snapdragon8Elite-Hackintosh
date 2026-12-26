@@ -110,6 +110,8 @@ struct A830PowerOps {
     uint32_t (*lastSubmitted)(void *context);                         /* NativeAdrenoRing: last seqno written */
     uint32_t (*retired)(void *context);                               /* memptrs fence (BR completed seqno) */
     IOReturn (*prepareCxCollapse)(void *context)=nullptr;             /* recovery: hold CM3 reset and ensure GX is off */
+    bool (*cxLostFound)(void *context)=nullptr;                      /* after cxPowerOn: TCM_RET_CNTL != 1 (SoC CX collapsed) */
+    IOReturn (*gxSupply)(void *context,bool on)=nullptr;             /* APPS gfx.lvl + gmxc.lvl around CX GDSC */
 };
 
 enum A830PowerPhase : uint8_t {

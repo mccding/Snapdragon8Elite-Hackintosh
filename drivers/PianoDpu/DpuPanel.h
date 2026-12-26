@@ -81,8 +81,10 @@ struct RequestGate {
 };
 
 inline bool dcsAllowed(uint8_t c) { return c == kDcsDisplayOff || c == kDcsSleepIn || c == kDcsSleepOut || c == kDcsDisplayOn; }
+constexpr uint8_t kDsiPps = 0x0a;
+constexpr unsigned kMaxPacketWords = 34;   // 4-byte DSI header + up to 128-byte PPS payload, padded to even 64-bit FIFO count
 struct Packet {
-  uint32_t words[2] = {0, 0};
+  uint32_t words[kMaxPacketWords] = {};
   unsigned count = 0;
   uint32_t bytes = 0;
 };
@@ -94,6 +96,31 @@ inline Packet dcsShort(uint8_t command)
   p.count = 2;
   p.bytes = 4;
   return p;
+}
+inline Packet longPacket(uint8_t dt, const uint8_t *payload, unsigned n)
+{
+  Packet p;
+  if (!payload || !n || 4u + n > kMaxPacketWords * 4u) return p;
+  // Qualcomm MSM DSI 6G TPG/CMD DMA header: bit 31 = LAST (0x80000000), bit 30 = LONG (0x40000000),
+  // bits 23:16 = data type (0x39 DCS long write / 0x0a DSC PPS), bits 15:0 = payload byte count.
+  // DSI_DMA_CMD_LENGTH must be 4-byte aligned (ALIGN(4 + n, 4)); FIFO writes are 64-bit padded (even word count).
+  p.words[0] = 0xc0000000u | (uint32_t(dt) << 16) | (n & 0xffffu);
+  for (unsigned i = 0; i < n; ++i)
+    p.words[1u + (i >> 2)] |= uint32_t(payload[i]) << ((i & 3u) * 8u);
+  p.bytes = (4u + n + 3u) & ~3u;
+  p.count = p.bytes / 4u;
+  if (p.count & 1u) p.words[p.count++] = 0;
+  return p;
+}
+inline Packet dcsWrite(const uint8_t *bytes, unsigned n)
+{
+  if (!bytes || !n) return Packet();
+  if (n == 1) return dcsShort(bytes[0]);
+  return longPacket(0x39u, bytes, n);
+}
+inline Packet ppsPacket(const uint8_t (&pps)[128])
+{
+  return longPacket(kDsiPps, pps, 128u);
 }
 
 struct Options {
@@ -144,7 +171,7 @@ void restoreDcsLink(Io &io, unsigned l, const LinkSaved &k, bool clearFifo, Writ
 }
 
 template <class Io>
-Sent sendDcs(Io &io, uint8_t command, const Options &o, bool commandOnly = false)
+Sent sendPacket(Io &io, const Packet &pk, uint8_t command, const Options &o, bool commandOnly = false)
 {
   Sent s;
   s.command = command;
@@ -152,8 +179,8 @@ Sent sendDcs(Io &io, uint8_t command, const Options &o, bool commandOnly = false
     ++s.stores;
     if (!io.wr(pa, v)) ++s.refused;
   };
-  if (!dcsAllowed(command)) {
-    s.why = "not one of the sleep commands (0x28 0x10 0x11 0x29)";
+  if (!pk.count || !pk.bytes || pk.count > kMaxPacketWords) {
+    s.why = "empty or oversized DSI packet";
     return s;
   }
   for (unsigned l = 0; l < 2; ++l) {
@@ -186,7 +213,6 @@ Sent sendDcs(Io &io, uint8_t command, const Options &o, bool commandOnly = false
       }
       io.delayUs(100);
     }
-  const Packet pk = dcsShort(command);
   for (unsigned l = 0; l < 2; ++l) {
     const LinkSaved &k = s.before[l];
     wr(dsiReg(l, kDsiIntrCtrl), (k.intr & kIntEnables) | kIntDmaDone);
@@ -246,6 +272,18 @@ Sent sendDcs(Io &io, uint8_t command, const Options &o, bool commandOnly = false
     s.why = "ok";
   }
   return s;
+}
+
+template <class Io>
+Sent sendDcs(Io &io, uint8_t command, const Options &o, bool commandOnly = false)
+{
+  if (!dcsAllowed(command)) {
+    Sent s;
+    s.command = command;
+    s.why = "not one of the sleep commands (0x28 0x10 0x11 0x29)";
+    return s;
+  }
+  return sendPacket(io, dcsShort(command), command, o, commandOnly);
 }
 
 // --------------------------------------------------------------------------------------------------------- the engines

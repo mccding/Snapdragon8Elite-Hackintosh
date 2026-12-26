@@ -81,6 +81,7 @@ static int mountPartition(void)
 struct modem_image {
     QcomMdtSplit split;
     FatFile piece[QCOM_MDT_MAX_SEGMENTS];
+    int joined;      // image/NAME.mbn: piece[0] is the whole file
 };
 
 static int pieceRead(void *context, unsigned piece, uint64_t offset, void *to, size_t length)
@@ -102,6 +103,18 @@ static int openModem(const char *name, struct modem_image **image, uint64_t *siz
     if (rc == FatNotFound) {
         snprintf(path, sizeof path, "image/%s.mdt", name);
         rc = fat_open(gVolume, path, &headers);
+    }
+    if (rc == FatNotFound) {   // an image kept joined: NAME.mbn, read as it is
+        snprintf(path, sizeof path, "image/%s.mbn", name);
+        rc = fat_open(gVolume, path, &headers);
+        if (!rc) {
+            if (headers.size < 52) {IOFreeType(m, struct modem_image); return EFTYPE;}
+            m->joined = 1;
+            m->piece[0] = headers;
+            *image = m;
+            *size = headers.size;
+            return 0;
+        }
     }
     if (rc == FatNotFound) rc = ENOENT;
     else if (rc) rc = EIO;
@@ -161,7 +174,10 @@ int piano_fw_open(const char *path, void **handle, uint64_t *size)
 int piano_fw_read(void *handle, uint64_t offset, void *to, size_t length)
 {
     struct piano_fw *fw = handle;
-    if (fw->modem) return qcom_mdt_split_read(&fw->modem->split, pieceRead, fw->modem, offset, to, length) ? EIO : 0;
+    if (fw->modem) {
+        if (fw->modem->joined) return fat_read(gVolume, &fw->modem->piece[0], offset, to, length) ? EIO : 0;
+        return qcom_mdt_split_read(&fw->modem->split, pieceRead, fw->modem, offset, to, length) ? EIO : 0;
+    }
     vfs_context_t ctx = vfs_context_kernel();
     uint8_t *out = (uint8_t *)to;
     while (length) {

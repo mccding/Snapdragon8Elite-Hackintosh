@@ -1477,6 +1477,11 @@ IOReturn stagePower(Adreno830Device *d,Adreno830Failure *f)
     if(rc!=Sm8750RpmhOk)
         return refuse(f,A830S1StepRails,A830ReasonRpmh,d->host.last.step,uint64_t(int64_t(rc)),d->host.last.tcs,
                       rc==Sm8750RpmhTimeout?kIOReturnTimeout:kIOReturnIOError);
+    const int gxRc=Sm8750RpmhHostGx(&d->host,1);
+    recordTcs(d->host.last);
+    if(gxRc!=Sm8750RpmhOk)
+        return refuse(f,A830S1StepRails,A830ReasonRpmh,d->host.last.step,uint64_t(int64_t(gxRc)),d->host.last.tcs,
+                      gxRc==Sm8750RpmhTimeout?kIOReturnTimeout:kIOReturnIOError);
     /* GCC/GPU_CC power-up (4.2.1). */
     d->power_io={nullptr,powerRead,powerWrite,powerDelay};
     d->power={};
@@ -1921,7 +1926,13 @@ IOReturn stageGmu(Adreno830Device *d,Adreno830Failure *f)
         *f={};
         r=gmuStartOnce(d,d->level,d->bus,false,f,&fatal);
         recordGmu();
-        if(r==kIOReturnSuccess)return kIOReturnSuccess;
+        if(r==kIOReturnSuccess) {
+            const int gxRc=Sm8750RpmhHostGx(&d->host,0);
+            if(gxRc!=Sm8750RpmhOk)
+                return refuse(f,A830S5StepGx,A830ReasonRpmh,d->host.last.step,uint64_t(int64_t(gxRc)),d->host.last.tcs,
+                              kIOReturnIOError);
+            return kIOReturnSuccess;
+        }
         /* gpu/fullopp1: the ACD feature or table refused (HFI M3, step 0x13): the next attempt starts without ACD, so the GPU runs
          * under the DCVS's ACD-off 734 MHz cap instead of not at all (ANALYSIS.md 3.6 R1). */
         if(!fatal && d->acd_ready && d->board->qualification_fullopp==1 && d->hfi.failure().step==A830S5StepM1+2) {
@@ -2441,6 +2452,15 @@ IOReturn opCxPowerOn(void *)
     if(adreno830_annibale() && a830CxAhbTimeout(g830.cx_timer)!=kIOReturnSuccess)return scope.end(kIOReturnIOError);
     return scope.end(kIOReturnSuccess);
 }
+IOReturn opGxSupply(void *,bool on)
+{
+    const int rc=Sm8750RpmhHostGx(&g830.host,on?1:0);
+    return rc==Sm8750RpmhOk?kIOReturnSuccess:kIOReturnIOError;
+}
+bool opCxLostFound(void *)
+{
+    return dwordOr(A8XX_CX_MISC_TCM_RET_CNTL,UINT32_MAX)!=1;
+}
 IOReturn opCxPowerOff(void *,uint32_t *warnings)
 {
     TraceScope scope("cxPowerOff");
@@ -2517,9 +2537,9 @@ bool qualificationCxAccessible()
      * and the ENABLE-only test sent the exit strict and then unsafe). */
     bool accessible=cxOn && windows;
     if(accessible) {
-        const bool read=!powerRead(nullptr,Sm8750GpuGpuCc,SM8750_GPUCC_CX_GDS_HW_CTRL,&gdsc) && gdsc!=UINT32_MAX;
+        const bool read=!powerRead(nullptr,Sm8750GpuGpuCc,SM8750_GPUCC_CX_CFG_GDSCR,&gdsc) && gdsc!=UINT32_MAX;
         flags|=read?A830CxFlagReadGdsc:0u;
-        accessible=read && (gdsc&SM8750_GDSC_PWR_ON);
+        accessible=read && (gdsc&SM8750_GDSC_CFG_POWER_UP_COMPLETE);
     }
     if(accessible) {
         const bool read=!powerRead(nullptr,Sm8750GpuGpuCc,SM8750_GPUCC_AHB_CBCR,&ahb) && ahb!=UINT32_MAX;
@@ -2578,9 +2598,9 @@ IOReturn opPrepareCxCollapse(void *)
     const IOReturn quiesced=quiesceForRecovery();
     if(quiesced!=kIOReturnSuccess)return scope.end(quiesced);
     uint32_t gdsc=0;
-    if(powerRead(nullptr,Sm8750GpuGpuCc,SM8750_GPUCC_CX_GDS_HW_CTRL,&gdsc) || gdsc==UINT32_MAX)
+    if(powerRead(nullptr,Sm8750GpuGpuCc,SM8750_GPUCC_CX_CFG_GDSCR,&gdsc) || gdsc==UINT32_MAX)
         return scope.end(kIOReturnIOError);
-    if(gdsc&SM8750_GDSC_PWR_ON) {
+    if(gdsc&SM8750_GDSC_CFG_POWER_UP_COMPLETE) {
         bool reset=false;
         if(qualificationCxAccessible()) {
             uint32_t value=0;
@@ -2789,7 +2809,8 @@ void bindPower(Adreno830Device *d)
     d->power_win={nullptr,powerWinRead,powerWinWrite,powerWinBarrier};
     d->power_env={nullptr,envNowNs,envSleepUs,envDelayUs,envLock,envUnlock,envWait,envWake,envStartThread};
     d->power_ops={nullptr,opCxPowerOn,opCxPowerOff,opSmmuRestore,opCxTimerSeed,opGmuStart,opGmuForceOff,opRsccSleep,opOobSet,
-                  opOobClear,opHfiSend,opCpStart,opSecureResume,opIrqEnable,opLastSubmitted,opRetired,opPrepareCxCollapse};
+                  opOobClear,opHfiSend,opCpStart,opSecureResume,opIrqEnable,opLastSubmitted,opRetired,opPrepareCxCollapse,
+                  opCxLostFound,opGxSupply};
     d->recovery_ops={nullptr,ropFailInflight,ropGate,ropFenceSignal,ropIrqRestore,ropReadPipe,ropSnapshot,ropPlan,ropReplay,
                      ropQualificationLow,ropQualificationQuiesce,ropQualificationGxOff,ropQualificationStage,
                      [](void *) {return native_adreno_recovery_discard();},opRecoveryCxAccessible};
@@ -3364,6 +3385,7 @@ IOReturn runStages(const Adreno830Board *board)
              * and the failure is written. */
             if(stage>=A830SCp && stage<=A830SFence)drainHfiLate();
             rollbackStreams(stage);
+            if(g830.host.gx_on)(void)Sm8750RpmhHostGx(&g830.host,0);
             adreno830_status_fail(stage,failure.step,failure.reason,result,failure.reg,failure.value,failure.expect);
             return result;
         }

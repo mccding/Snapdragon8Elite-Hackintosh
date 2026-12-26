@@ -7,7 +7,8 @@
  *
  * Cross-kext serialization:
  *   - Secure world (SMC64): PianoScmLock (sm8750_scm_owner, tag PianoScmTagCdsp)
- *   - RPMh RSC DRV-2 (0x16520000): sm8750_rpmh_drv2_owner (tag 0x43445350u)
+ *   - RPMh RSC DRV-2: centralized kernel transport (sm8750_rpmh_write_batch for
+ *     CDSP-exclusive nsp.lvl/CO0, sm8750_rpmh_proxy_arc for shared cx/mxc/xo.lvl)
  *   - IPCC (0x00406000): WRITE-ONLY kIpccSend (0x000C); NEVER reads/clears
  *     kIpccRecvId (0x0010) so PianoPower's ADSP/AOP doorbells are untouched!
  */
@@ -39,7 +40,9 @@ extern "C" {
 #include "QcomSmp2p.h"
 #include "Sm8750Scm.h"
 #include "PianoCdspFirmware.h"
-extern volatile uint32_t sm8750_rpmh_drv2_owner;
+struct sm8750_rpmh_cmd { uint32_t addr; uint32_t data; uint32_t wait; };
+int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, uint32_t count);
+int sm8750_rpmh_proxy_arc(uint32_t addr, uint32_t level);
 }
 
 namespace piano_cdsp_pas {
@@ -70,7 +73,6 @@ static constexpr uint32_t kPermRw         = 0x06u;
 
 static constexpr uint32_t kPasCdspMain    = 18u;
 static constexpr uint32_t kPasCdspDtb     = 37u;
-static constexpr uint32_t kDrv2TagCdsp    = 0x43445350u;            /* "CDSP" */
 
 static constexpr uint16_t kRemotePid      = 5u; /* SMEM host CDSP */
 static constexpr uint16_t kItemIn         = 94u;
@@ -189,7 +191,7 @@ static PasState gPas{};
 static Image gDtbImg{}, gMainImg{};
 static Window gSmemW{}, gMutexW{}, gIpccW{}, gAossW{}, gRscW{};
 static QcomRpmhResource gCx{}, gMx{}, gNsp{};
-static QcomRpmhResource gCo0{}, gSh0{}, gMc0{}, gXo{};
+static QcomRpmhResource gCo0{}, gXo{};
 static uint32_t gCxMax = 0, gMxMax = 0, gNspMax = 0;
 static bool gRailsLookedUp = false;
 
@@ -347,27 +349,6 @@ static int openAndParseImage(Image &img, const char *path)
     return 0;
 }
 
-static bool drv2Acquire()
-{
-    for (unsigned step = 0; step < 200000u; ++step) {
-        uint32_t expected = 0u;
-        if (__atomic_compare_exchange_n(&sm8750_rpmh_drv2_owner, &expected, kDrv2TagCdsp,
-                                        false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-            return true;
-        IODelay(10);
-    }
-    IOLog("[piano-cdsp-pas] DRV-2 lock held by %#x for 2s\n",
-          __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE));
-    return false;
-}
-
-static void drv2Release()
-{
-    uint32_t expected = kDrv2TagCdsp;
-    (void)__atomic_compare_exchange_n(&sm8750_rpmh_drv2_owner, &expected, 0u,
-                                      false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
-}
-
 static bool lookupRails()
 {
     if (gRailsLookedUp) return true;
@@ -388,8 +369,6 @@ static bool lookupRails()
                      qcom_rpmh_level_index(&gMx, 0xFFFFFFFFu, &gMxMax) == 0 &&
                      qcom_rpmh_level_index(&gNsp, 0xFFFFFFFFu, &gNspMax) == 0);
     (void)qcom_cmd_db_find(copy, kCmdDbSize, "CO0", &gCo0);
-    (void)qcom_cmd_db_find(copy, kCmdDbSize, "SH0", &gSh0);
-    (void)qcom_cmd_db_find(copy, kCmdDbSize, "MC0", &gMc0);
     (void)qcom_cmd_db_find(copy, kCmdDbSize, "xo.lvl", &gXo);
     IOFree(copy, kCmdDbSize);
     if (ok) {
@@ -405,75 +384,69 @@ static bool lookupRails()
 
 static int rpmhSendLocked(const uint32_t *addrs, const uint32_t *vals, unsigned count, bool *outDone = nullptr)
 {
-    if (!gRscW.va || count == 0u || count > 4u) return -22;
-    if (!drv2Acquire()) return -16;
-    const QcomRscLayout layout = qcom_rsc_layout(gRscW.rd32(0));
-    constexpr unsigned kTcs = 1u;
-    const uint32_t irqBit = 1u << kTcs;
-    QcomRpmhWrite writes[20]{};
-    const unsigned n = qcom_rpmh_active_request(&layout, kTcs, addrs, vals, count, writes, 20u);
-    if (!n) {
-        drv2Release();
-        return -22;
+    if (count == 0u || count > 4u) return -22;
+    sm8750_rpmh_cmd batch[4]{};
+    for (unsigned i = 0; i < count; ++i) {
+        batch[i] = { addrs[i], vals[i], 1u };
     }
-
-    const uint32_t irqEn = gRscW.rd32(kRscTcsOff + 0u);
-    if ((irqEn & irqBit) == 0u) gRscW.wr32(kRscTcsOff + 0u, irqEn | irqBit);
-    gRscW.wr32(kRscTcsOff + layout.irq_clear, irqBit);
-    for (unsigned i = 0; i < n; ++i)
-        gRscW.wr32(kRscTcsOff + writes[i].offset, writes[i].value);
-
-    bool done = false;
-    for (unsigned t = 0; t < 200u; ++t) {
-        if (gRscW.rd32(kRscTcsOff + layout.irq_status) & irqBit) { done = true; break; }
-        IODelay(200);
-    }
-    const unsigned m = qcom_rpmh_finish(&layout, kTcs, writes, 20u);
-    for (unsigned i = 0; i < m; ++i)
-        gRscW.wr32(kRscTcsOff + writes[i].offset, writes[i].value);
-    drv2Release();
+    const int kr = sm8750_rpmh_write_batch(0u, batch, count);
+    const bool done = (kr == 0);
     if (outDone) *outDone = done;
-    return 0;
+    return done ? 0 : kr == 6 ? -16 : kr == 49 ? -60 : -5;
 }
 
 static int voteRails(uint32_t cxLvl, uint32_t mxLvl, uint32_t nspLvl)
 {
     if (!gRscW.va || !lookupRails()) return -2;
-    const uint32_t addrs[3] = { gCx.address, gMx.address, gNsp.address };
-    const uint32_t vals[3]  = { cxLvl, mxLvl, nspLvl };
+    /* Shared ARCs (cx.lvl, mxc.lvl) must use sm8750_rpmh_proxy_arc() so temporary CDSP
+     * bring-up votes do not overwrite HLOS/GPU wake_val entries in sm8750_rpmh_cache. */
+    const int krCx = sm8750_rpmh_proxy_arc(gCx.address, cxLvl);
+    if (krCx != 0) {
+        gPas.voteDone = 0u;
+        return krCx == 6 ? -16 : krCx == 49 ? -60 : -5;
+    }
+    const int krMx = sm8750_rpmh_proxy_arc(gMx.address, mxLvl);
+    if (krMx != 0) {
+        (void)sm8750_rpmh_proxy_arc(gCx.address, 0xFFFFFFFFu);
+        gPas.voteDone = 0u;
+        return krMx == 6 ? -16 : krMx == 49 ? -60 : -5;
+    }
     bool done = false;
-    const int rc = rpmhSendLocked(addrs, vals, 3u, &done);
+    const int rc = rpmhSendLocked(&gNsp.address, &nspLvl, 1u, &done);
+    if (rc != 0) {
+        (void)sm8750_rpmh_proxy_arc(gMx.address, 0xFFFFFFFFu);
+        (void)sm8750_rpmh_proxy_arc(gCx.address, 0xFFFFFFFFu);
+    }
     gPas.voteDone = done ? 1u : 0u;
     return rc;
 }
 
 static void releaseCdspProxyRails()
 {
-    /* Retain shared MXC (used by Iris VPU & DPU); release CX and NSP proxy votes. */
-    const uint32_t addrs[2] = { gCx.address, gNsp.address };
-    const uint32_t vals[2]  = { 0u, 0u };
+    /* Release shared CX/MXC proxy votes via 0xFFFFFFFFu (reverts to HLOS wake_val in
+     * sm8750_rpmh_cache without clobbering GPU/Iris/DPU), and clear CDSP-exclusive NSP. */
+    const int krCx = gCx.address ? sm8750_rpmh_proxy_arc(gCx.address, 0xFFFFFFFFu) : 0;
+    const int krMx = gMx.address ? sm8750_rpmh_proxy_arc(gMx.address, 0xFFFFFFFFu) : 0;
+    const uint32_t nspZero = 0u;
     bool done = false;
-    const int rc = rpmhSendLocked(addrs, vals, 2u, &done);
-    gPas.voteDone = done ? 1u : 0u;
-    IOLog("[piano-cdsp-pas] proxy rail release (retained MXC) rc=%d done=%u\n", rc, gPas.voteDone);
+    const int rc = gNsp.address ? rpmhSendLocked(&gNsp.address, &nspZero, 1u, &done) : 0;
+    gPas.voteDone = (krCx == 0 && krMx == 0 && done) ? 1u : 0u;
+    IOLog("[piano-cdsp-pas] proxy rail release (cx=%d mxc=%d nsp=%d) done=%u\n",
+          krCx, krMx, rc, gPas.voteDone);
 }
 
 static void voteBusAndXo(bool enable)
 {
     if (!gRscW.va || !lookupRails()) return;
-    uint32_t addrs[4]{};
-    uint32_t vals[4]{};
-    unsigned cnt = 0u;
-    if (enable) {
-        if (gCo0.address) { addrs[cnt] = gCo0.address; vals[cnt++] = 0x6FFFFFFFu; }
-        if (gSh0.address) { addrs[cnt] = gSh0.address; vals[cnt++] = 0x6FFFFFFFu; }
-        if (gMc0.address) { addrs[cnt] = gMc0.address; vals[cnt++] = 0x6FFFFFFFu; }
-        if (gXo.address)  { addrs[cnt] = gXo.address;  vals[cnt++] = 3u; }
-    } else {
-        if (gCo0.address) { addrs[cnt] = gCo0.address; vals[cnt++] = 0x40000000u; }
-        if (gXo.address)  { addrs[cnt] = gXo.address;  vals[cnt++] = 0u; }
+    /* Only vote CDSP-exclusive CO0 via the cached batch path (never overwrite shared SH0/MC0);
+     * route shared bi_tcxo (xo.lvl) through proxy_arc so release restores cached wake_val (3). */
+    if (gCo0.address) {
+        const uint32_t co0Val = enable ? 0x6FFFFFFFu : 0x40000000u;
+        (void)rpmhSendLocked(&gCo0.address, &co0Val, 1u);
     }
-    if (cnt > 0u) (void)rpmhSendLocked(addrs, vals, cnt);
+    if (gXo.address) {
+        (void)sm8750_rpmh_proxy_arc(gXo.address, enable ? 3u : 0xFFFFFFFFu);
+    }
 }
 
 static inline void voteNspPerf(bool enable, uint32_t level)

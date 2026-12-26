@@ -5,7 +5,53 @@
 /* The DRV-2 lock word (ARCHITECTURE 4.3.4). Every DRV-2 user defines it weak with this exact
  * name and type; the static kernel link coalesces the definitions into one word. */
 extern volatile uint32_t sm8750_rpmh_drv2_owner;
+#if !defined(ADRENO830_MACOS) || !defined(KERNEL)
 __attribute__((weak)) volatile uint32_t sm8750_rpmh_drv2_owner;
+#else
+struct sm8750_rpmh_cmd {
+    uint32_t addr;
+    uint32_t data;
+    uint32_t wait;
+};
+int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, unsigned count);
+int sm8750_rpmh_read_active(uint32_t addr, uint32_t *response);
+
+static int send_via_kernel(const Sm8750RpmhCmd *cmds, unsigned n, uint32_t wait_mask, Sm8750RpmhResult *result)
+{
+    struct sm8750_rpmh_cmd batch[Sm8750RpmhMaxCommands];
+    for (unsigned i = 0; i < n; i++) {
+        batch[i].addr = cmds[i].addr;
+        batch[i].data = cmds[i].data;
+        batch[i].wait = (wait_mask >> i) & 1u;
+    }
+    result->step = Sm8750RpmhStepProgram;
+    const int kr = sm8750_rpmh_write_batch(0u, batch, n);
+    if (kr == 0) {
+        result->step = Sm8750RpmhStepDone;
+        return Sm8750RpmhOk;
+    }
+    if (kr == 49)
+        return Sm8750RpmhTimeout;
+    if (kr == 6)
+        return Sm8750RpmhBusy;
+    return Sm8750RpmhIoError;
+}
+
+static int read_via_kernel(uint32_t addr, uint32_t *response, Sm8750RpmhResult *result)
+{
+    result->step = Sm8750RpmhStepProgram;
+    const int kr = sm8750_rpmh_read_active(addr, response);
+    if (kr == 0) {
+        result->step = Sm8750RpmhStepDone;
+        return Sm8750RpmhOk;
+    }
+    if (kr == 49)
+        return Sm8750RpmhTimeout;
+    if (kr == 6)
+        return Sm8750RpmhBusy;
+    return Sm8750RpmhIoError;
+}
+#endif
 
 /* DRV-2 registers outside the TCSes */
 enum {
@@ -335,6 +381,19 @@ int Sm8750RpmhArcLevel(const Sm8750RpmhArc *arc, uint32_t vlvl, uint32_t *hlvl)
         return Sm8750RpmhArgument;
     for (uint32_t h = 0; h < arc->count; h++) {
         if (arc->vlvl[h] >= vlvl) {
+            *hlvl = h;
+            return Sm8750RpmhOk;
+        }
+    }
+    return Sm8750RpmhRange;
+}
+
+int Sm8750RpmhArcEnableLevel(const Sm8750RpmhArc *arc, uint32_t *hlvl)
+{
+    if (!arc_usable(arc) || !hlvl)
+        return Sm8750RpmhArgument;
+    for (uint32_t h = 0; h < arc->count; h++) {
+        if (arc->vlvl[h] && arc->vlvl[h] != Sm8750RpmhRetention) {
             *hlvl = h;
             return Sm8750RpmhOk;
         }
@@ -701,6 +760,11 @@ static int run_active(const Sm8750RpmhIo *drv2, const Sm8750RpmhCmd *cmds, unsig
     for (unsigned i = 0; i < n; i++)
         if (!command_ok(&cmds[i]))
             return Sm8750RpmhArgument;
+#if defined(ADRENO830_MACOS) && defined(KERNEL)
+    if (response)
+        return n == 1 ? read_via_kernel(cmds[0].addr, response, result) : Sm8750RpmhArgument;
+    return send_via_kernel(cmds, n, wait_mask, result);
+#endif
     result->step = Sm8750RpmhStepLock;
     int rc = Sm8750RpmhDrv2Acquire(drv2, Sm8750RpmhLockOwnerGpu, &result->lock_waits);
     if (rc)
@@ -751,6 +815,32 @@ static int host_send(Sm8750RpmhHost *host, const Sm8750RpmhRequest *request)
     const int result=Sm8750RpmhSend(host->drv2, request, &host->last);
     if(result)host->failures++;
     return result;
+}
+
+int Sm8750RpmhHostGx(Sm8750RpmhHost *host, int on)
+{
+    uint32_t gfx = 0, gmxc = 0;
+    Sm8750RpmhRequest request = {{{0, 0}}, 0, 0};
+    int rc;
+    if (!host || !host->res)
+        return Sm8750RpmhArgument;
+    const Sm8750RpmhResources *res = host->res;
+    const int gmxc_present = arc_usable(&res->gmxc);
+    if (host->gx_on == (uint32_t)!!on)
+        return Sm8750RpmhOk;
+    if (on && ((rc = Sm8750RpmhArcEnableLevel(&res->gfx, &gfx)) ||
+               (gmxc_present && (rc = Sm8750RpmhArcEnableLevel(&res->gmxc, &gmxc)))))
+        return rc;
+    request.cmd[request.count++] = (Sm8750RpmhCmd){res->gfx.addr, gfx};
+    if (gmxc_present)
+        request.cmd[request.count++] = (Sm8750RpmhCmd){res->gmxc.addr, gmxc};
+    request.wait_mask = (1u << request.count) - 1;
+    if ((rc = host_send(host, &request)))
+        return rc;
+    host->gx_on = (uint32_t)!!on;
+    host->gfx_hlvl = gfx;
+    host->gmxc_hlvl = gmxc;
+    return Sm8750RpmhOk;
 }
 
 int Sm8750RpmhHostRails(Sm8750RpmhHost *host, int highest)
