@@ -850,14 +850,16 @@ static void health_arena(void)
     CHECK(PS_ARENA_DEFAULT == 0x9ee00000ull && PIANO_DSP_MEMORY_SENSORS_BYTES == SSR_ARENA_BYTES);
     CHECK(ps_arena_check(PS_ARENA_DEFAULT, SSR_ARENA_BYTES, &why) == 0 && !why);
     CHECK(PIANO_DSP_MEMORY_SENSORS + PIANO_DSP_MEMORY_SENSORS_BYTES == PIANO_DSP_MEMORY_AUDIO);
-    CHECK(PIANO_DSP_MEMORY_AUDIO + PIANO_DSP_MEMORY_AUDIO_BYTES == PIANO_DSP_MEMORY_CDSP);
+    CHECK(PIANO_DSP_MEMORY_AUDIO + PIANO_DSP_MEMORY_AUDIO_BYTES == PIANO_DSP_MEMORY_FINGERPRINT);
+    CHECK(PIANO_DSP_MEMORY_FINGERPRINT + PIANO_DSP_MEMORY_FINGERPRINT_BYTES == PIANO_DSP_MEMORY_CDSP);
     CHECK(PIANO_DSP_MEMORY_CDSP + PIANO_DSP_MEMORY_CDSP_BYTES == PIANO_DSP_MEMORY_BASE + PIANO_DSP_MEMORY_BYTES);
     CHECK(ps_arena_check(PS_ARENA_DEFAULT + 0x1000, SSR_ARENA_BYTES, &why) && strstr(why, "audio slice"));
+    CHECK(ps_arena_check(PIANO_DSP_MEMORY_FINGERPRINT, 0x1000, &why) && strstr(why, "fingerprint slice"));
     CHECK(ps_arena_check(PIANO_DSP_MEMORY_SPARE, 0x1000, &why) && strstr(why, "spare/CDSP slice"));
     CHECK(ps_arena_check(0x9d200000ull, 0x1000, &why) && strstr(why, "cdsp"));
     // the users named in the task: the console mailbox, the GPU's ZAP, PianoVideo, the ADSP's carveouts
     CHECK(ps_arena_check(0x9cb00000ull, SSR_ARENA_BYTES, &why) && strstr(why, "console mailbox"));
-    CHECK(ps_arena_check(0x9d1ff000ull, 0x2000, &why) && strstr(why, "console mailbox"));   // the page below the CDSP firmware
+    CHECK(ps_arena_check(0x9d1ff000ull, 0x2000, &why) && strstr(why, "console mailbox"));   // the page below the default
     CHECK(ps_arena_check(0x9b09a000ull, 0x1000, &why) && strstr(why, "ZAP"));
     CHECK(ps_arena_check(0x9c300000ull, SSR_ARENA_BYTES, &why) && strstr(why, "PianoVideo"));
     CHECK(ps_arena_check(0xb9000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "adspslpi"));

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>org.unixnu.piano-fingerprint</string>
+    <key>ProgramArguments</key>
+    <array><string>/private/var/piano/fingerprint/bin/piano-fpd</string></array>
+    <key>UserName</key><string>root</string>
+    <key>GroupName</key><string>wheel</string>
+    <key>ProcessType</key><string>Interactive</string>
+    <key>Sockets</key>
+    <dict>
+        <key>Fingerprint</key>
+        <dict>
+            <key>SockPathName</key><string>/var/run/org.unixnu.piano-fingerprint.sock</string>
+            <key>SockPathMode</key><integer>438</integer>
+        </dict>
+    </dict>
+</dict>
+</plist>
