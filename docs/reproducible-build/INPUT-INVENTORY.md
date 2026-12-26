@@ -1029,3 +1029,7 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 ### 2026-12-25 Fetch piano-uefi strictly by pinned commit SHA & apply_queue guard
 - `tooling/firmware/setup-mu.sh`: `18409641ef30fc01a93e82fd80349c4c7639237a9fd7a1ec98503fec6ca512cf` -> `a39bd620a7478d9d12a659a429663be43d308da2e883e84b3a84dd5a4292f7aa` (4893 bytes, Class A, `committed`)
 - `tools/tests/test_linux_clean_clone_build.py`: `20dffe06cec4ff02331616ca5608977eab6a1e745ae97b1f65277c49bb83e483` -> `def5dbd7a48e1597ad3873494baf4098b0106b2448761da9b3501130f2509a96` (31745 bytes, Class A, `committed`)
+
+### 2026-12-26 Rebase `feat/v075-silk-multiboot` onto `main` (`e06996d8`) — Merged Hash Sync
+- `tooling/linux/deploy-esp-multiboot.py`: `f485d0e7e62c660d010f87ca8e6b73ae25b64defcbf06557ffe691dbdbb24b47` -> `aa7968e8c902b00a0c0531d2370ba37ee7429104b9d5dcb028461ce5f9eb640f` (23203 bytes, Class A, `committed`)
+- `tools/tests/test_full_parity_userland_and_esp.py`: `9441e15701f09d2435800388276b7917e7863f68f0fc2a10de2378d8e702ce72` -> `493364874019a84647e387a59ce2ac489611818b72b98115881a69cf53b80be1` (100816 bytes, Class A, `committed`)
