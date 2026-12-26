@@ -2282,8 +2282,8 @@
     },
     {
       "path": "configs/profiles/piano-120hz-v2.toml",
-      "old_sha256": "1a32da60711a30cf737518b49781e36555add260599bfda9fddd86fd6adedf75",
-      "new_sha256": "31c2021001df13894cdd57148b93c0aa9431c3fdf1867962d0111d7f819ba3ab",
+      "old_sha256": "31c2021001df13894cdd57148b93c0aa9431c3fdf1867962d0111d7f819ba3ab",
+      "new_sha256": "7c51b4a826b38d0d0656c77471f95e2b46151248a90da46e4eca438576904720",
       "source": "public-main",
       "class": "A",
       "status": "committed"

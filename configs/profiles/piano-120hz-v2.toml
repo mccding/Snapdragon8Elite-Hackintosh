@@ -164,4 +164,5 @@ args = [
   "piano-outside-pil=1" ,
   "piano-gpu-app-inflight=2" ,
   "piano-cdsp=2" ,
+  "piano-input=1" ,
 ]

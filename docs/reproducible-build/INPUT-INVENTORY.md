@@ -1045,3 +1045,6 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 - `README.md`: `386d682ede2fabbd793ea88a957c9ba7f33d7fe2299897701ece43b1f0a7c8d4` -> `895b6e4a8af2793ca19431393037c92f27e0329f1bf7433d7d74fa6dd65545db` (17458 bytes, Class A, `committed`)
 - `tooling/linux/deploy-esp-multiboot.py`: `76c5b84bbd22471657cbc4fadbc0b7dde9c928a8f5f8ccc93fe5357b16da8614` -> `284d998d75ecaa804a37060272cc0b20284ef60fa0d0871e2d52beb5f8cd9722` (31297 bytes, Class A, `committed`)
 - `tools/tests/test_full_parity_userland_and_esp.py`: `3891bfbb8217c7dcbcd0a3d391d69ff2b87d13a7c28bf8c74f8a4eeb6d1ddcaf` -> `5319854e97a61e55a4a51efe90584f23bbf082d1d6abc86a206ca19ec9c86b87` (112037 bytes, Class A, `committed`)
+
+### 2026-12-26 Enable Physical Buttons (`piano-input=1`) by Default
+- `configs/profiles/piano-120hz-v2.toml`: `31c2021001df13894cdd57148b93c0aa9431c3fdf1867962d0111d7f819ba3ab` -> `7c51b4a826b38d0d0656c77471f95e2b46151248a90da46e4eca438576904720` (5093 bytes, Class A, `committed`)
