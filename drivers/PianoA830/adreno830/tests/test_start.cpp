@@ -256,6 +256,11 @@ int Sm8750RpmhHostCn0(Sm8750RpmhHost *host)
     host->held|=Sm8750RpmhHeldCn0;
     return Sm8750RpmhOk;
 }
+int Sm8750RpmhHostGx(Sm8750RpmhHost *host,int on)
+{
+    if(host)host->gx_on=on?1u:0u;
+    return Sm8750RpmhOk;
+}
 #ifdef ADRENO830_MACOS
 int Sm8750RpmhHostRailsIdle(Sm8750RpmhHost *host,uint32_t vlvl)   /* UniXNU-piano (A830Idle.h): piano-gpu-idle=2 only */
 {

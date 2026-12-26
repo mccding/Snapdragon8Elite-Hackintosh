@@ -1928,7 +1928,6 @@ IOReturn stageGmu(Adreno830Device *d,Adreno830Failure *f)
         recordGmu();
         if(r==kIOReturnSuccess) {
             const int gxRc=Sm8750RpmhHostGx(&d->host,0);
-            recordTcs(d->host.last);
             if(gxRc!=Sm8750RpmhOk)
                 return refuse(f,A830S5StepGx,A830ReasonRpmh,d->host.last.step,uint64_t(int64_t(gxRc)),d->host.last.tcs,
                               kIOReturnIOError);
@@ -2456,7 +2455,6 @@ IOReturn opCxPowerOn(void *)
 IOReturn opGxSupply(void *,bool on)
 {
     const int rc=Sm8750RpmhHostGx(&g830.host,on?1:0);
-    recordTcs(g830.host.last);
     return rc==Sm8750RpmhOk?kIOReturnSuccess:kIOReturnIOError;
 }
 bool opCxLostFound(void *)

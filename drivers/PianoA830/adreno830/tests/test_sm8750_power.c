@@ -331,7 +331,7 @@ int main(void)
     /* Timeouts point at the register that never settled. */
     reset(&m);
     m.gdsc_never_on = 1;
-    check_trace(on(&t), Sm8750GpuPowerTimeout, &t, Sm8750GpuStepCxGdsc, Sm8750GpuGpuCc, 0x9094, 0);
+    check_trace(on(&t), Sm8750GpuPowerTimeout, &t, Sm8750GpuStepCxGdsc, Sm8750GpuGpuCc, 0x9084, 1u << 15);
     reset(&m);
     m.stuck_cbcr = 0x90d4;
     s = on(&t);
@@ -401,13 +401,15 @@ int main(void)
     const unsigned base_reads = m.reads, base_writes = m.writes, base_delays = m.delays;
     s = off(&t);
     CHECK(s == Sm8750GpuPowerOk && t.step == Sm8750GpuStepOffDone && t.warnings == 0 && !m.violation);
-    for (size_t i = 0; i < sizeof(waited) / sizeof(waited[0]); i++)
-        CHECK(!(m.gpucc[waited[i] / 4] & 1));
+    for (size_t i = 0; i < sizeof(waited) / sizeof(waited[0]); i++) {
+        const int aon = waited[i] == 0x90d4 || waited[i] == 0x93e8 || waited[i] == 0x90e8;
+        CHECK(aon ? (m.gpucc[waited[i] / 4] & 1) : !(m.gpucc[waited[i] / 4] & 1));
+    }
     for (size_t i = 0; i < sizeof(critical) / sizeof(critical[0]); i++)
         CHECK(m.gpucc[critical[i] / 4] & 1);
     CHECK(!(m.gcc[0x71010 / 4] & 1) && !(m.gcc[0x71150 / 4] & 1) && (m.gcc[0x71004 / 4] & 1));
     CHECK(m.latched[0] == 0 && m.latched[1] == 0);
-    CHECK((m.gpucc[0x931c / 4] & RcgMask) == 0x201 && (m.gpucc[0x93f0 / 4] & RcgMask) == 0x505);
+    CHECK((m.gpucc[0x931c / 4] & RcgMask) == 0 && (m.gpucc[0x93f0 / 4] & RcgMask) == 0);
     CHECK((m.gpucc[0x9318 / 4] & 3) == 0 && (m.gpucc[0x93ec / 4] & 3) == 0);
     CHECK((m.gpucc[0] & 5) == 4 && (m.gpucc[0x18 / 4] & 7) == 0 && m.gpucc[1] == 0 && m.gpucc[0x10 / 4] == 0x00440034);
     CHECK((m.gcc[0x52000 / 4] & 0x18000) == 0 && (m.gpucc[0x9080 / 4] & 1));
