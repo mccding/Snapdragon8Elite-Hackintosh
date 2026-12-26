@@ -144,6 +144,19 @@ fastboot boot boot-piano-macos-ram-<variant>.img
   3. 升级完成后重启进 Fastboot，执行 `fastboot boot <新镜像>` 即可直接进桌面。
   4. **若忘记提前更新、已卡在 Apple 进度条的急救方法**：无需重装或清盘——保持 USB 线连接宿主电脑，通过 USB 调试串口 root shell（如 macOS 主机 `/dev/cu.usbmodem*`）补跑一次 `sudo sh apply-update.sh`，再重启进 Fastboot 重新引导即可无损恢复。
 
+### 完整功能复刻必看（AirDrop / Hexagon NPU / 4 系统多引导）
+
+1. **AirDrop / 隔空投送完整生效前提**：
+   - 构建时务必填入有效的个人苹果三码（`--serial` / `--mlb` / `--rom`，且 `ROM` 与真实网卡身份对齐；公开仓严守隐私不自带三码）；
+   - 完整跑完 `tooling/linux/build-all-linux.sh` 的 `parity` 步骤（提取并重签 `bluetoothd` + 写入 TrustCache），进入 macOS 后以 root 执行生成的 `sudo sh apply-update.sh` 刷入 `userland-update.tar` 并重启。
+2. **Hexagon NPU（CDSP / 实况文本）完整生效前提**：
+   - `build-all-linux.sh` 仅在编译机装有支持 `--target=hexagon` 的 `clang` **且** 提供了从本机提取的 `dsp` 分区镜像（`tooling/cdsp-npu/extract_dsp_ext4.py`，或通过 `PIANO_DSP_IMG` / `PIANO_DSP_DIR` 指定；高通私有固件受版权限制，仓库不附带）时才会编入 `piano-npud` 与 Hexagon DSP 运行时；
+   - 若缺少 Hexagon `clang`，脚本会提示跳过而不报错，需先装齐工具链与 `dsp` 固件再重新编包。
+3. **脱机 4 系统多引导安装（Silk 60 FPS 菜单：`macOS / HyperOS / Linux / Fastboot`）**：
+   - `build-all-linux.sh` 默认产出的是 `fastboot boot` 临时 RAM 镜像。如需脱机开机直出 4 项多启动菜单：
+     1. 使用 `tooling/switch/pack-selector.py` 将本机原厂 Android `boot.img` + `firmware/selector` + 新版 `PIANO.fd` 合并为双启动 `boot.img`，并刷入当前活动的 `boot` 槽位；
+     2. 在 Linux 下挂载 FAT32 ESP（如 `/boot/efi`），运行 `tooling/linux/deploy-esp-multiboot.py` 写入 `EFI/UniXNU/`（自动探测 `adopted` 内存模式，支持 `--data-store-lba`、`--linux-kernel` / `--linux-dtb`）。
+
 `build.sh`、`verify.sh` 与容器化构建仍在进行中，见 [docs/reproducible-build/PLAN.md](docs/reproducible-build/PLAN.md)。
 
 ### AI Agent 机械执行清单（零 SSH 假设）

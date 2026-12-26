@@ -143,6 +143,19 @@ fastboot boot boot-piano-macos-ram-<variant>.img
   3. Reboot into Fastboot and run `fastboot boot <new-image.img>`.
   4. **Recovery if you already booted the new image and stalled on the Apple progress bar**: no wipe or reinstall needed — keep USB connected, open the USB debug serial root shell (e.g., `/dev/cu.usbmodem*` on macOS), run `sudo sh apply-update.sh`, and reboot/re-boot the new image.
 
+### Essential Steps for Full Parity (AirDrop / Hexagon NPU / 4-OS Multi-Boot)
+
+1. **AirDrop**:
+   - Provide your own valid Apple 3-codes (`--serial` / `--mlb` / `--rom`, with `ROM` aligned to the real Wi-Fi/BT adapter identity; the public repository never ships 3-codes);
+   - Complete the `parity` step in `tooling/linux/build-all-linux.sh` (extracts and re-signs `bluetoothd` and updates the TrustCache), then boot macOS, run `sudo sh apply-update.sh` from `userland-update.tar`, and reboot.
+2. **Hexagon NPU (CDSP / Live Text)**:
+   - `build-all-linux.sh` only builds and bundles `piano-npud` and the Hexagon DSP runtime when the build host has a `clang` supporting `--target=hexagon` **and** a `dsp` partition dump extracted from your own tablet (`tooling/cdsp-npu/extract_dsp_ext4.py`, or `PIANO_DSP_IMG` / `PIANO_DSP_DIR`; proprietary Qualcomm firmware is not shipped in this repository);
+   - If Hexagon `clang` is missing, the script skips NPU with a notice rather than failing — install the toolchain and supply the `dsp` image, then rebuild.
+3. **Offline 4-OS Multi-Boot Menu (Silk 60 FPS: `macOS / HyperOS / Linux / Fastboot`)**:
+   - `build-all-linux.sh` defaults to producing a temporary `fastboot boot` RAM image. To boot directly into the 4-entry menu without a host PC:
+     1. Run `tooling/switch/pack-selector.py` to combine your stock Android `boot.img` + `firmware/selector` + the new `PIANO.fd` into a dual-boot `boot.img`, and flash it to your active `boot` slot;
+     2. Under Linux, mount the FAT32 ESP (e.g. `/boot/efi`) and run `tooling/linux/deploy-esp-multiboot.py` to populate `EFI/UniXNU/` (auto-detects `adopted` memory mode; supports `--data-store-lba`, `--linux-kernel` / `--linux-dtb`).
+
 `build.sh`, `verify.sh` and the containerized build are in progress — see [docs/reproducible-build/PLAN.md](docs/reproducible-build/PLAN.md).
 
 ## Repository Layout

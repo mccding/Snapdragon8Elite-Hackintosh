@@ -1033,3 +1033,6 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 ### 2026-12-26 Rebase `feat/v075-silk-multiboot` onto `main` (`e06996d8`) — Merged Hash Sync
 - `tooling/linux/deploy-esp-multiboot.py`: `f485d0e7e62c660d010f87ca8e6b73ae25b64defcbf06557ffe691dbdbb24b47` -> `aa7968e8c902b00a0c0531d2370ba37ee7429104b9d5dcb028461ce5f9eb640f` (23203 bytes, Class A, `committed`)
 - `tools/tests/test_full_parity_userland_and_esp.py`: `9441e15701f09d2435800388276b7917e7863f68f0fc2a10de2378d8e702ce72` -> `493364874019a84647e387a59ce2ac489611818b72b98115881a69cf53b80be1` (100816 bytes, Class A, `committed`)
+
+### 2026-12-26 Trilingual README Full-Parity Steps (AirDrop / Hexagon NPU / 4-OS Multi-Boot)
+- `README.md`: `f1fe0da10ec9005da956b9ac0ebe5226d25ee0f295dacbde3ab4b5021c60a0c6` -> `386d682ede2fabbd793ea88a957c9ba7f33d7fe2299897701ece43b1f0a7c8d4` (16920 bytes, Class A, `committed`)
