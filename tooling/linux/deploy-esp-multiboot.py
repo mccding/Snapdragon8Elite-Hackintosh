@@ -17,6 +17,7 @@ PC every day. Pure Python, zero third-party dependencies, safe & idempotent:
   5. NEVER writes 3-codes, MACs, serials or personal LBAs (the store LBA only via --data-store-lba).
 
     deploy-esp-multiboot.py --esp-mount /boot/efi --kc KC --adt ADT --trust TRUST --seed SEED [--gpuaddon PATH]
+                            [--pogo-fw PATH]
                             [--firmware-dir DIR] [--profile PATH] [--mem-mode auto|adopted|standard]
                             [--data-store-lba N] [--root-part NAME]
                             [--linux-kernel K] [--linux-dtb D] [--linux-root PART] [--logo-bmp BMP]
@@ -152,13 +153,64 @@ def boot_args(profile_path, root_part, data_store_lba, mem_mode='standard', spli
     return ' '.join(args)
 
 
-def discover_gpuaddon(explicit, sources, ram_dir=None):
-    """Locate kernel.macho.gpuaddon from --gpuaddon, next to --adt/--kc, or inside --ram-dir."""
+POGO_FW_CANDIDATES = (
+    Path('/lib/firmware/nanosic/piano/MCU_Upgrade.bin'),
+    Path('/lib/firmware/nanosic/MCU_Upgrade.bin'),
+)
+
+
+def discover_pogo_fw(explicit):
+    """Locate magnetic keyboard firmware MCU_Upgrade.bin from --pogo-fw or standard Linux firmware paths."""
+    if explicit is not None:
+        path = Path(explicit).resolve()
+        if not path.is_file():
+            raise SystemExit(f'--pogo-fw {explicit}: no such file')
+        return path
+    for cand in POGO_FW_CANDIDATES:
+        if cand.is_file():
+            return cand.resolve()
+    return None
+
+
+def adt_gpuaddon_slot(adt_path):
+    """Return True/False when ADT_PATH is a valid Apple Device Tree with/without /chosen/memory-map/GpuAddon,
+    or None when ADT_PATH is absent or not a parseable ADT."""
+    if adt_path is None:
+        return None
+    path = Path(adt_path)
+    if not path.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location('piano_adt_dump', D / 'tooling/adt/adt-dump.py')
+        adt_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adt_mod)
+        _, children = adt_mod.parse_tree(path.read_bytes())
+    except Exception:
+        return None
+    for props, grandchildren in children:
+        if dict(props).get('name', b'').rstrip(b'\0') != b'chosen':
+            continue
+        for child_props, _ in grandchildren:
+            named = dict(child_props)
+            if named.get('name', b'').rstrip(b'\0') == b'memory-map':
+                return 'GpuAddon' in named
+        return False
+    return None
+
+
+def discover_gpuaddon(explicit, sources, ram_dir=None, adt_slot=None):
+    """Locate kernel.macho.gpuaddon from --gpuaddon, next to --adt/--kc, or inside --ram-dir,
+    enforcing DarwinBoot's biconditional (/chosen/memory-map/GpuAddon <=> kernel.macho.gpuaddon)."""
     if explicit is not None:
         path = Path(explicit).resolve()
         if not path.is_file():
             raise SystemExit(f'--gpuaddon {explicit}: no such file')
+        if adt_slot is False:
+            raise SystemExit(f'--gpuaddon {explicit}: {sources.get("adt")} has no /chosen/memory-map GpuAddon slot '
+                             '(DarwinBoot refuses an addon without the slot)')
         return path
+    if adt_slot is False:
+        return None
     candidates = []
     for role in ('adt', 'kc'):
         src = sources.get(role)
@@ -174,6 +226,9 @@ def discover_gpuaddon(explicit, sources, ram_dir=None):
     for cand in candidates:
         if cand.is_file():
             return cand.resolve()
+    if adt_slot is True:
+        raise SystemExit(f'{sources.get("adt")}: ADT has /chosen/memory-map GpuAddon slot, '
+                         'but kernel.macho.gpuaddon was not found; pass --gpuaddon')
     return None
 
 
@@ -183,7 +238,7 @@ def entry_text(entry):
 
 def toml_text(entries, logo=False):
     ui = ('[ui]\ntitle = "Xiaomi Pad 8 Pro"\nlayout = "landscape"\nboot_splash = true\nsplash_hold_ms = 0\n'
-          + ('logo_bmp = "logo.bmp"\n' if logo else ''))
+          + ('logo = true\nlogo_bmp = "logo.bmp"\n' if logo else ''))
     head = ('# Pure UniXNU Multi-OS menu for Xiaomi Pad 8 Pro (tooling/linux/deploy-esp-multiboot.py).\n'
             '# macOS (this deploy), HyperOS (android), Linux (when present) and ABL fastboot switch in the UniXNU UEFI menu.\n'
             'version = 1\n[boot]\ntimeout = 5\ndefault = "macos"\nconnect_all = true\n' + ui + '[kits]\nautoload = false\n')
@@ -388,6 +443,7 @@ def main():
     win_opt.add_argument('--windows-efi', default=None, metavar='PATH',
                          help='explicit Windows UEFI loader path (e.g. \\EFI\\Microsoft\\Boot\\bootmgfw.efi)')
     win_opt.add_argument('--no-windows', action='store_true', help='omit the Windows entry even if bootmgfw.efi is present')
+    p.add_argument('--pogo-fw', type=Path, default=None, help='optional magnetic keyboard firmware MCU_Upgrade.bin (auto-detected under /lib/firmware/nanosic/)')
     p.add_argument('--logo-bmp', type=Path, help='a boot logo BMP (copied to EFI/UniXNU/logo.bmp)')
     p.add_argument('--keep-prev', action='store_true', help='back the current payloads up to Payloads/previous/ + a macos-prev entry')
     p.add_argument('--dry-run', action='store_true', help='print the full plan and the generated unixnu.toml; write nothing')
@@ -425,7 +481,9 @@ def main():
         resolved_mem_mode = a.mem_mode
     split_set = adt_boot_args_set(sources.get('adt'))
     args_line = boot_args(a.profile, root_part, data_store_lba, mem_mode=resolved_mem_mode, split_boot_args=split_set)
-    gpuaddon = discover_gpuaddon(a.gpuaddon, sources, ram_dir=a.ram_dir)
+    addon_slot = adt_gpuaddon_slot(sources.get('adt'))
+    gpuaddon = discover_gpuaddon(a.gpuaddon, sources, ram_dir=a.ram_dir, adt_slot=addon_slot)
+    pogo_fw = discover_pogo_fw(a.pogo_fw)
 
     esp = a.esp_mount.resolve() if a.esp_mount else None
     root_dir = (esp / ROOT) if esp else None
@@ -454,10 +512,17 @@ def main():
         elif esp is not None and esp.is_dir():
             windows = detect_windows(esp)
 
-    def entries_with(prev):
+    def prev_boot_args(prev_adt_path):
+        if not prev_adt_path or not Path(prev_adt_path).is_file():
+            return args_line
+        prev_mem = ('adopted' if adt_has_memory_adoption(prev_adt_path) else 'standard') if a.mem_mode == 'auto' else resolved_mem_mode
+        return boot_args(a.profile, root_part, data_store_lba, mem_mode=prev_mem, split_boot_args=adt_boot_args_set(prev_adt_path))
+
+    def entries_with(prev, prev_args=None):
         rows = [macos_entry(args_line)]
         if prev:
-            rows.append(macos_entry(args_line, path=f'{PREV}/kernel.macho',
+            rows.append(macos_entry(prev_args if prev_args is not None else args_line,
+                                    path=f'{PREV}/kernel.macho',
                                     initrd=f'{PREV}/scratch-data.img',
                                     title='macOS (previous)', ident='macos-prev'))
         rows.append(android_entry())
@@ -468,10 +533,13 @@ def main():
         rows.append(fastboot_entry())
         return rows
 
+    has_logo = bool(a.logo_bmp or (esp is not None and (root_dir / 'logo.bmp').is_file()))
+
     if a.dry_run:
         prev = bool(a.keep_prev and esp is not None and (root_dir / 'kernel.macho').is_file())
+        dry_prev_args = prev_boot_args(root_dir / 'kernel.macho.adt') if prev else None
         missing = [role for role, _n, _m in ROLES if role not in sources]
-        detected_ids = [e['id'] for e in entries_with(prev)]
+        detected_ids = [e['id'] for e in entries_with(prev, dry_prev_args)]
         print('== dry run: nothing is written ==')
         print(f'  entries: {", ".join(detected_ids)}')
         print(f'  data-store-lba: {data_store_lba if data_store_lba is not None else "unset"} ({lba_source})')
@@ -481,8 +549,16 @@ def main():
             print(f'  {ROOT}/{name} <- {src}' if src else f'  {ROOT}/{name} <- (no source: {", ".join(missing) or "?"})')
         if gpuaddon is not None:
             print(f'  {ROOT}/kernel.macho.gpuaddon <- {gpuaddon}')
+        elif esp is not None and (root_dir / 'kernel.macho.gpuaddon').is_file():
+            print(f'  {ROOT}/kernel.macho.gpuaddon -> (remove stale addon)')
+        if pogo_fw is not None:
+            print(f'  {ROOT}/MCU_Upgrade.bin <- {pogo_fw}')
+        else:
+            print('  note: MCU_Upgrade.bin not found (optional magnetic keyboard firmware; pass --pogo-fw if needed)')
         if a.logo_bmp:
             print(f'  {ROOT}/logo.bmp <- {a.logo_bmp}')
+        elif has_logo:
+            print(f'  {ROOT}/logo.bmp (existing; logo = true enabled)')
         if a.firmware_dir and a.firmware_dir.is_dir():
             print(f'  {PAYLOADS}/PianoAudio/fs19xx.fsm + {PAYLOADS}/PianoVideo/* <- {a.firmware_dir}')
         if a.keep_prev:
@@ -491,7 +567,7 @@ def main():
         if esp is not None and (root_dir / 'unixnu.toml').is_file():
             print(f'  {ROOT}/unixnu.toml.bak-<timestamp> <- the current unixnu.toml')
         print('--- unixnu.toml ---')
-        print(toml_text(entries_with(prev), logo=bool(a.logo_bmp)), end='')
+        print(toml_text(entries_with(prev, dry_prev_args), logo=has_logo), end='')
         return 0
 
     if esp is None:
@@ -515,8 +591,11 @@ def main():
                 copy_verified(current, root_dir / PREV / name, mode, guard)
                 backed_prev = True
         current_addon = root_dir / 'kernel.macho.gpuaddon'
+        prev_addon = root_dir / PREV / 'kernel.macho.gpuaddon'
         if current_addon.is_file():
-            copy_verified(current_addon, root_dir / PREV / 'kernel.macho.gpuaddon', 0o644, guard)
+            copy_verified(current_addon, prev_addon, 0o644, guard)
+        elif prev_addon.is_file():
+            prev_addon.unlink()
         if not backed_prev:
             print('note: --keep-prev found no current payloads to back up (fresh ESP)')
 
@@ -524,9 +603,19 @@ def main():
         digest = copy_verified(sources[role], root_dir / name, mode, guard)
         print(f'{ROOT}/{name}: {digest[:16]} <- {sources[role]}')
 
+    dest_addon = root_dir / 'kernel.macho.gpuaddon'
     if gpuaddon is not None:
-        digest = copy_verified(gpuaddon, root_dir / 'kernel.macho.gpuaddon', 0o644, guard)
+        digest = copy_verified(gpuaddon, dest_addon, 0o644, guard)
         print(f'{ROOT}/kernel.macho.gpuaddon: {digest[:16]} <- {gpuaddon}')
+    elif dest_addon.is_file():
+        dest_addon.unlink()
+        print(f'{ROOT}/kernel.macho.gpuaddon: removed stale addon (current ADT carries none)')
+
+    if pogo_fw is not None:
+        digest = copy_verified(pogo_fw, root_dir / 'MCU_Upgrade.bin', 0o644, guard)
+        print(f'{ROOT}/MCU_Upgrade.bin: {digest[:16]} <- {pogo_fw}')
+    else:
+        print('note: MCU_Upgrade.bin not found (optional magnetic keyboard firmware; pass --pogo-fw if needed)')
 
     if a.firmware_dir:
         firmware = Path(a.firmware_dir)
@@ -557,7 +646,8 @@ def main():
         backup = root_dir / f'unixnu.toml.bak-{stamp}'
         shutil.copyfile(toml_path, backup)
         print(f'{ROOT}/{backup.name}: the previous unixnu.toml kept')
-    text = toml_text(entries_with(backed_prev), logo=bool(a.logo_bmp))
+    prev_args = prev_boot_args(root_dir / PREV / 'kernel.macho.adt') if backed_prev else None
+    text = toml_text(entries_with(backed_prev, prev_args), logo=has_logo)
     atomic_write(toml_path, text.encode(), 0o644)
     if toml_path.read_text() != text:
         raise SystemExit(f'{ROOT}/unixnu.toml: read-back differs after the write')

@@ -143,18 +143,20 @@ fastboot boot boot-piano-macos-ram-<variant>.img
   3. 升級完成後重啟進入 Fastboot，執行 `fastboot boot <新映像>` 即可直接進入桌面。
   4. **若忘記提前更新、已卡在 Apple 進度條的急救方式**：無需重裝或清盤——保持 USB 連線，透過 USB 除錯序列埠 root shell（如 macOS 主機 `/dev/cu.usbmodem*`）補跑一次 `sudo sh apply-update.sh`，再重啟進 Fastboot 重新引導即可無損恢復。
 
-### 完整功能復刻必看（AirDrop / Hexagon NPU / 4 系統多引導）
+### 完整功能復刻必看（使用者層升級 / AirDrop / Hexagon NPU / 4 系統多引導）
 
-1. **AirDrop / 隔空投送完整生效前提**：
+1. **每次升級/部署必做：更新使用者層（`userland-update.tar` + `sudo sh apply-update.sh`）**：
+   - 僅替換核心或引導映像而不執行 `apply-update.sh`，會漏掉 1080p30 攝影機擴充、AirDrop 藍牙修補、NPU 常駐程式、新版 Metal V2 以及舊元件的清理；請在目前可進入的 macOS 下解壓並執行 `sudo sh apply-update.sh` 後再重啟引導新映像。
+2. **AirDrop / 隔空投送完整生效前提**：
    - 建置時務必填入有效的個人蘋果三碼（`--serial` / `--mlb` / `--rom`，且 `ROM` 與真實網卡身分對齊；公開倉嚴守隱私不內建三碼）；
    - 完整跑完 `tooling/linux/build-all-linux.sh` 的 `parity` 步驟（擷取並重簽 `bluetoothd` + 寫入 TrustCache），進入 macOS 後以 root 執行產生的 `sudo sh apply-update.sh` 刷入 `userland-update.tar` 並重新開機。
-2. **Hexagon NPU（CDSP / 實況文字）完整生效前提**：
+3. **Hexagon NPU（CDSP / 實況文字）完整生效前提**：
    - `build-all-linux.sh` 僅在建置機裝有支援 `--target=hexagon` 的 `clang` **且** 提供了從本機擷取的 `dsp` 分區映像（`tooling/cdsp-npu/extract_dsp_ext4.py`，或透過 `PIANO_DSP_IMG` / `PIANO_DSP_DIR` 指定；高通私有韌體受版權限制，倉庫不附帶）時才會編入 `piano-npud` 與 Hexagon DSP 執行期；
    - 若缺少 Hexagon `clang`，腳本會提示略過而不報錯，需先裝齊工具鏈與 `dsp` 韌體再重新編包。
-3. **離線 4 系統多引導安裝（Silk 60 FPS 選單：`macOS / HyperOS / Linux / Fastboot`）**：
+4. **離線 4 系統多引導安裝（Silk 60 FPS 選單：`macOS / HyperOS / Linux / Fastboot`）**：
    - `build-all-linux.sh` 預設產出的是 `fastboot boot` 臨時 RAM 映像。如需離線開機直出 4 項多啟動選單：
      1. 使用 `tooling/switch/pack-selector.py` 將本機原廠 Android `boot.img` + `firmware/selector` + 新版 `PIANO.fd` 合併為雙啟動 `boot.img`，並刷入目前作用中的 `boot` 槽位；
-     2. 在 Linux 下掛載 FAT32 ESP（如 `/boot/efi`），執行 `tooling/linux/deploy-esp-multiboot.py` 寫入 `EFI/UniXNU/`（自動偵測 `adopted` 記憶體模式，支援 `--data-store-lba`、`--linux-kernel` / `--linux-dtb`）。
+     2. 在 Linux 下掛載 FAT32 ESP（如 `/boot/efi`），執行 `tooling/linux/deploy-esp-multiboot.py` 寫入 `EFI/UniXNU/`（自動偵測 `adopted` 記憶體模式、自動帶入磁吸鍵盤韌體 `/lib/firmware/nanosic/piano/MCU_Upgrade.bin`，支援 `--data-store-lba`、`--linux-kernel` / `--linux-dtb` 與 `--logo-bmp` 自訂開機圖）。
 
 `build.sh`、`verify.sh` 與容器化建置仍在進行中，見 [docs/reproducible-build/PLAN.md](docs/reproducible-build/PLAN.md)。
 

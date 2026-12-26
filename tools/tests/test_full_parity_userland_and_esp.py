@@ -614,6 +614,114 @@ class DeployEspTests(unittest.TestCase):
         self.assertNotEqual(r_miss.returncode, 0)
         self.assertIn('no such file', r_miss.stdout + r_miss.stderr)
 
+        # Re-deploying without gpuaddon backs up the old addon under --keep-prev and removes stale root kernel.macho.gpuaddon.
+        r_re = run_deploy([*self.base_args(), '--esp-mount', esp, '--keep-prev'])
+        self.assertEqual(r_re.returncode, 0, r_re.stderr)
+        self.assertFalse((esp / 'EFI/UniXNU/kernel.macho.gpuaddon').exists())
+        self.assertEqual((esp / 'EFI/UniXNU/Payloads/previous/kernel.macho.gpuaddon').read_bytes(), b'explicit-addon')
+        r_re2 = run_deploy([*self.base_args(), '--esp-mount', esp, '--keep-prev'])
+        self.assertEqual(r_re2.returncode, 0, r_re2.stderr)
+        self.assertFalse((esp / 'EFI/UniXNU/Payloads/previous/kernel.macho.gpuaddon').exists())
+
+        # Slotted vs slotless real ADT enforcement (DarwinBoot EFI_COMPROMISED_DATA guard).
+        def _mm_adt(with_slot):
+            def prop(name, val):
+                name_b = name.encode('ascii')[:32].ljust(32, b'\x00')
+                pad = (-len(val)) & 3
+                return name_b + struct.pack('<I', len(val)) + val + (b'\x00' * pad)
+            mm_props = [prop('name', b'memory-map\x00')] + ([prop('GpuAddon', b'\x00' * 16)] if with_slot else [])
+            mm = struct.pack('<II', len(mm_props), 0) + b''.join(mm_props)
+            ch = struct.pack('<II', 1, 1) + prop('name', b'chosen\x00') + mm
+            return struct.pack('<II', 1, 1) + prop('name', b'device-tree\x00') + ch
+
+        slotted = self.base / 'slotted.adt'
+        slotted.write_bytes(_mm_adt(True))
+        r_need = run_deploy(['--profile', self.profile, '--kc', self.payloads['kc'], '--adt', slotted,
+                             '--trust', self.payloads['trust'], '--seed', self.payloads['seed'], '--dry-run'])
+        self.assertNotEqual(r_need.returncode, 0)
+        self.assertIn('GpuAddon slot', r_need.stdout + r_need.stderr)
+
+        slotless = auto_dir / 'slotless.adt'
+        slotless.write_bytes(_mm_adt(False))
+        r_skip = run_deploy(['--profile', self.profile, '--kc', kc, '--adt', slotless,
+                             '--trust', self.payloads['trust'], '--seed', self.payloads['seed'], '--dry-run'])
+        self.assertEqual(r_skip.returncode, 0, r_skip.stderr)
+        self.assertNotIn('kernel.macho.gpuaddon', r_skip.stdout)
+
+        r_forbid = run_deploy(['--profile', self.profile, '--kc', kc, '--adt', slotless,
+                               '--trust', self.payloads['trust'], '--seed', self.payloads['seed'],
+                               '--gpuaddon', explicit, '--dry-run'])
+        self.assertNotEqual(r_forbid.returncode, 0)
+        self.assertIn('no /chosen/memory-map GpuAddon slot', r_forbid.stdout + r_forbid.stderr)
+
+    def test_keep_prev_computes_args_from_previous_adt(self):
+        def _adt(split=False, adopted=False):
+            def prop(name, val):
+                name_b = name.encode('ascii')[:32].ljust(32, b'\x00')
+                pad = (-len(val)) & 3
+                return name_b + struct.pack('<I', len(val)) + val + (b'\x00' * pad)
+            props = [prop('name', b'chosen\x00')]
+            if adopted:
+                props.append(prop('darwinboot-memory-excluded', b'\x00' * 16))
+            if split:
+                props.append(prop('piano-boot-args-ram', b'piano-dpu-modes=120\x00'))
+            ch = struct.pack('<II', len(props), 0) + b''.join(props)
+            return struct.pack('<II', 1, 1) + prop('name', b'device-tree\x00') + ch
+
+        real_profile = ROOT / 'configs/profiles/piano-120hz-v2.toml'
+        esp, _ = self.esp_fixture()
+        old_adt = self.base / 'old-nonsplit.adt'
+        old_adt.write_bytes(_adt(split=False, adopted=False))
+        new_adt = self.base / 'new-split.adt'
+        new_adt.write_bytes(_adt(split=True, adopted=True))
+
+        r1 = run_deploy(['--profile', real_profile, '--esp-mount', esp,
+                         '--kc', self.payloads['kc'], '--adt', old_adt,
+                         '--trust', self.payloads['trust'], '--seed', self.payloads['seed']])
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        r2 = run_deploy(['--profile', real_profile, '--esp-mount', esp, '--keep-prev',
+                         '--kc', self.payloads['kc'], '--adt', new_adt,
+                         '--trust', self.payloads['trust'], '--seed', self.payloads['seed']])
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        toml = (esp / 'EFI/UniXNU/unixnu.toml').read_text()
+        arg_lines = [json.loads(l.split(' = ', 1)[1]) for l in toml.splitlines() if l.startswith('args = ')]
+        macos_args, prev_args = arg_lines[0], arg_lines[1]
+        self.assertIn('piano-boot-args=ram', macos_args)
+        self.assertIn('piano-mem-mode=adopted', macos_args)
+        self.assertNotIn('piano-boot-args=ram', prev_args)
+        self.assertNotIn('piano-mem-mode=adopted', prev_args)
+
+    def test_pogo_fw_and_logo_true_enabled(self):
+        esp, _ = self.esp_fixture()
+        pogo = self.base / 'MCU_Upgrade.bin'
+        pogo.write_bytes(b'pogo-fw-bytes')
+        logo = self.base / 'logo.bmp'
+        logo.write_bytes(b'BM-logo')
+
+        r_dry = run_deploy([*self.base_args(), '--esp-mount', esp, '--pogo-fw', pogo, '--logo-bmp', logo, '--dry-run'])
+        self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
+        self.assertIn('EFI/UniXNU/MCU_Upgrade.bin <-', r_dry.stdout)
+        self.assertIn('logo = true', r_dry.stdout)
+        self.assertIn('logo_bmp = "logo.bmp"', r_dry.stdout)
+
+        r_dep = run_deploy([*self.base_args(), '--esp-mount', esp, '--pogo-fw', pogo, '--logo-bmp', logo])
+        self.assertEqual(r_dep.returncode, 0, r_dep.stderr)
+        self.assertEqual((esp / 'EFI/UniXNU/MCU_Upgrade.bin').read_bytes(), b'pogo-fw-bytes')
+        toml1 = (esp / 'EFI/UniXNU/unixnu.toml').read_text()
+        self.assertIn('logo = true', toml1)
+        self.assertIn('logo_bmp = "logo.bmp"', toml1)
+
+        # Re-deploying without --logo-bmp keeps logo = true when EFI/UniXNU/logo.bmp already exists.
+        r_keep = run_deploy([*self.base_args(), '--esp-mount', esp])
+        self.assertEqual(r_keep.returncode, 0, r_keep.stderr)
+        toml2 = (esp / 'EFI/UniXNU/unixnu.toml').read_text()
+        self.assertIn('logo = true', toml2)
+        self.assertIn('logo_bmp = "logo.bmp"', toml2)
+
+        r_miss = run_deploy([*self.base_args(), '--pogo-fw', self.base / 'missing-mcu.bin', '--dry-run'])
+        self.assertNotEqual(r_miss.returncode, 0)
+        self.assertIn('no such file', r_miss.stdout + r_miss.stderr)
+
     def test_script_source_carries_no_deprecated_naming(self):
         source = DEPLOY_ESP.read_text()
         for banned in ('piano-multiboot', 'SKI-NIGHT'):

@@ -2690,8 +2690,8 @@
     },
     {
       "path": "README.md",
-      "old_sha256": "f1fe0da10ec9005da956b9ac0ebe5226d25ee0f295dacbde3ab4b5021c60a0c6",
-      "new_sha256": "386d682ede2fabbd793ea88a957c9ba7f33d7fe2299897701ece43b1f0a7c8d4",
+      "old_sha256": "386d682ede2fabbd793ea88a957c9ba7f33d7fe2299897701ece43b1f0a7c8d4",
+      "new_sha256": "895b6e4a8af2793ca19431393037c92f27e0329f1bf7433d7d74fa6dd65545db",
       "source": "feat/linux-build-and-ci",
       "class": "A",
       "status": "committed"
@@ -3314,16 +3314,16 @@
     },
     {
       "path": "tooling/linux/deploy-esp-multiboot.py",
-      "old_sha256": "aa7968e8c902b00a0c0531d2370ba37ee7429104b9d5dcb028461ce5f9eb640f",
-      "new_sha256": "76c5b84bbd22471657cbc4fadbc0b7dde9c928a8f5f8ccc93fe5357b16da8614",
+      "old_sha256": "76c5b84bbd22471657cbc4fadbc0b7dde9c928a8f5f8ccc93fe5357b16da8614",
+      "new_sha256": "284d998d75ecaa804a37060272cc0b20284ef60fa0d0871e2d52beb5f8cd9722",
       "source": "feat/v075-silk-multiboot",
       "class": "A",
       "status": "committed"
     },
     {
       "path": "tools/tests/test_full_parity_userland_and_esp.py",
-      "old_sha256": "493364874019a84647e387a59ce2ac489611818b72b98115881a69cf53b80be1",
-      "new_sha256": "3891bfbb8217c7dcbcd0a3d391d69ff2b87d13a7c28bf8c74f8a4eeb6d1ddcaf",
+      "old_sha256": "3891bfbb8217c7dcbcd0a3d391d69ff2b87d13a7c28bf8c74f8a4eeb6d1ddcaf",
+      "new_sha256": "5319854e97a61e55a4a51efe90584f23bbf082d1d6abc86a206ca19ec9c86b87",
       "source": "feat/v075-silk-multiboot",
       "class": "A",
       "status": "committed"
