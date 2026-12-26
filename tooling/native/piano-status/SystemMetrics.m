@@ -680,37 +680,103 @@ static uint32_t clusterSortKey(const PianoClusterInfo *c) {
         out.chargeLimitResume = (unsigned)n;
     }
 
-    // Charger row: PianoPower's human-readable charger text (PianoPower.cpp:1544).
+    // Charger row and live ChargeMeter telemetry from PianoPower (PianoChargerText + PianoCharge).
     if (!_power) {
         _power = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoPower"));
     }
     if (_power) {
+        out.pianoPowerPresent = YES;
         CFTypeRef ct = IORegistryEntryCreateCFProperty(_power, CFSTR("PianoChargerText"), kCFAllocatorDefault, 0);
         if (ct && CFGetTypeID(ct) == CFStringGetTypeID()) {
             CFStringGetCString((CFStringRef)ct, out.chargerText, sizeof(out.chargerText), kCFStringEncodingUTF8);
         }
         if (ct) CFRelease(ct);
+
+        CFTypeRef chgRef = IORegistryEntryCreateCFProperty(_power, CFSTR("PianoCharge"), kCFAllocatorDefault, 0);
+        if (chgRef && CFGetTypeID(chgRef) == CFDictionaryGetTypeID()) {
+            CFDictionaryRef chg = (CFDictionaryRef)chgRef;
+            int64_t val = 0;
+            if (cfReadInt64(chg, CFSTR("VBUS"), &val) && val >= 0) out.vbusMv = (uint32_t)val;
+            if (cfReadInt64(chg, CFSTR("IBUS"), &val) && val >= 0) out.ibusMa = (uint32_t)val;
+            if (cfReadInt64(chg, CFSTR("InputMW"), &val) && val >= 0 && val < 250000) out.inputMw = (uint32_t)val;
+            if (cfReadInt64(chg, CFSTR("BatteryMW"), &val)) out.batteryMw = (int32_t)signExtend32IfNeeded(val);
+            if (cfReadInt64(chg, CFSTR("ContractMV"), &val) && val >= 0) out.contractMv = (uint32_t)val;
+            if (cfReadInt64(chg, CFSTR("ContractMA"), &val) && val >= 0) out.contractMa = (uint32_t)val;
+            if (cfReadInt64(chg, CFSTR("AppliedICL"), &val) && val >= 0) out.appliedIclMa = (uint32_t)val;
+            if (cfReadInt64(chg, CFSTR("AppliedFCC"), &val) && val >= 0) out.appliedFccMa = (uint32_t)val;
+            if (cfReadInt64(chg, CFSTR("CPPresent"), &val)) out.cpPresent = (val != 0);
+            if (cfReadInt64(chg, CFSTR("CPArmed"), &val)) out.cpArmed = (val != 0);
+            if (cfReadInt64(chg, CFSTR("CPSwitching"), &val)) out.cpSwitching = (val != 0);
+            if (cfReadInt64(chg, CFSTR("CPVbusMV"), &val) && val >= 0) out.cpVbusMv = (uint32_t)val;
+            if (cfReadInt64(chg, CFSTR("CPIbusMA"), &val) && val >= 0) out.cpIbusMa = (uint32_t)val;
+            if (cfReadInt64(chg, CFSTR("CPDieDeciC"), &val) && val > 0 && val < 2000) out.cpDieTempC = (double)val / 10.0;
+            if (cfReadInt64(chg, CFSTR("Mode"), &val) && val >= 0) out.chargeMode = (uint32_t)val;
+            if (cfReadInt64(chg, CFSTR("Protocol"), &val) && val >= 0) out.pdProtocol = (uint32_t)val;
+            if (cfReadInt64(chg, CFSTR("EffectiveType"), &val) && val >= 0) out.effectiveType = (uint32_t)val;
+            if (cfReadInt64(chg, CFSTR("PD"), &val)) out.pdActive = (val != 0);
+            if (cfReadInt64(chg, CFSTR("HVPPS"), &val)) out.hvPps = (val != 0);
+            if (cfReadInt64(chg, CFSTR("HVQC"), &val)) out.hvQc = (val != 0);
+            if (cfReadInt64(chg, CFSTR("HealthHold"), &val)) out.healthHold = (val != 0);
+            if (cfReadInt64(chg, CFSTR("MiPPSKeyReady"), &val)) out.mippsKeyReady = (val != 0);
+            if (cfReadInt64(chg, CFSTR("MiPPSVerified"), &val)) out.mippsVerified = (val != 0);
+            if (cfReadInt64(chg, CFSTR("MiPPSActive"), &val)) out.mippsActive = (val != 0);
+            if (cfReadInt64(chg, CFSTR("Pack0Valid"), &val)) out.pack0Valid = (val != 0);
+            if (cfReadInt64(chg, CFSTR("Pack1Valid"), &val)) out.pack1Valid = (val != 0);
+            if (cfReadInt64(chg, CFSTR("Pack0SOC"), &val)) out.pack0Soc = (int)val;
+            if (cfReadInt64(chg, CFSTR("Pack1SOC"), &val)) out.pack1Soc = (int)val;
+            if (cfReadInt64(chg, CFSTR("Pack0MV"), &val)) out.pack0Mv = (int)val;
+            if (cfReadInt64(chg, CFSTR("Pack1MV"), &val)) out.pack1Mv = (int)val;
+            if (cfReadInt64(chg, CFSTR("Pack0MA"), &val)) out.pack0Ma = (int)signExtend32IfNeeded(val);
+            if (cfReadInt64(chg, CFSTR("Pack1MA"), &val)) out.pack1Ma = (int)signExtend32IfNeeded(val);
+            if (cfReadInt64(chg, CFSTR("Pack0TempDC"), &val)) out.pack0TempC = (double)signExtend32IfNeeded(val) / 10.0;
+            if (cfReadInt64(chg, CFSTR("Pack1TempDC"), &val)) out.pack1TempC = (double)signExtend32IfNeeded(val) / 10.0;
+            CFTypeRef pathRef = CFDictionaryGetValue(chg, CFSTR("ChargePathName"));
+            if (pathRef && CFGetTypeID(pathRef) == CFStringGetTypeID()) {
+                CFStringGetCString((CFStringRef)pathRef, out.chargePathName,
+                                   sizeof(out.chargePathName), kCFStringEncodingUTF8);
+            }
+            if (out.vbusMv >= 4000) {
+                out.sourceKnown = YES;
+                out.online = YES;
+                if (out.inputMw == 0 && out.ibusMa > 0) {
+                    out.inputMw = (uint32_t)((uint64_t)out.vbusMv * out.ibusMa / 1000ULL);
+                }
+            } else {
+                // Never show stale MiPPS / PPS / PD protocol badges after unplugging the charger.
+                out.mippsVerified = NO;
+                out.mippsActive = NO;
+                out.pdProtocol = 0;
+                out.effectiveType = 0;
+                out.pdActive = NO;
+                out.hvPps = NO;
+                out.hvQc = NO;
+                out.cpSwitching = NO;
+            }
+        }
+        if (chgRef) CFRelease(chgRef);
+    }
+
+    int64_t curCap = 0, maxCap = 100, volt = 0, amp = 0;
+    if (regReadInt64(batt, CFSTR(kIOPMPSCurrentCapacityKey), &curCap)) {
+        if (regReadInt64(batt, CFSTR(kIOPMPSMaxCapacityKey), &maxCap) && maxCap > 0 && maxCap != 100) {
+            out.percent = (int)((curCap * 100 + maxCap / 2) / maxCap);
+        } else {
+            out.percent = (int)curCap;
+        }
+        if (out.percent < 0) out.percent = 0;
+        if (out.percent > 100) out.percent = 100;
+        out.valid = YES;
+    }
+    if (regReadInt64(batt, CFSTR(kIOPMPSVoltageKey), &volt) && volt > 0) {
+        out.voltageMv = (int)volt;
+    }
+    if (regReadInt64(batt, CFSTR("InstantAmperage"), &amp) ||
+        regReadInt64(batt, CFSTR(kIOPMPSAmperageKey), &amp)) {
+        out.amperageMa = (int)signExtend32IfNeeded(amp);
     }
 
     if (full) {
-        int64_t curCap = 0, maxCap = 100, volt = 0, amp = 0, temp = 0, ttf = 65535, tte = 65535;
-        if (regReadInt64(batt, CFSTR(kIOPMPSCurrentCapacityKey), &curCap)) {
-            if (regReadInt64(batt, CFSTR(kIOPMPSMaxCapacityKey), &maxCap) && maxCap > 0 && maxCap != 100) {
-                out.percent = (int)((curCap * 100 + maxCap / 2) / maxCap);
-            } else {
-                out.percent = (int)curCap;
-            }
-            if (out.percent < 0) out.percent = 0;
-            if (out.percent > 100) out.percent = 100;
-            out.valid = YES;
-        }
-        if (regReadInt64(batt, CFSTR(kIOPMPSVoltageKey), &volt) && volt > 0) {
-            out.voltageMv = (int)volt;
-        }
-        if (regReadInt64(batt, CFSTR("InstantAmperage"), &amp) ||
-            regReadInt64(batt, CFSTR(kIOPMPSAmperageKey), &amp)) {
-            out.amperageMa = (int)signExtend32IfNeeded(amp);
-        }
+        int64_t temp = 0, ttf = 65535, tte = 65535;
         if (regReadInt64(batt, CFSTR("Temperature"), &temp)) {
             out.temperatureC = (double)signExtend32IfNeeded(temp) / 100.0;
             if (out.temperatureC > -40.0 && out.temperatureC < 120.0) {
@@ -750,10 +816,15 @@ static uint32_t clusterSortKey(const PianoClusterInfo *c) {
     unsigned stop = enabled ? limitPct : 80;
     unsigned resume = stop >= 45 ? stop - 5 : 40;
     int64_t revision = -1;
+    int64_t currentMode = 2; // Preserve active mode (default PPS-preferred when supported).
     CFTypeRef stRef = IORegistryEntryCreateCFProperty(_power, CFSTR("PianoCharge"), kCFAllocatorDefault, 0);
     if (stRef) {
         if (CFGetTypeID(stRef) == CFDictionaryGetTypeID()) {
             cfReadInt64((CFDictionaryRef)stRef, CFSTR("ConfigRevision"), &revision);
+            int64_t m = -1;
+            if (cfReadInt64((CFDictionaryRef)stRef, CFSTR("Mode"), &m) && m >= 0 && m <= 2) {
+                currentMode = m;
+            }
         }
         CFRelease(stRef);
     }
@@ -762,7 +833,7 @@ static uint32_t clusterSortKey(const PianoClusterInfo *c) {
         @"ChargeLimitEnabled": @(enabled ? 1 : 0),
         @"ChargeLimitStop": @(stop),
         @"ChargeLimitResume": @(resume),
-        @"ChargeMode": @(1),
+        @"ChargeMode": @((unsigned)currentMode),
         @"ChargeTestInhibitSeconds": @(0),
         @"ChargeConfigRevision": @(revision),
     };

@@ -127,6 +127,44 @@ typedef struct {
     unsigned chargeLimitStop;
     unsigned chargeLimitResume;
     char chargerText[64];
+
+    // PianoPower ChargeMeter / protocol / SC8541 / MiPPS / dual-pack telemetry (PianoCharge dict).
+    BOOL pianoPowerPresent;
+    uint32_t vbusMv;
+    uint32_t ibusMa;
+    uint32_t inputMw;
+    int32_t batteryMw;
+    char chargePathName[32];
+    uint32_t contractMv;
+    uint32_t contractMa;
+    uint32_t appliedIclMa;
+    uint32_t appliedFccMa;
+    BOOL cpPresent;
+    BOOL cpArmed;
+    BOOL cpSwitching;
+    uint32_t cpVbusMv;
+    uint32_t cpIbusMa;
+    double cpDieTempC;
+    uint32_t chargeMode;       // 0=5V, 1=9V Fixed, 2=PPS preferred
+    uint32_t pdProtocol;       // 0=none, 1=PD Fixed, 2=PD PPS
+    uint32_t effectiveType;    // MCA charger type: 5..8=QC, 10=PD, 11/12=PPS/MiPPS
+    BOOL pdActive;
+    BOOL hvPps;
+    BOOL hvQc;
+    BOOL healthHold;
+    BOOL mippsKeyReady;
+    BOOL mippsVerified;
+    BOOL mippsActive;
+    BOOL pack0Valid;
+    BOOL pack1Valid;
+    int pack0Soc;
+    int pack1Soc;
+    int pack0Mv;
+    int pack1Mv;
+    int pack0Ma;
+    int pack1Ma;
+    double pack0TempC;
+    double pack1TempC;
 } PianoPowerSample;
 
 NS_ASSUME_NONNULL_BEGIN

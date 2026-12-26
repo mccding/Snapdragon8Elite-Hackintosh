@@ -12,8 +12,72 @@ static const CGFloat kItemGapX        = 11.0;
 static const CGFloat kIconTextGapX    = 4.0;
 static const CGFloat kNetDualColWidth = 64.0;
 
+typedef NS_ENUM(NSInteger, PianoChargeTier) {
+    PianoChargeTierNone = 0,
+    PianoChargeTierSlow = 1,
+    PianoChargeTierPdFast = 2,
+    PianoChargeTierPpsSuper = 3,
+};
+
+static PianoChargeTier chargeTierForPower(PianoPowerSample power) {
+    if (!power.online || power.healthHold) return PianoChargeTierNone;
+    // Pure protocol-based tiering (never switch lightning icon on wattage or voltage fluctuations):
+    // 1. PPS / MiPPS / SC8541 super fast charge (double solid lightning)
+    if (power.cpSwitching ||
+        power.pdProtocol == 2 ||
+        power.hvPps ||
+        power.mippsVerified ||
+        power.effectiveType == 11 || power.effectiveType == 12 ||
+        (power.chargePathName[0] != '\0' && strcasestr(power.chargePathName, "PPS") != NULL) ||
+        (power.adapterDescription[0] != '\0' && strcasestr(power.adapterDescription, "PPS") != NULL)) {
+        return PianoChargeTierPpsSuper;
+    }
+    // 2. USB PD Fixed / QC fast charge (single green solid lightning)
+    if (power.pdProtocol == 1 ||
+        power.pdActive ||
+        power.hvQc ||
+        power.effectiveType == 10 ||
+        (power.effectiveType >= 5 && power.effectiveType <= 8) ||
+        (power.chargePathName[0] != '\0' &&
+         (strcasestr(power.chargePathName, "PD") != NULL ||
+          strcasestr(power.chargePathName, "QC") != NULL)) ||
+        (power.adapterDescription[0] != '\0' &&
+         (strcasestr(power.adapterDescription, "PD") != NULL ||
+          strcasestr(power.adapterDescription, "QC") != NULL))) {
+        return PianoChargeTierPdFast;
+    }
+    // 3. Standard 5 V / USB slow charge (single yellow outline lightning)
+    return PianoChargeTierSlow;
+}
+
+static uint64_t effectiveBarPowerMw(PianoPowerSample power) {
+    if (power.online) {
+        if (power.inputMw > 0) return power.inputMw;
+        if (power.vbusMv >= 4000 && power.ibusMa > 0) {
+            return (uint64_t)power.vbusMv * (uint64_t)power.ibusMa / 1000ULL;
+        }
+    }
+    if (power.batteryMw != 0) {
+        int64_t mw = power.batteryMw < 0 ? -(int64_t)power.batteryMw : (int64_t)power.batteryMw;
+        return (uint64_t)mw;
+    }
+    if (power.voltageMv > 0 && power.amperageMa != 0) {
+        int64_t ma = power.amperageMa < 0 ? -(int64_t)power.amperageMa : (int64_t)power.amperageMa;
+        return (uint64_t)((int64_t)power.voltageMv * ma / 1000);
+    }
+    return 0;
+}
+
 static NSString *formatBarPowerString(PianoPowerSample power) {
     if (!power.valid) return @"--";
+    uint64_t mw = effectiveBarPowerMw(power);
+    if (mw > 0) {
+        int deciwatts = (int)llround((double)mw / 100.0);
+        if (deciwatts < 100) {
+            return [NSString stringWithFormat:@"%.1f W", (double)deciwatts / 10.0];
+        }
+        return [NSString stringWithFormat:@"%d W", (deciwatts + 5) / 10];
+    }
     return [NSString stringWithFormat:@"%d%%", power.percent];
 }
 
@@ -79,13 +143,15 @@ static NSImage *makeBarSymbol(NSString *name, CGFloat ptSize, NSFontWeight weigh
     int memPct = (prefs.showMemory && mem.valid) ? (int)llround(piano_clamp_percent(mem.usedPercent)) : -1;
     BOOL showPwr = [self shouldShowPowerForPrefs:prefs power:power];
     NSString *pwrVal = showPwr ? formatBarPowerString(power) : @"";
+    PianoChargeTier tier = showPwr ? chargeTierForPower(power) : PianoChargeTierNone;
 
-    return [NSString stringWithFormat:@"ND%d|C%d:%d|M%d:%d|N%d:%d:%s:%s|P%d:%@",
+    return [NSString stringWithFormat:@"ND%d|C%d:%d|M%d:%d|N%d:%d:%s:%s|P%d:%d:%ld:%d:%@",
             prefs.barNetDualStacked ? 1 : 0,
             prefs.showCpu ? 1 : 0, cpuPct,
             prefs.showMemory ? 1 : 0, memPct,
             prefs.showBarNetwork ? 1 : 0, txDominant ? 1 : 0, rxBuf, txBuf,
-            showPwr ? 1 : 0, pwrVal];
+            showPwr ? 1 : 0, showPwr && power.valid ? power.percent : -1,
+            (long)tier, (showPwr && power.healthHold) ? 1 : 0, pwrVal];
 }
 
 static void drawTintedIcon(CGContextRef cgCtx, NSImage *icon, CGRect rect, CGColorRef fgColor) {
@@ -218,9 +284,13 @@ static CGImageRef _Nullable createOffscreenBarImage(
                              ceil([@"0.0 MB/s" sizeWithAttributes:valAttrs].width));
     CGFloat netSlotW = prefs.barNetDualStacked ? kNetDualColWidth : netSingleW;
 
-    CGFloat pwrIconW = pwrIcon ? ceil(pwrIcon.size.width) : 0.0;
+    BOOL showBatteryPill = showPowerNow && power.valid;
+    PianoChargeTier chargeTier = chargeTierForPower(power);
+    BOOL pwrCharging = power.online && !power.healthHold;
+    CGFloat boltExtraW = (chargeTier == PianoChargeTierPpsSuper) ? 13.0 : (pwrCharging ? 7.5 : 0.0);
+    CGFloat pwrIconW = showBatteryPill ? (26.0 + boltExtraW) : (pwrIcon ? ceil(pwrIcon.size.width) : 0.0);
     CGFloat pwrValW = MAX(ceil([pwrStr sizeWithAttributes:valAttrs].width),
-                          ceil([@"99.9 W" sizeWithAttributes:valAttrs].width));
+                          ceil([@"9.9 W" sizeWithAttributes:valAttrs].width));
     CGFloat pwrSlotW = pwrIconW + (pwrIconW > 0.0 ? kIconTextGapX : 0.0) + pwrValW;
 
     CGFloat totalX = kOuterMarginX;
@@ -297,7 +367,86 @@ static CGImageRef _Nullable createOffscreenBarImage(
         }
         if (showPowerNow) {
             if (drawn++) x += kItemGapX;
-            drawIconText(x, pwrIcon, pwrIconW, kIconTextGapX, pwrStr, x + pwrSlotW);
+            if (showBatteryPill) {
+                int soc = MAX(0, MIN(100, power.percent));
+                CGFloat bodyW = 22.5;
+                CGFloat bodyH = 12.0;
+                CGFloat bodyX = x;
+                CGFloat bodyY = (kBarHeight - bodyH) * 0.5;
+                NSRect bodyRect = NSMakeRect(bodyX, bodyY, bodyW, bodyH);
+                NSBezierPath *outer = [NSBezierPath bezierPathWithRoundedRect:bodyRect xRadius:3.2 yRadius:3.2];
+                NSColor *borderCol = [fgColor colorWithAlphaComponent:0.58];
+                NSColor *fillCol = power.healthHold ? [NSColor systemBlueColor]
+                                 : (pwrCharging ? (chargeTier == PianoChargeTierPpsSuper ? [NSColor systemMintColor] : [NSColor systemGreenColor])
+                                 : (soc <= 20 ? [NSColor systemRedColor] : fgColor));
+                [[fgColor colorWithAlphaComponent:0.15] setFill];
+                [outer fill];
+                [borderCol setStroke];
+                outer.lineWidth = 0.9;
+                [outer stroke];
+
+                NSRect nub = NSMakeRect(bodyX + bodyW + 0.8, (kBarHeight - 4.6) * 0.5, 1.5, 4.6);
+                [borderCol setFill];
+                [[NSBezierPath bezierPathWithRoundedRect:nub xRadius:0.75 yRadius:0.75] fill];
+
+                NSRect innerRect = NSInsetRect(bodyRect, 1.1, 1.1);
+                NSRect fillRect = NSMakeRect(innerRect.origin.x, innerRect.origin.y,
+                                             innerRect.size.width * ((CGFloat)soc / 100.0), innerRect.size.height);
+                CGContextSaveGState(cgCtx);
+                [[NSBezierPath bezierPathWithRoundedRect:innerRect xRadius:2.1 yRadius:2.1] addClip];
+                [fillCol setFill];
+                NSRectFill(fillRect);
+                CGContextRestoreGState(cgCtx);
+
+                NSString *socText = [NSString stringWithFormat:@"%d", soc];
+                NSFont *socFont = [NSFont systemFontOfSize:(soc == 100 ? 7.6 : 8.5) weight:NSFontWeightHeavy];
+                NSDictionary<NSAttributedStringKey, id> *baseAttrs =
+                    @{ NSFontAttributeName: socFont, NSForegroundColorAttributeName: fgColor };
+                NSSize tsz = [socText sizeWithAttributes:baseAttrs];
+                NSPoint tp = NSMakePoint(NSMidX(bodyRect) - tsz.width * 0.5,
+                                         NSMidY(bodyRect) - tsz.height * 0.5);
+                [socText drawAtPoint:tp withAttributes:baseAttrs];
+
+                NSAppearanceName bestName = [[NSAppearance currentDrawingAppearance]
+                    bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]];
+                BOOL isDarkBar = [bestName isEqualToString:NSAppearanceNameDarkAqua];
+                NSColor *fillTxtCol = (pwrCharging || power.healthHold || soc <= 20)
+                    ? [NSColor whiteColor]
+                    : (isDarkBar ? [NSColor blackColor] : [NSColor whiteColor]);
+                NSDictionary<NSAttributedStringKey, id> *fillAttrs =
+                    @{ NSFontAttributeName: socFont, NSForegroundColorAttributeName: fillTxtCol };
+                CGContextSaveGState(cgCtx);
+                CGContextClipToRect(cgCtx, NSRectToCGRect(fillRect));
+                [socText drawAtPoint:tp withAttributes:fillAttrs];
+                CGContextRestoreGState(cgCtx);
+
+                if (pwrCharging && (pwrIcon || _boltFillIcon || _boltIcon)) {
+                    CGFloat boltY = (kBarHeight - 10.0) * 0.5;
+                    if (chargeTier == PianoChargeTierPpsSuper) {
+                        NSImage *fastImg = _boltFillIcon ?: pwrIcon;
+                        NSColor *superCol = [NSColor systemMintColor];
+                        CGRect b1 = CGRectMake(bodyX + bodyW + 3.2, boltY, 6.2, 10.0);
+                        CGRect b2 = CGRectMake(bodyX + bodyW + 8.4, boltY, 6.2, 10.0);
+                        drawTintedIcon(cgCtx, fastImg, b1, superCol.CGColor);
+                        drawTintedIcon(cgCtx, fastImg, b2, superCol.CGColor);
+                    } else if (chargeTier == PianoChargeTierPdFast) {
+                        NSImage *fastImg = _boltFillIcon ?: pwrIcon;
+                        CGRect boltRect = CGRectMake(bodyX + bodyW + 3.5, boltY, 6.8, 10.0);
+                        drawTintedIcon(cgCtx, fastImg, boltRect, [NSColor systemGreenColor].CGColor);
+                    } else {
+                        NSImage *slowImg = _boltIcon ?: pwrIcon;
+                        CGRect boltRect = CGRectMake(bodyX + bodyW + 3.5, boltY, 6.8, 10.0);
+                        drawTintedIcon(cgCtx, slowImg, boltRect, [NSColor systemYellowColor].CGColor);
+                    }
+                }
+
+                CGFloat vx = x + pwrIconW + kIconTextGapX;
+                NSSize vsz = [pwrStr sizeWithAttributes:drawAttrs];
+                CGFloat rightEdge = MAX(vx + vsz.width, x + pwrSlotW);
+                [pwrStr drawAtPoint:NSMakePoint(rightEdge - vsz.width, textY) withAttributes:drawAttrs];
+            } else {
+                drawIconText(x, pwrIcon, pwrIconW, kIconTextGapX, pwrStr, x + pwrSlotW);
+            }
         }
     });
 }

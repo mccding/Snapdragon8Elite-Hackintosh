@@ -2044,8 +2044,29 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
         _powerStateLabel.stringValue = [NSString stringWithFormat:LPop(@"panel.power.battery"), power.percent];
     }
 
-    // Badge: adapter tag when online (no input/load telemetry on this tree); hidden otherwise.
-    if (power.online && rawDesc.length) {
+    // Badge: live input wattage + charge path when PianoPower telemetry is present,
+    // bypass indicator when held at SOC limit, else adapter description.
+    if (power.online && power.healthHold) {
+        _powerBadgePill.hidden = NO;
+        _powerBadgePill.symbolName = @"powerplug.fill";
+        _powerBadgePill.pillStyle = PianoPillStyleAccentSubtle;
+        _powerBadgePill.text = LPop(@"panel.power.externalSub");
+    } else if (power.online && power.pianoPowerPresent && (power.inputMw > 0 || power.chargePathName[0] != '\0')) {
+        _powerBadgePill.hidden = NO;
+        _powerBadgePill.symbolName = (power.cpSwitching || power.hvPps || power.pdProtocol == 2 || power.mippsVerified)
+            ? @"bolt.fill" : @"bolt";
+        _powerBadgePill.pillStyle = (power.cpSwitching || power.hvPps || power.pdProtocol == 2)
+            ? PianoPillStyleAccentSubtle : PianoPillStyleNeutral;
+        NSString *pathStr = power.chargePathName[0] != '\0'
+            ? [NSString stringWithUTF8String:power.chargePathName] : @"";
+        if (power.inputMw > 0 && pathStr.length && ![pathStr isEqualToString:@"none"]) {
+            _powerBadgePill.text = [NSString stringWithFormat:@"%.1f W · %@", (double)power.inputMw / 1000.0, pathStr];
+        } else if (power.inputMw > 0) {
+            _powerBadgePill.text = [NSString stringWithFormat:@"%.1f W", (double)power.inputMw / 1000.0];
+        } else {
+            _powerBadgePill.text = truncateComposedString(pathStr, 14);
+        }
+    } else if (power.online && rawDesc.length) {
         _powerBadgePill.hidden = NO;
         _powerBadgePill.symbolName = @"bolt.fill";
         _powerBadgePill.pillStyle = PianoPillStyleNeutral;
@@ -2061,7 +2082,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
                                                                           : (NSMinX(_powerBadgePill.frame) - 38.0)),
                                         18.0);
 
-    _powerBarView.barColor = gaugeColor;
+    _powerBarView.barColor = power.healthHold ? [NSColor systemBlueColor] : gaugeColor;
     _powerBarView.primaryFraction = piano_clamp_percent((double)power.percent) / 100.0;
     _powerBarView.secondaryFraction = 0.0;
     [_powerBarView setNeedsDisplay:YES];
@@ -2079,15 +2100,37 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     _powerTimeLabel.stringValue = timeStr;
     [self syncPowerModeControl];
 
-    // Row 1: battery cell V·A (AppleSmartBattery standard keys, zero-change surface).
-    _powerKvInVal.stringValue = power.voltageMv > 0
-        ? [NSString stringWithFormat:@"%.2f V · %.2f A",
-           (double)power.voltageMv / 1000.0, fabs((double)power.amperageMa) / 1000.0]
-        : @"--";
+    // Row 1: dual-pack telemetry when PianoPower publishes Pack0/Pack1, else AppleSmartBattery V·A.
+    if (power.pack0Valid && power.pack1Valid) {
+        _powerKvInVal.stringValue = [NSString stringWithFormat:@"%.2fV/%+.2fA · %.2fV/%+.2fA",
+            (double)power.pack0Mv / 1000.0, (double)power.pack0Ma / 1000.0,
+            (double)power.pack1Mv / 1000.0, (double)power.pack1Ma / 1000.0];
+    } else {
+        _powerKvInVal.stringValue = power.voltageMv > 0
+            ? [NSString stringWithFormat:@"%.2f V · %.2f A",
+               (double)power.voltageMv / 1000.0, fabs((double)power.amperageMa) / 1000.0]
+            : @"--";
+    }
 
-    // Row 2: charger state (PianoPower's PianoChargerText).
-    _powerKvProtoVal.stringValue = power.chargerText[0] != '\0'
-        ? [NSString stringWithUTF8String:power.chargerText] : @"--";
+    // Row 2: live VBUS/IBUS + SC8541/MiPPS status when online, else PianoChargerText.
+    if (power.online && power.pianoPowerPresent && power.vbusMv >= 4000) {
+        if (power.cpSwitching) {
+            _powerKvProtoVal.stringValue = [NSString stringWithFormat:@"CP %.1fV %.2fA · %.0f°C%s",
+                (double)(power.cpVbusMv ? power.cpVbusMv : power.vbusMv) / 1000.0,
+                (double)(power.cpIbusMa ? power.cpIbusMa : power.ibusMa) / 1000.0,
+                power.cpDieTempC,
+                power.mippsVerified ? " · MiPPS" : ""];
+        } else {
+            _powerKvProtoVal.stringValue = [NSString stringWithFormat:@"%.1fV %.2fA · ICL %.1fA%s",
+                (double)power.vbusMv / 1000.0,
+                (double)power.ibusMa / 1000.0,
+                (double)power.appliedIclMa / 1000.0,
+                power.mippsVerified ? " · MiPPS" : ""];
+        }
+    } else {
+        _powerKvProtoVal.stringValue = power.chargerText[0] != '\0'
+            ? [NSString stringWithUTF8String:power.chargerText] : @"--";
+    }
 
     // Row 3: charge-limit state (AppleSmartBattery PianoCharge* keys).
     if (!power.chargeLimitKnown) {
