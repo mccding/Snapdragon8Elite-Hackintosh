@@ -1055,3 +1055,7 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 ### 2026-12-26 Keep `piano-input=1` on Split-ADT ESP Boot Line
 - `tooling/linux/deploy-esp-multiboot.py`: `284d998d75ecaa804a37060272cc0b20284ef60fa0d0871e2d52beb5f8cd9722` -> `99a89f920edd5913065028522feb1107ca90be0edd57d282eb7eaa31d078583f` (31930 bytes, Class A, `committed`)
 - `tools/tests/test_full_parity_userland_and_esp.py`: `5319854e97a61e55a4a51efe90584f23bbf082d1d6abc86a206ca19ec9c86b87` -> `53be440de8b5e0140b9d2f6c9cb4045aff225be121188c35fb6af956ca2a9fa9` (112054 bytes, Class A, `committed`)
+
+### 2026-12-26 v0.7.5 Trilingual README Matrix, Troubleshooting §9 & KB Snapshot
+- `README.md`: `a27a064039eb6f3ec2633922bc1c268634cab33126c836f456a4ec6b73da032e` -> `ca27e4176b60c156b7abcec9aa13d23b1e836bc5af1b82b042ebedba9afa88f7` (20504 bytes, Class A, `committed`)
+- `docs/kb/current-state.md`: `36f147ee2ba150c79f1f860c429504e79b1c011b5f8bd8dac5992225d4b12c57` -> `c295ae00a8df98691ef2bbe3c517ede5239d05974a9b48ab0dc160a71ac1eafa` (5363 bytes, Class A, `committed`)

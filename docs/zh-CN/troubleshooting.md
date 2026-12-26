@@ -15,6 +15,7 @@
 | 平板 macOS 终端执行 `python3` / `clang` / `swift` 卡死 | `which python3 clang swift`；`ls -l /usr/bin/python3` | [6. 调试终端 python3clangswift-卡死或无响应](#6-平板-macos-调试终端执行-python3clangswift-卡死或无响应) |
 | seed 被弄脏 / 构建不可复现 | `sha256sum out/inputs/scratch-data.img` | [7. 宿主机环境混用导致脏-seed-构建不可复现](#7-宿主机环境混用导致脏-seed--构建不可复现) |
 | USB 调试串口与网络快速诊断 | `uptime`；`ifconfig`（在 `PIANODBG3` 上） | [8. USB-调试串口与网络快速诊断](#8-usb-调试串口与网络快速诊断速查-pianodbg1--pianodbg3--pianodbg5--ssh) |
+| 升级后缺摄像头/AirDrop/NPU、4 引导菜单不显示磁吸键盘/开机图、物理按键无效或可选面容 ID 复刻 | `ioreg -r -c PianoInput`；检查 `/boot/efi/EFI/UniXNU/unixnu.toml` | [9. v0.7.5 高频复刻与升级防坑速查](#9-v075-高频复刻与升级防坑速查) |
 
 ---
 
@@ -261,6 +262,56 @@ codesign -dvvv /Library/GPUBundles/NativeAdrenoMetalV2.bundle
 ls -lt ~/Library/Logs/DiagnosticReports/WindowServer-*.ips | head -3
 perl -e 'alarm 12; exec @ARGV' log show --last 10m
 ```
+
+## 9. `v0.7.5` 高频复刻与升级防坑速查
+
+按社区复刻与升级中最容易遗漏的 6 个环节整理，完整背景见根目录 [README.md](../../README.md)。
+
+1. **跨版本升级必跑 `apply-update.sh`（漏跑会导致用户态不匹配或卡进度条）**
+   - 仅替换内核或引导不会同步用户态组件（1080p30 摄像头扩展、AirDrop 蓝牙补丁、NPU 守护进程、新版 Metal V2 及旧组件清理）。
+   - 先在当前可进入的 macOS 中执行：
+
+     ```bash
+     tar -xf userland-update.tar
+     sudo sh apply-update.sh
+     ```
+
+   - 再重启并切换至新镜像或更新 ESP 引导载荷。
+
+2. **AirDrop / 隔空投送未生效**
+   - 构建时必须传入有效的个人三码（`--serial` / `--mlb` / `--rom`，`ROM` 需与真实网卡身份对齐；仓库不自带三码）。
+   - 完整跑完 `build-all-linux.sh` 的 `parity` 步（提取并重签 `bluetoothd` + 写入 TrustCache），再在 macOS 中执行 `sudo sh apply-update.sh` 并重启。
+
+3. **Hexagon NPU（实况文本 / 拷贝对象）未编入或不可用**
+   - `build-all-linux.sh` 仅在编译机同时具备支持 `--target=hexagon` 的 `clang` **且**提供本机 `dsp` 分区提取结果（`extract_dsp_ext4.py` / `PIANO_DSP_IMG` / `PIANO_DSP_DIR`）时才编入 `piano-npud` 与 Hexagon DSP 运行时；缺少 Hexagon `clang` 时脚本会自动跳过而不报错。
+
+4. **脱机 4 系统多引导（Silk 60 FPS）、磁吸键盘与开机图**
+   - `build-all-linux.sh` 默认产出临时 RAM 镜像；如需开机直出 4 项菜单（`macOS / HyperOS / Linux / Fastboot`）：
+     1. 用 `tooling/switch/pack-selector.py` 将本机原厂 Android `boot.img` + `firmware/selector` + 新版 `PIANO.fd` 合并为双启动 `boot.img` 并刷入当前活动 `boot` 槽位；
+     2. 在 Linux 下挂载 FAT32 ESP（如 `/boot/efi`），运行 `tooling/linux/deploy-esp-multiboot.py` 写入 `EFI/UniXNU/`（自动探测 `adopted` 内存模式、`--data-store-lba`、`--linux-kernel` / `--linux-dtb`，自动带入磁吸键盘固件 `/lib/firmware/nanosic/piano/MCU_Upgrade.bin`；可用 `--logo-bmp` 自定义开机图并自动写入 `logo = true`）。
+   - 若升级了内核或 ADT，`deploy-esp-multiboot.py` 会在 `kernel.macho.gpuaddon` 与 ADT `/chosen/memory-map/GpuAddon` 之间做双向强校验，避免残留文件导致启动异常。
+
+5. **平板物理按键（电源键 / 音量+ / 音量-）无响应**
+   - `v0.7.5` 的 `configs/profiles/piano-120hz-v2.toml` 已默认包含 `piano-input=1`；重新运行 `deploy-esp-multiboot.py` 会自动将其保留在 `unixnu.toml` 的 `macos` `args` 行中（split-ADT 下总长 `< 1008 B`）。
+   - 老版本升级用户可在 Linux 下挂载 ESP，确认 `/boot/efi/EFI/UniXNU/unixnu.toml` 的 `macos` `args` 含 `piano-input=1` 且整行 `< 1024 B`；重启进 macOS 后运行 `ioreg -r -c PianoInput` 验证。
+
+6. **可选面容 ID（独立 GPL-3.0 仓 `RecognizeMe-piano`）**
+   - 在平板 macOS 上拉取仓库并同步子模块与 LFS 模型：
+
+     ```bash
+     git clone --recurse-submodules -b feat/piano-camera-native-ui https://github.com/mccding/RecognizeMe-piano.git
+     cd RecognizeMe-piano
+     git lfs pull && git submodule foreach git lfs pull
+     ```
+
+   - 使用实测可用的两个 scheme（`RecognizeMe` 与 `RecognizeMeSettings`）编译：
+
+     ```bash
+     xcodebuild -project RecognizeMe.xcodeproj -scheme RecognizeMe -configuration Release -arch arm64 -derivedDataPath build CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=YES ENABLE_HARDENED_RUNTIME=NO ENABLE_ENHANCED_SECURITY=NO AD_HOC_CODE_SIGNING_ALLOWED=YES build
+     xcodebuild -project RecognizeMe.xcodeproj -scheme RecognizeMeSettings -configuration Release -arch arm64 -derivedDataPath build CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=YES ENABLE_HARDENED_RUNTIME=NO ENABLE_ENHANCED_SECURITY=NO AD_HOC_CODE_SIGNING_ALLOWED=YES build
+     ```
+
+   - 重签并安装到 `/Applications/RecognizeMe.app` 与 `/Library/PreferencePanes/RecognizeMe.prefPane`，在「系统设置 → 隐私与安全性」授予**相机**与**辅助功能**权限，配置 `~/Library/LaunchAgents/ryo.RecognizeMe.agent.plist`（`--background`），然后在「系统设置 → 面容 ID」录入人脸（内置锁屏灵动岛动画开箱即用）。
 
 ---
 

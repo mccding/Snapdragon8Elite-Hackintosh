@@ -39,23 +39,29 @@ references only; everything compiled is first-party.
 
 ## In progress
 
-- **v0.7.4** is ready for release (snapshot `v0.7.4-20261225`),
-  following **v0.7.3** (snapshot `v0.7.3-20261225`), **v0.7.2.1**
-  (`e265bf4`, snapshot `v0.7.2.1-20261224`), and **v0.7.2** (`41f2368`,
-  snapshot `v0.7.2-20261224`). Verified live on dual Xiaomi Pad 8 Pro
-  (24 GB / 1 TB, stock ROM OS4.0.0 / OS4.0.5) tablets, closing five
-  major items: `BOOT-004` (`+530 MiB` region0 reclaim to **22.97 GiB**
-  usable with `pil-tail` 70 MiB DMA blacklist + universal 3/4-OS ESP
-  auto-installer `deploy-esp-multiboot.py` and read-only GPT wizard
-  `gpt-layout.py`), `STORAGE-002` (`NativeUfs` async slot callback/ctx
-  snapshot before `hostSlotGive` fixing heavy-load/Maps-drag APFS stalls
-  + `bindfs` `vfs_busy` guard), `NPU-001` (out-of-box Hexagon V79 CDSP
-  / FastRPC + `piano-npud`/`piano-aned` + Live Text & Copy Subject +
-  fail-safe rollback + `platform-name=t8132` SiriTTS fix), `DISPLAY-006`
-  (native System Settings auto-brightness toggle via `PianoAlsService :
-  IOHIDEventService` + `CoreBrightness`), and `CAM-003` (zero-click OOB
-  offline-baked camera `sysext-seed` + `PianoCameraCapture` static
-  TrustCache).
+- **v0.7.5** is ready for release (snapshot `v0.7.5-20261226`),
+  following **v0.7.4** (snapshot `v0.7.4-20261225`), **v0.7.3**
+  (snapshot `v0.7.3-20261225`), **v0.7.2.1** (`e265bf4`, snapshot
+  `v0.7.2.1-20261224`), and **v0.7.2** (`41f2368`, snapshot
+  `v0.7.2-20261224`). Highlights: universal 8 / 12 / 16 / 24 GB RAM
+  adoption (24 GB measured **22.99 GiB** usable), Spectra TFE 980
+  1080p30 dual cameras with GT9764 rear autofocus, refined keyboard and
+  trackpad (`PianoKeyboard`), UEFI Silk 60 FPS parallax 4-OS boot menu
+  (`macOS / HyperOS / Linux / Fastboot`) with pogo keyboard firmware
+  (`MCU_Upgrade.bin`) and quiet boot / `--logo-bmp` support, physical
+  buttons enabled by default (`piano-input=1` preserved on split-ADT
+  console lines `< 1008 B`), `deploy-esp-multiboot.py` GpuAddon
+  biconditional hardening, `PianoStatus.app` removal, optional
+  standalone GPL-3.0 `RecognizeMe-piano` Face ID docs, and synced
+  trilingual READMEs + `docs/zh-CN/troubleshooting.md` §9.
+- Prior release **v0.7.4** closed five major items on dual Xiaomi Pad
+  8 Pro (24 GB / 1 TB, stock ROM OS4.0.0 / OS4.0.5) tablets: `BOOT-004`
+  (`+530 MiB` region0 reclaim + `deploy-esp-multiboot.py` and
+  `gpt-layout.py`), `STORAGE-002` (`NativeUfs` async slot snapshot +
+  `bindfs` `vfs_busy` guard), `NPU-001` (Hexagon V79 CDSP / FastRPC +
+  `piano-npud`/`piano-aned` + `platform-name=t8132`), `DISPLAY-006`
+  (`PianoAlsService : IOHIDEventService` auto-brightness), and
+  `CAM-003` (offline-baked camera `sysext-seed` + static TrustCache).
 - Pure glibc-Linux is the sole host build and install path (`BUILD-003` /
   `BUILD-005`): all 16 legacy macOS-only host scripts have been removed
   and replaced by `install-host-deps.sh`, `extract-macos-sdk.py`,
@@ -63,7 +69,7 @@ references only; everything compiled is first-party.
   standalone `make-trust.py`, pure-Linux `decrypt-aea.py` (`ipsw fw aea`),
   `decompress-kernelcache.py` (`lzfse`), `volume-manifest.py`, and
   `stage.py`.
-- Carried forward to the next cycle (`v0.7.5`):
+- Carried forward:
   - **GPU-005** — Electron/ANGLE partial rendering in QQ 7.0.6
     (`in_progress`; `NM_V2_TRACE_UPLOAD=1` `stderr` trace channel landed
     in `v0.7.1` to capture sandboxed Chromium GPU traces).

@@ -81,24 +81,26 @@ The historical translation-path peak was 14,387, but the main line stays native 
 | Subsystem / Feature | Status | Notes |
 | --- | :---: | --- |
 | **CPU** · Oryon 8-core | ✅ | Full SMP with stock-aligned frequency curve and thermal throttling |
-| **Memory** · 24 GB model | ✅ | 22.97 GiB usable RAM |
+| **Memory** · 8 / 12 / 16 / 24 GB | ✅ | Automatic memory discovery (22.99 GiB usable measured on 24 GB) |
 | **GPU** · Adreno 830 | ✅ | Native zero-translation Metal V2, 120 Hz compositing, liquid & dynamic wallpapers |
 | **NPU / ANE** · Hexagon V79 | ✅ | Hexagon V79 NPU & Apple Neural Engine with Live Text and Copy Subject |
 | **Display** · Built-in 120 Hz | ✅ | 120 Hz refresh rate, 4 native HiDPI scales, Night Shift, screenshots, System Settings auto-brightness |
 | **Storage** · UFS 4.0 / APFS | ✅ | Native UFS 4.0 storage and persistent APFS system installation |
 | **Input** · Touchscreen | ✅ | Native multi-touch gestures (tap, long-press, scroll, pinch zoom, rotate, palm rejection) |
-| **Input** · Keyboard cover / trackpad | ✅ | Native typing and trackpad, works in login window and boot menu |
+| **Input** · Keyboard cover / trackpad | ✅ | Native keyboard and smooth trackpad (login window and boot menu) |
+| **Input** · Physical buttons | ✅ | Tablet power (short-press lock / long-press shutdown) and volume keys enabled by default (`piano-input=1`) |
 | **Network** · Wi-Fi | ✅ | Bound to `en0`, auto-connect on boot, toggle control, auto-reconnect |
 | **Wireless** · Bluetooth | ✅ | Keyboards, mice/trackpads, headphones/speakers audio, phone pairing |
 | **Ecosystem** · AirDrop / Handoff | ✅ | Bidirectional AirDrop, Handoff and Apple ecosystem features |
 | **Audio** · Speakers / microphone | ✅ | Stock Dolby speakers, built-in microphone with noise reduction and full-duplex audio |
 | **Power** · Battery & charging | ✅ | Battery/charging status, ~22.5 W fast charging on 67 W stock charger, 80% charge limit |
-| **Imaging** · Camera | ✅ | Front & rear cameras out of the box, Photo Booth live preview and video recording |
+| **Imaging** · Camera | ✅ | Front & rear 1080p30 (Spectra TFE 980) + rear autofocus, Photo Booth live preview and video recording |
+| **Biometrics** · Face ID (optional) | ✅ | Standalone GPL-3.0 repo [RecognizeMe-piano](https://github.com/mccding/RecognizeMe-piano) (40 languages, fast face unlock, built-in lock-screen Dynamic Island) |
 | **Media** · Hardware video decode | ✅ | H.264 / HEVC hardware decoding in Safari, QuickTime, and Chrome |
 | **Media** · Hardware video encode | ✅ | H.264 / HEVC hardware encoding (Iris VPU / VideoToolbox) |
 | **Browser** · GPU acceleration | ✅ | Native WebGL 2 and WebGPU in Safari / Chrome |
-| **Boot** · Multi-OS switching | ✅ | Multi-OS boot menu supporting Android / macOS / Linux / Windows |
-| **Desktop & Build** · Tooling | ✅ | Menu-bar status app, Dynamic Island, full pure-Linux build and install flow |
+| **Boot** · Multi-OS switching | ✅ | UEFI Silk 60 FPS parallax 4-OS boot menu (macOS / HyperOS / Linux / Fastboot, pogo keyboard and quiet boot) |
+| **Desktop & Build** · Tooling | ✅ | System Dynamic Island and full pure-Linux build and install flow |
 | **Peripherals** · USB Host / OTG | ✅ | USB-C 10 Gbps (UASP), external NVMe verified at 584 MB/s read / 695 MB/s write |
 | **Apps** · Third-party Metal apps | 🔧 | Maps, Torchlight II, etc. work normally; QQ partial UI rendering under optimization |
 | **Display** · External display (USB-C DP) | 🔧 | In progress |
@@ -130,7 +132,7 @@ fastboot boot boot-piano-macos-ram-<variant>.img
 ### Before Upgrading: Clean Install vs. Existing Persistent Disk
 
 - **Clean install (first boot or newly built persistent Data volume)**: run `fastboot boot boot-piano-macos-ram-<variant>.img` directly — it boots straight to the desktop with no extra step.
-- **Upgrading an existing persistent disk across versions (e.g., `v0.7.3 → v0.7.4` — REQUIRED BEFORE BOOTING)**:
+- **Upgrading an existing persistent disk across versions (e.g., `v0.7.4 → v0.7.5` — REQUIRED BEFORE BOOTING)**:
   1. **Do NOT `fastboot boot` the new image directly onto an older persistent disk**: the new Kernel Collection's TrustCache enforces the new CDHash for `/Library/GPUBundles/NativeAdrenoMetalV2.bundle` and userland binaries. Booting with stale userland files on disk stalls at the Apple progress bar.
   2. **Apply `userland-update.tar` inside your currently working macOS first**: copy the newly built `out/userland/userland-update.tar` to macOS, extract it, and run:
 

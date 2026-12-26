@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated": "2026-12-25",
+  "updated": "2026-12-26",
   "note": "Version history of the project. Each release keeps an immutable snapshot directory under docs/kb/<tag>/ holding current-state.md, state.json, and the issues recorded at that point. The live working state is docs/kb/current-state.md.",
   "versions": [
     {
@@ -60,6 +60,12 @@
       "date": "2026-12-25",
       "summary": "Release: +530 MiB region0 reclaim (22.97 GiB usable, pil-tail 70 MiB blacklisted) + universal 3/4-OS ESP auto-installer & read-only GPT wizard (BOOT-004), NativeUfs async slot snapshot fix + bindfs vfs_busy guard (STORAGE-002), out-of-box Hexagon V79 CDSP/NPU + ANE Live Text & Copy Subject + platform-name=t8132 SiriTTS fix (NPU-001), native PianoAlsService auto-brightness toggle (DISPLAY-006), and zero-click offline-baked camera sysext-seed + PianoCameraCapture static TrustCache (CAM-003). Verified live on dual OS4.0.0 / OS4.0.5 tablets.",
       "snapshot": "v0.7.4-20261225"
+    },
+    {
+      "tag": "v0.7.5",
+      "date": "2026-12-26",
+      "summary": "Release: universal 8/12/16/24 GB RAM adoption (24 GB measured 22.99 GiB usable, PR #19), PianoKeyboard trackpad/input polish (PR #15), Spectra TFE 980 1080p30 dual cameras + GT9764 AF, UEFI Silk 60 FPS parallax 4-OS boot menu with MCU_Upgrade.bin & logo=true, physical buttons enabled by default (piano-input=1), deploy-esp-multiboot.py split-ADT compaction & GpuAddon biconditional hardening, PianoStatus.app removal, optional RecognizeMe-piano Face ID guide, and trilingual README + troubleshooting §9 sync.",
+      "snapshot": "v0.7.5-20261226"
     }
   ]
 }
