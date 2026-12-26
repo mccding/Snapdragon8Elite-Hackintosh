@@ -16,8 +16,9 @@ PC every day. Pure Python, zero third-party dependencies, safe & idempotent:
      fastboot (Reboot to Bootloader) entries;
   5. NEVER writes 3-codes, MACs, serials or personal LBAs (the store LBA only via --data-store-lba).
 
-    deploy-esp-multiboot.py --esp-mount /boot/efi --kc KC --adt ADT --trust TRUST --seed SEED [--firmware-dir DIR]
-                            [--profile PATH] [--mem-mode auto|adopted|standard] [--data-store-lba N] [--root-part NAME]
+    deploy-esp-multiboot.py --esp-mount /boot/efi --kc KC --adt ADT --trust TRUST --seed SEED [--gpuaddon PATH]
+                            [--firmware-dir DIR] [--profile PATH] [--mem-mode auto|adopted|standard]
+                            [--data-store-lba N] [--root-part NAME]
                             [--linux-kernel K] [--linux-dtb D] [--linux-root PART] [--logo-bmp BMP]
                             [--keep-prev] [--ram-dir DIR] [--dry-run]
 """
@@ -87,11 +88,47 @@ def adt_has_memory_adoption(adt_path):
     return False
 
 
-def boot_args(profile_path, root_part, data_store_lba, mem_mode='standard'):
-    """The macos entry's boot line: the profile's tokens with root part, memory mode, store binding, and quiet/keep defaults."""
+def load_boot_args_module():
+    spec = importlib.util.spec_from_file_location('piano_boot_args', D / 'tooling/adt/boot_args.py')
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def adt_boot_args_set(adt_path):
+    """Return the split boot-args set name for ADT_PATH ('ram', '<name>', or '' for bare piano-boot-args),
+    or False when ADT_PATH is absent or carries no /chosen/piano-boot-args* property."""
+    if adt_path is None:
+        return False
+    path = Path(adt_path)
+    if not path.is_file():
+        return False
+    try:
+        ba = load_boot_args_module()
+        found = ba.sets(path.read_bytes())
+    except (OSError, SystemExit, ValueError):
+        return False
+    if not found:
+        return False
+    if 'piano-boot-args-ram' in found:
+        return 'ram'
+    for name in sorted(found):
+        if name.startswith('piano-boot-args-'):
+            return name[len('piano-boot-args-'):]
+    if 'piano-boot-args' in found:
+        return ''
+    return False
+
+
+def boot_args(profile_path, root_part, data_store_lba, mem_mode='standard', split_boot_args=False):
+    """The macos entry's boot line: the profile's tokens with root part, memory mode, store binding, and quiet/keep defaults.
+    When split_boot_args is not False (a set name or '' for bare /chosen/piano-boot-args), compacts the line via
+    tooling/adt/boot_args.py so DarwinBoot's 1023-byte limit never truncates required tail tokens."""
     profile = tomllib.loads(Path(profile_path).read_text())
-    args = [a for a in profile.get('args', [])
-            if not a.startswith(('native-ufs-root-part=', 'data-persist=', 'data-store-lba=', 'piano-mem-mode='))]
+    drop = ('native-ufs-root-part=', 'data-persist=', 'data-store-lba=', 'piano-mem-mode=')
+    if split_boot_args is not False:
+        drop = (*drop, 'piano-boot-args=')
+    args = [a for a in profile.get('args', []) if not a.startswith(drop)]
     if mem_mode == 'adopted':
         args.append('piano-mem-mode=adopted')
     if '-v' not in args and '-noprogress' not in args:
@@ -103,7 +140,41 @@ def boot_args(profile_path, root_part, data_store_lba, mem_mode='standard'):
         args += ['data-persist=2', f'data-store-lba={data_store_lba}']
     else:
         args.append('data-persist=0')
+    if split_boot_args is not False:
+        ba = load_boot_args_module()
+        kept, _tail = ba.fit(args, split_boot_args or 'ram', force=True)
+        if split_boot_args == '' and kept and kept[-1] == 'piano-boot-args=ram':
+            kept = kept[:-1]
+        line = ' '.join(kept)
+        if len(line.encode('utf-8')) >= 1024:
+            raise SystemExit(f'split boot-args line is {len(line.encode("utf-8"))} bytes; DarwinBoot limit is 1023')
+        return line
     return ' '.join(args)
+
+
+def discover_gpuaddon(explicit, sources, ram_dir=None):
+    """Locate kernel.macho.gpuaddon from --gpuaddon, next to --adt/--kc, or inside --ram-dir."""
+    if explicit is not None:
+        path = Path(explicit).resolve()
+        if not path.is_file():
+            raise SystemExit(f'--gpuaddon {explicit}: no such file')
+        return path
+    candidates = []
+    for role in ('adt', 'kc'):
+        src = sources.get(role)
+        if src is not None:
+            candidates.append(Path(src).parent / 'kernel.macho.gpuaddon')
+    if ram_dir is not None:
+        r = Path(ram_dir).resolve()
+        candidates.extend([
+            r / 'kernel.macho.gpuaddon',
+            r / 'Payloads/kernel.macho.gpuaddon',
+            r / 'EFI/UniXNU/Payloads/kernel.macho.gpuaddon',
+        ])
+    for cand in candidates:
+        if cand.is_file():
+            return cand.resolve()
+    return None
 
 
 def entry_text(entry):
@@ -132,7 +203,9 @@ def fastboot_entry():
 
 
 def linux_entry(kernel, dtb, root_part, initrd=None):
-    entry = {'id': 'linux', 'title': 'Linux', 'type': 'linux', 'path': kernel, 'dtb': dtb, 'root': root_part}
+    args = (f'root=PARTLABEL={root_part} rootfstype=ext4 rw rootwait acpi=off '
+            'console=ttynull quiet loglevel=0 vt.global_cursor_default=0 fbcon=map:9 plymouth.enable=0')
+    entry = {'id': 'linux', 'title': 'Linux', 'type': 'linux', 'path': kernel, 'dtb': dtb, 'args': args}
     if initrd:
         entry['initrd'] = initrd
     return entry
@@ -296,6 +369,7 @@ def main():
     p.add_argument('--adt', type=Path, help='its ADT (the same build)')
     p.add_argument('--trust', type=Path, help='its trust cache (the full-parity staged one covers every Mach-O)')
     p.add_argument('--seed', type=Path, help='its Data seed (the full-parity staged one)')
+    p.add_argument('--gpuaddon', type=Path, default=None, help='optional kernel.macho.gpuaddon (auto-detected next to --adt/--kc or in --ram-dir)')
     p.add_argument('--ram-dir', type=Path, help='a RAM build directory: discovers the payloads from build-A-bundled.json')
     p.add_argument('--firmware-dir', type=Path, help=f'firmware to carry (default: {DEFAULT_FIRMWARE})')
     p.add_argument('--profile', type=Path, default=DEFAULT_PROFILE, help='the boot-args profile (default: piano-120hz-v2.toml)')
@@ -349,7 +423,9 @@ def main():
         resolved_mem_mode = 'adopted' if adt_has_memory_adoption(sources.get('adt')) else 'standard'
     else:
         resolved_mem_mode = a.mem_mode
-    args_line = boot_args(a.profile, root_part, data_store_lba, mem_mode=resolved_mem_mode)
+    split_set = adt_boot_args_set(sources.get('adt'))
+    args_line = boot_args(a.profile, root_part, data_store_lba, mem_mode=resolved_mem_mode, split_boot_args=split_set)
+    gpuaddon = discover_gpuaddon(a.gpuaddon, sources, ram_dir=a.ram_dir)
 
     esp = a.esp_mount.resolve() if a.esp_mount else None
     root_dir = (esp / ROOT) if esp else None
@@ -403,6 +479,8 @@ def main():
         for role, name, _mode in ROLES:
             src = sources.get(role)
             print(f'  {ROOT}/{name} <- {src}' if src else f'  {ROOT}/{name} <- (no source: {", ".join(missing) or "?"})')
+        if gpuaddon is not None:
+            print(f'  {ROOT}/kernel.macho.gpuaddon <- {gpuaddon}')
         if a.logo_bmp:
             print(f'  {ROOT}/logo.bmp <- {a.logo_bmp}')
         if a.firmware_dir and a.firmware_dir.is_dir():
@@ -436,12 +514,19 @@ def main():
             if current.is_file():
                 copy_verified(current, root_dir / PREV / name, mode, guard)
                 backed_prev = True
+        current_addon = root_dir / 'kernel.macho.gpuaddon'
+        if current_addon.is_file():
+            copy_verified(current_addon, root_dir / PREV / 'kernel.macho.gpuaddon', 0o644, guard)
         if not backed_prev:
             print('note: --keep-prev found no current payloads to back up (fresh ESP)')
 
     for role, name, mode in ROLES:
         digest = copy_verified(sources[role], root_dir / name, mode, guard)
         print(f'{ROOT}/{name}: {digest[:16]} <- {sources[role]}')
+
+    if gpuaddon is not None:
+        digest = copy_verified(gpuaddon, root_dir / 'kernel.macho.gpuaddon', 0o644, guard)
+        print(f'{ROOT}/kernel.macho.gpuaddon: {digest[:16]} <- {gpuaddon}')
 
     if a.firmware_dir:
         firmware = Path(a.firmware_dir)

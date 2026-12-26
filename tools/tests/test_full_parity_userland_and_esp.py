@@ -428,7 +428,8 @@ class DeployEspTests(unittest.TestCase):
         self.assertEqual((esp / 'EFI/UniXNU/logo.bmp').read_bytes(), b'BM-fixture')
         toml = (esp / 'EFI/UniXNU/unixnu.toml').read_text()
         for token in ('id = "macos"', 'id = "android"', 'id = "linux"', 'id = "fastboot"',
-                      'path = "Linux-yz/vmlinuz"', 'dtb = "Linux-yz/vmlinuz.dtb"', 'root = "linux_data"',
+                      'path = "Linux-yz/vmlinuz"', 'dtb = "Linux-yz/vmlinuz.dtb"',
+                      'args = "root=PARTLABEL=linux_data rootfstype=ext4 rw rootwait acpi=off console=ttynull quiet loglevel=0 vt.global_cursor_default=0 fbcon=map:9 plymouth.enable=0"',
                       'logo_bmp = "logo.bmp"', 'data-persist=2 data-store-lba=123456',
                       'native-ufs-root-part=macos'):
             self.assertIn(token, toml)
@@ -536,6 +537,82 @@ class DeployEspTests(unittest.TestCase):
         self.assertIn('-noprogress', tokens)
         self.assertIn('native-gop-display-keep=0', tokens)
         self.assertNotIn('gop-keep=1', tokens)
+
+    def test_split_adt_compacts_boot_args_under_darwinboot_limit(self):
+        def _split_adt(prop_name, tail_val):
+            def prop(name, val):
+                name_b = name.encode('ascii')[:32].ljust(32, b'\x00')
+                pad = (-len(val)) & 3
+                return name_b + struct.pack('<I', len(val)) + val + (b'\x00' * pad)
+            chosen_props = [
+                prop('name', b'chosen\x00'),
+                prop('darwinboot-memory-excluded', b'\x00' * 16),
+                prop(prop_name, tail_val.encode('ascii') + b'\x00'),
+            ]
+            chosen = struct.pack('<II', len(chosen_props), 0) + b''.join(chosen_props)
+            root_props = [prop('name', b'device-tree\x00')]
+            return struct.pack('<II', len(root_props), 1) + b''.join(root_props) + chosen
+
+        real_profile = ROOT / 'configs/profiles/piano-120hz-v2.toml'
+        ram_adt = self.base / 'split-ram.adt'
+        ram_adt.write_bytes(_split_adt('piano-boot-args-ram', 'piano-dpu-modes=120'))
+        r = run_deploy([
+            '--profile', real_profile, '--kc', self.payloads['kc'], '--adt', ram_adt,
+            '--trust', self.payloads['trust'], '--seed', self.payloads['seed'],
+            '--data-store-lba', '117005114', '--dry-run',
+        ])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        line = next(l for l in r.stdout.splitlines() if l.startswith('args = '))
+        args_val = json.loads(line.split(' = ', 1)[1])
+        self.assertLess(len(args_val.encode('utf-8')), 1024)
+        tokens = args_val.split()
+        for req in ('piano-boot-args=ram', 'piano-mem-mode=adopted', '-noprogress', 'gop-keep=1',
+                    'native-ufs-root-part=macos', 'data-persist=2', 'data-store-lba=117005114'):
+            self.assertIn(req, tokens)
+
+        bare_adt = self.base / 'split-bare.adt'
+        bare_adt.write_bytes(_split_adt('piano-boot-args', 'piano-dpu-modes=120'))
+        r_bare = run_deploy([
+            '--profile', real_profile, '--kc', self.payloads['kc'], '--adt', bare_adt,
+            '--trust', self.payloads['trust'], '--seed', self.payloads['seed'],
+            '--data-store-lba', '117005114', '--dry-run',
+        ])
+        self.assertEqual(r_bare.returncode, 0, r_bare.stderr)
+        bare_line = next(l for l in r_bare.stdout.splitlines() if l.startswith('args = '))
+        bare_val = json.loads(bare_line.split(' = ', 1)[1])
+        self.assertLess(len(bare_val.encode('utf-8')), 1024)
+        self.assertNotIn('piano-boot-args=ram', bare_val.split())
+
+    def test_gpuaddon_explicit_and_auto_discovered(self):
+        esp, _ = self.esp_fixture()
+        auto_dir = self.base / 'with-addon'
+        auto_dir.mkdir()
+        kc = auto_dir / 'kc.bin'
+        adt = auto_dir / 'adt.bin'
+        kc.write_bytes(b'kc-data')
+        adt.write_bytes(b'adt-data')
+        addon = auto_dir / 'kernel.macho.gpuaddon'
+        addon.write_bytes(b'gpu-addon-bytes')
+
+        r_dry = run_deploy(['--profile', self.profile, '--kc', kc, '--adt', adt,
+                            '--trust', self.payloads['trust'], '--seed', self.payloads['seed'], '--dry-run'])
+        self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
+        self.assertIn('EFI/UniXNU/kernel.macho.gpuaddon <-', r_dry.stdout)
+
+        r_auto = run_deploy(['--profile', self.profile, '--esp-mount', esp, '--kc', kc, '--adt', adt,
+                             '--trust', self.payloads['trust'], '--seed', self.payloads['seed']])
+        self.assertEqual(r_auto.returncode, 0, r_auto.stderr)
+        self.assertEqual((esp / 'EFI/UniXNU/kernel.macho.gpuaddon').read_bytes(), b'gpu-addon-bytes')
+
+        explicit = self.base / 'explicit.gpuaddon'
+        explicit.write_bytes(b'explicit-addon')
+        r_exp = run_deploy([*self.base_args(), '--esp-mount', esp, '--gpuaddon', explicit])
+        self.assertEqual(r_exp.returncode, 0, r_exp.stderr)
+        self.assertEqual((esp / 'EFI/UniXNU/kernel.macho.gpuaddon').read_bytes(), b'explicit-addon')
+
+        r_miss = run_deploy([*self.base_args(), '--gpuaddon', self.base / 'missing.gpuaddon', '--dry-run'])
+        self.assertNotEqual(r_miss.returncode, 0)
+        self.assertIn('no such file', r_miss.stdout + r_miss.stderr)
 
     def test_script_source_carries_no_deprecated_naming(self):
         source = DEPLOY_ESP.read_text()
@@ -1574,7 +1651,7 @@ class MultibootInstallerAndWizardTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('native-ufs-root-part=macos', r.stdout)
         self.assertIn(f'data-persist=2 data-store-lba={expected_lba}', r.stdout)
-        self.assertIn('root = "sunuefi_root"', r.stdout)
+        self.assertIn('args = "root=PARTLABEL=sunuefi_root rootfstype=ext4 rw rootwait acpi=off console=ttynull quiet loglevel=0 vt.global_cursor_default=0 fbcon=map:9 plymouth.enable=0"', r.stdout)
         self.assertIn(f'auto:gpt ({gpt_path})', r.stdout)
 
     def test_gpt_file_auto_detects_linux_rootfs_and_explicit_overrides(self):
@@ -1590,7 +1667,7 @@ class MultibootInstallerAndWizardTests(unittest.TestCase):
         ], total_gib=512)
         r_auto = run_deploy([*self.base_args(), '--esp-mount', esp, '--gpt-file', gpt_path, '--dry-run'])
         self.assertEqual(r_auto.returncode, 0, r_auto.stderr)
-        self.assertIn('root = "linux_rootfs"', r_auto.stdout)
+        self.assertIn('args = "root=PARTLABEL=linux_rootfs rootfstype=ext4 rw rootwait acpi=off console=ttynull quiet loglevel=0 vt.global_cursor_default=0 fbcon=map:9 plymouth.enable=0"', r_auto.stdout)
 
         r_ovr = run_deploy([
             *self.base_args(), '--esp-mount', esp, '--gpt-file', gpt_path,
@@ -1599,7 +1676,7 @@ class MultibootInstallerAndWizardTests(unittest.TestCase):
         ])
         self.assertEqual(r_ovr.returncode, 0, r_ovr.stderr)
         self.assertIn('data-persist=2 data-store-lba=424242', r_ovr.stdout)
-        self.assertIn('root = "custom_linux"', r_ovr.stdout)
+        self.assertIn('args = "root=PARTLABEL=custom_linux rootfstype=ext4 rw rootwait acpi=off console=ttynull quiet loglevel=0 vt.global_cursor_default=0 fbcon=map:9 plymouth.enable=0"', r_ovr.stdout)
         self.assertIn('(explicit)', r_ovr.stdout)
 
     def test_gpt_layout_protects_sunuefi_esp_and_efi_guid(self):

@@ -1036,3 +1036,7 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 
 ### 2026-12-26 Trilingual README Full-Parity Steps (AirDrop / Hexagon NPU / 4-OS Multi-Boot)
 - `README.md`: `f1fe0da10ec9005da956b9ac0ebe5226d25ee0f295dacbde3ab4b5021c60a0c6` -> `386d682ede2fabbd793ea88a957c9ba7f33d7fe2299897701ece43b1f0a7c8d4` (16920 bytes, Class A, `committed`)
+
+### 2026-12-26 ESP Multiboot Fixes (Split-ADT Budget, GpuAddon Copy, Linux Entry Args)
+- `tooling/linux/deploy-esp-multiboot.py`: `aa7968e8c902b00a0c0531d2370ba37ee7429104b9d5dcb028461ce5f9eb640f` -> `76c5b84bbd22471657cbc4fadbc0b7dde9c928a8f5f8ccc93fe5357b16da8614` (26932 bytes, Class A, `committed`)
+- `tools/tests/test_full_parity_userland_and_esp.py`: `493364874019a84647e387a59ce2ac489611818b72b98115881a69cf53b80be1` -> `3891bfbb8217c7dcbcd0a3d391d69ff2b87d13a7c28bf8c74f8a4eeb6d1ddcaf` (105600 bytes, Class A, `committed`)
