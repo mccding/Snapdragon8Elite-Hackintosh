@@ -157,6 +157,33 @@ fastboot boot boot-piano-macos-ram-<variant>.img
    - `build-all-linux.sh` 預設產出的是 `fastboot boot` 臨時 RAM 映像。如需離線開機直出 4 項多啟動選單：
      1. 使用 `tooling/switch/pack-selector.py` 將本機原廠 Android `boot.img` + `firmware/selector` + 新版 `PIANO.fd` 合併為雙啟動 `boot.img`，並刷入目前作用中的 `boot` 槽位；
      2. 在 Linux 下掛載 FAT32 ESP（如 `/boot/efi`），執行 `tooling/linux/deploy-esp-multiboot.py` 寫入 `EFI/UniXNU/`（自動偵測 `adopted` 記憶體模式、自動帶入磁吸鍵盤韌體 `/lib/firmware/nanosic/piano/MCU_Upgrade.bin`，支援 `--data-store-lba`、`--linux-kernel` / `--linux-dtb` 與 `--logo-bmp` 自訂開機圖）。
+5. **實體按鍵（電源鍵 / 音量+ / 音量-）預設開啟與驗證**：
+   - `v0.7.5` 的 `configs/profiles/piano-120hz-v2.toml` 已預設包含 `piano-input=1`（新建置映像在 split-ADT 下會自動寫入 `/chosen/piano-boot-args-ram` 尾部，非 split 下直接寫入 `unixnu.toml`）；
+   - 舊版升級使用者若暫不重編 ADT，可在 Linux 下掛載 ESP，在 `/boot/efi/EFI/UniXNU/unixnu.toml` 的 `macos` `args` 中補入 `piano-input=1`（確保整行 `< 1024 B`）；重啟進 macOS 後執行 `ioreg -r -c PianoInput` 檢查節點，並實測短按鎖屏、長按關機與音量鍵。
+6. **可選：面容 ID / Face ID 完整復刻步驟（獨立 GPL-3.0 倉 `RecognizeMe-piano`）**：
+   - 複製並拉取 `AntiSpoofLiveness` 子模組與 Git LFS 權重：
+
+     ```bash
+     git clone --recurse-submodules -b feat/piano-camera-native-ui https://github.com/mccding/RecognizeMe-piano.git
+     cd RecognizeMe-piano && git lfs pull && git submodule foreach git lfs pull
+     ```
+
+   - 在平板 macOS 上用 Xcode 命令列編譯 `RecognizeMe.app` 與 `RecognizeMe.prefPane` 並 ad-hoc 重簽：
+
+     ```bash
+     xcodebuild -project RecognizeMe.xcodeproj -scheme RecognizeMe -configuration Release -arch arm64 \
+       -derivedDataPath build CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=YES \
+       ENABLE_HARDENED_RUNTIME=NO ENABLE_ENHANCED_SECURITY=NO AD_HOC_CODE_SIGNING_ALLOWED=YES build
+     xcodebuild -project RecognizeMe.xcodeproj -scheme RecognizeMeSettings -configuration Release -arch arm64 \
+       -derivedDataPath build CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=YES \
+       ENABLE_HARDENED_RUNTIME=NO ENABLE_ENHANCED_SECURITY=NO AD_HOC_CODE_SIGNING_ALLOWED=YES build
+     codesign --force --deep --sign - --entitlements RecognizeMe/RecognizeMe.entitlements build/Build/Products/Release/RecognizeMe.app
+     codesign --force --deep --sign - build/Build/Products/Release/RecognizeMe.prefPane
+     ```
+
+   - 安裝到 `/Applications/RecognizeMe.app` 與 `/Library/PreferencePanes/RecognizeMe.prefPane`。
+   - 授權與自啟：在「系統設定 → 隱私權與安全性」授予**相機**與**輔助使用**權限（關閉 SIP 的測試機也可透過 `TCC.db` 預授）；建立 `~/Library/LaunchAgents/ryo.RecognizeMe.agent.plist`，參數含 `--background`、`LimitLoadToSessionType = Aqua`、`KeepAlive = { Crashed = true }`。
+   - 開啟「系統設定 → 面容 ID」錄入人臉，鎖定畫面即可使用（公開版未裝外部輔助時會自動啟用內建靈動島動畫）。
 
 `build.sh`、`verify.sh` 與容器化建置仍在進行中，見 [docs/reproducible-build/PLAN.md](docs/reproducible-build/PLAN.md)。
 

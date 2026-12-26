@@ -157,6 +157,33 @@ fastboot boot boot-piano-macos-ram-<variant>.img
    - `build-all-linux.sh` defaults to producing a temporary `fastboot boot` RAM image. To boot directly into the 4-entry menu without a host PC:
      1. Run `tooling/switch/pack-selector.py` to combine your stock Android `boot.img` + `firmware/selector` + the new `PIANO.fd` into a dual-boot `boot.img`, and flash it to your active `boot` slot;
      2. Under Linux, mount the FAT32 ESP (e.g. `/boot/efi`) and run `tooling/linux/deploy-esp-multiboot.py` to populate `EFI/UniXNU/` (auto-detects `adopted` memory mode and magnetic keyboard firmware `/lib/firmware/nanosic/piano/MCU_Upgrade.bin`; supports `--data-store-lba`, `--linux-kernel` / `--linux-dtb`, and `--logo-bmp` custom boot logo).
+5. **Physical Buttons (Power / Volume+ / Volume-)**:
+   - `v0.7.5` enables `piano-input=1` by default in `configs/profiles/piano-120hz-v2.toml` (placed in the `/chosen/piano-boot-args-ram` ADT tail for split-ADT builds, or directly in `unixnu.toml` for non-split builds);
+   - Upgrading from an older build without rebuilding the ADT: mount the ESP under Linux, append `piano-input=1` to the `macos` `args` line in `/boot/efi/EFI/UniXNU/unixnu.toml` (keeping the line `< 1024 B`). After booting macOS, verify with `ioreg -r -c PianoInput` and test short-press lock, long-press power, and volume keys.
+6. **Optional: Face ID Setup (standalone GPL-3.0 repo `RecognizeMe-piano`)**:
+   - Clone with the `AntiSpoofLiveness` submodule and Git LFS model weights:
+
+     ```bash
+     git clone --recurse-submodules -b feat/piano-camera-native-ui https://github.com/mccding/RecognizeMe-piano.git
+     cd RecognizeMe-piano && git lfs pull && git submodule foreach git lfs pull
+     ```
+
+   - Build `RecognizeMe.app` and `RecognizeMe.prefPane` on the tablet with Xcode CLI and ad-hoc sign:
+
+     ```bash
+     xcodebuild -project RecognizeMe.xcodeproj -scheme RecognizeMe -configuration Release -arch arm64 \
+       -derivedDataPath build CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=YES \
+       ENABLE_HARDENED_RUNTIME=NO ENABLE_ENHANCED_SECURITY=NO AD_HOC_CODE_SIGNING_ALLOWED=YES build
+     xcodebuild -project RecognizeMe.xcodeproj -scheme RecognizeMeSettings -configuration Release -arch arm64 \
+       -derivedDataPath build CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=YES \
+       ENABLE_HARDENED_RUNTIME=NO ENABLE_ENHANCED_SECURITY=NO AD_HOC_CODE_SIGNING_ALLOWED=YES build
+     codesign --force --deep --sign - --entitlements RecognizeMe/RecognizeMe.entitlements build/Build/Products/Release/RecognizeMe.app
+     codesign --force --deep --sign - build/Build/Products/Release/RecognizeMe.prefPane
+     ```
+
+   - Install to `/Applications/RecognizeMe.app` and `/Library/PreferencePanes/RecognizeMe.prefPane`.
+   - Permissions & LaunchAgent: grant **Camera** and **Accessibility** in System Settings → Privacy & Security (or pre-grant via `TCC.db` on SIP-off test setups); add `~/Library/LaunchAgents/ryo.RecognizeMe.agent.plist` with `--background`, `LimitLoadToSessionType = Aqua`, and `KeepAlive = { Crashed = true }`.
+   - Enroll your face in System Settings → Face ID (the public build automatically falls back to its built-in Dynamic Island animation when no external helper is installed).
 
 `build.sh`, `verify.sh` and the containerized build are in progress — see [docs/reproducible-build/PLAN.md](docs/reproducible-build/PLAN.md).
 

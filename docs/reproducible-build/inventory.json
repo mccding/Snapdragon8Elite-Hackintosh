@@ -2690,8 +2690,8 @@
     },
     {
       "path": "README.md",
-      "old_sha256": "386d682ede2fabbd793ea88a957c9ba7f33d7fe2299897701ece43b1f0a7c8d4",
-      "new_sha256": "895b6e4a8af2793ca19431393037c92f27e0329f1bf7433d7d74fa6dd65545db",
+      "old_sha256": "895b6e4a8af2793ca19431393037c92f27e0329f1bf7433d7d74fa6dd65545db",
+      "new_sha256": "a27a064039eb6f3ec2633922bc1c268634cab33126c836f456a4ec6b73da032e",
       "source": "feat/linux-build-and-ci",
       "class": "A",
       "status": "committed"

@@ -1048,3 +1048,6 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 
 ### 2026-12-26 Enable Physical Buttons (`piano-input=1`) by Default
 - `configs/profiles/piano-120hz-v2.toml`: `31c2021001df13894cdd57148b93c0aa9431c3fdf1867962d0111d7f819ba3ab` -> `7c51b4a826b38d0d0656c77471f95e2b46151248a90da46e4eca438576904720` (5093 bytes, Class A, `committed`)
+
+### 2026-12-26 Trilingual README Face ID & Physical Buttons Steps
+- `README.md`: `895b6e4a8af2793ca19431393037c92f27e0329f1bf7433d7d74fa6dd65545db` -> `a27a064039eb6f3ec2633922bc1c268634cab33126c836f456a4ec6b73da032e` (20035 bytes, Class A, `committed`)
