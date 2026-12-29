@@ -1115,3 +1115,8 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 - `tooling/linux/bootstrap-k27-linux.sh`: `e4f68890de574feaf721a215dbcd4937a203a394f1b0b5cd83b8f89adcedb1c0` -> `7444c0e186f71bf9712414e178720d1b0c55d28a813b94755c8919a0c0a3d7e0` (28956 bytes, Class A, `committed`)
 - `README.md`: `d9b42d85a5b626ddcc062daf12718fbf7ab8f9da90c49f328a7f64b7e2a925e5` -> `46fdc9d45e7db139a998794097953cf2bf9a157a15787f1a9f330e4f6fd3f209` (21406 bytes, Class A, `committed`)
 - `docs/kb/current-state.md`: `85b6c0d4257a9c6bf73842fd3ea6107a9c7d64446127e69fd1b9fc6abaaa6771` -> `a4ffade2d5040ffd8abcf75907c2a702b335716fad43b0cc83b6ebbbb943f5bd` (6513 bytes, Class A, `committed`)
+
+### Quote volatile boot image paths for POSIX shells (2026-12-29)
+
+- `tools/install-volatile.py`: `17c7ac603cc6f9f6f9920dbd61194e592a1729887a03442c02eec7ee218e1e86` -> `c5f66f2f097a190614b18600558a000d7b6c2a901ad6e4072b10ee53d7ec7798` (8019 bytes, Class A, `committed`)
+- `tools/tests/test_repro_tools.py`: `265941942b189409694cbab7ad9ff60643d3bc22ff4b4c43e9cf71f277ba0d88` -> `04983f0796340ba1e988b422bb313adbb194522f2e7339e3b52f0527db801730` (14546 bytes, Class A, `committed`)
