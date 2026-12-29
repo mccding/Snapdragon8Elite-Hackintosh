@@ -3591,6 +3591,22 @@
       "source": "release/pr-16-20-31",
       "class": "A",
       "status": "committed"
+    },
+    {
+      "path": "tools/install-volatile.py",
+      "old_sha256": "17c7ac603cc6f9f6f9920dbd61194e592a1729887a03442c02eec7ee218e1e86",
+      "new_sha256": "c5f66f2f097a190614b18600558a000d7b6c2a901ad6e4072b10ee53d7ec7798",
+      "source": "fix/quote-volatile-boot-paths",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tools/tests/test_repro_tools.py",
+      "old_sha256": "265941942b189409694cbab7ad9ff60643d3bc22ff4b4c43e9cf71f277ba0d88",
+      "new_sha256": "04983f0796340ba1e988b422bb313adbb194522f2e7339e3b52f0527db801730",
+      "source": "fix/quote-volatile-boot-paths",
+      "class": "A",
+      "status": "committed"
     }
   ]
 }

@@ -9,6 +9,7 @@ import hashlib
 import importlib.util
 import os
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -149,16 +150,16 @@ class TestInstallVolatile(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 install_volatile.verify_manifest_entry(pkg, missing)
 
-    def test_main_ram_override_prints_command(self):
-        with tempfile.TemporaryDirectory() as tmp:
+    def test_printed_command_preserves_spaces_in_image_path(self):
+        with tempfile.TemporaryDirectory(prefix="Pad 8 ") as tmp:
             pkg = self._mock_package(tmp)
             proc = subprocess.run(
                 [sys.executable, str(TOOLS / "install-volatile.py"),
                  "--ram", "24", "--package-dir", str(pkg)],
                 capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertIn(f"fastboot boot {pkg / 'boot-piano-macos-ram-24g.img'}",
-                          proc.stdout)
+            self.assertEqual(shlex.split(proc.stdout.splitlines()[-1]),
+                             ["fastboot", "boot", str(pkg / "boot-piano-macos-ram-24g.img")])
             self.assertNotIn("fastboot flash", proc.stdout)
 
     def test_universal_auto_and_8g_variants(self):
@@ -186,7 +187,8 @@ class TestInstallVolatile(unittest.TestCase):
                      "--ram", ram_arg, "--package-dir", str(pkg)],
                     capture_output=True, text=True)
                 self.assertEqual(proc.returncode, 0, f"ram={ram_arg}: {proc.stderr}")
-                self.assertIn(f"fastboot boot {pkg / want_file}", proc.stdout)
+                self.assertEqual(shlex.split(proc.stdout.splitlines()[-1]),
+                                 ["fastboot", "boot", str(pkg / want_file)])
 
 
 class TestLiveRegressionProbe(unittest.TestCase):

@@ -35,6 +35,7 @@ Manifest format (one entry per variant)::
 import argparse
 import hashlib
 import json
+import shlex
 import shutil
 import subprocess
 import sys
@@ -196,7 +197,8 @@ def main(argv=None) -> int:
     path = verify_manifest_entry(args.package_dir, entry)
     print(f"Verified {path} (sha256 {entry['sha256']})")
 
-    command = f"fastboot boot {path}"
+    boot_args = ["fastboot", "boot", str(path)]
+    command = shlex.join(boot_args)
     if not args.execute:
         print(command)
         return 0
@@ -210,7 +212,7 @@ def main(argv=None) -> int:
     if answer.strip().lower() != "y":
         print("Aborted; nothing was executed.")
         return 0
-    proc = subprocess.run(["fastboot", "boot", str(path)])
+    proc = subprocess.run(boot_args)
     return proc.returncode
 
 
