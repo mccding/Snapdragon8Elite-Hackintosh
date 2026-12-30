@@ -246,6 +246,11 @@ int piano_cdsp_fw_open(const char *path, void **handle, uint64_t *size)
                 if (!error) error = EFTYPE;
             } else {
                 *size = va.va_data_size;
+                /* Drop the transient iocount from vnode_open() while keeping the
+                 * persistent usecount (matching struct fileglob): holding an iocount
+                 * on an open FastRPC DSP file blocks vnode_drain() during forced
+                 * unmount of /System/Volumes/Data at shutdown/restart. */
+                vnode_put(fw->vnode);
             }
         }
     }
@@ -261,22 +266,32 @@ int piano_cdsp_fw_read(void *handle, uint64_t offset, void *to, size_t length)
 {
     struct piano_cdsp_fw *fw = handle;
     if (fw->modem) return qcom_mdt_split_read(&fw->modem->split, cdspPieceRead, fw->modem, offset, to, length) ? EIO : 0;
+    if (!fw->vnode) return EIO;
+    if (vnode_getwithref(fw->vnode) != 0) return EIO;
+    if (vnode_isrecycled(fw->vnode)) {
+        vnode_put(fw->vnode);
+        return EIO;
+    }
     vfs_context_t ctx = vfs_context_kernel();
     uint8_t *out = (uint8_t *)to;
+    int rc = 0;
     while (length) {
         const int want = length > (1u << 30) ? (1 << 30) : (int)length;
-        if (offset > (uint64_t)INT64_MAX || (uint64_t)want > (uint64_t)INT64_MAX - offset)
-            return EINVAL;
+        if (offset > (uint64_t)INT64_MAX || (uint64_t)want > (uint64_t)INT64_MAX - offset) {
+            rc = EINVAL;
+            break;
+        }
         int resid = want;
         const int error = vn_rdwr(UIO_READ, fw->vnode, (caddr_t)out, want, (off_t)offset, UIO_SYSSPACE, IO_NOAUTH,
                                   vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
-        if (error) return error;
-        if (resid == want) return EIO;
+        if (error) { rc = error; break; }
+        if (resid == want) { rc = EIO; break; }
         out += want - resid;
         offset += (uint64_t)(want - resid);
         length -= (size_t)(want - resid);
     }
-    return 0;
+    vnode_put(fw->vnode);
+    return rc;
 }
 
 void piano_cdsp_fw_close(void *handle)
@@ -284,6 +299,10 @@ void piano_cdsp_fw_close(void *handle)
     struct piano_cdsp_fw *fw = handle;
     if (!fw) return;
     if (fw->modem) IOFreeType(fw->modem, struct cdsp_modem_image);
-    if (fw->vnode) vnode_close(fw->vnode, FREAD, vfs_context_kernel());
+    if (fw->vnode) {
+        if (vnode_getwithref(fw->vnode) == 0) {
+            vnode_close(fw->vnode, FREAD, vfs_context_kernel());
+        }
+    }
     IOFreeType(fw, struct piano_cdsp_fw);
 }
