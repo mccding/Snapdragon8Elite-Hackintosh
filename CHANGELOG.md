@@ -6,6 +6,17 @@ All notable builds, live configuration updates, and verified artifact digests ar
 
 ## [Unreleased] — `v13.19` Target Milestone
 
+- [#73](https://github.com/mccding/Snapdragon8Elite-Hackintosh/issues/73)
+  Added a [read-only diagnostic](tooling/native/piano-cua-check.sh) and an
+  [optional launcher](tooling/native/piano-cua-trial.sh) for Computer Use on
+  macOS 27.3 build 26C5035r. In a four-run test on one Xiaomi Pad 8 Pro,
+  ChatGPT 26.1218.102019 read the Calculator display and clicked the requested
+  keys with the signed 26.1204.1002225 helper after deployment, after a full
+  quit and relaunch, and after switching back. With the bundled 26.1222.1002638
+  helper the read request stalled at authorization. The launcher uses a separate
+  profile and leaves the installed app and system permissions unchanged.
+  [Scope, evidence and recovery](docs/zh-CN/troubleshooting.md#10-computer-use-授权循环).
+
 Planned unified integration build (`120hz` + `60hz` RAM images):
 - **Auth (`KeyStoreStandIn.cpp`)**: Prevent UID 501 `coreautha` / `coreauthd` / `SecurityAgent` from opening read-only `AppleKeyStore` under `piano-aks-ui=1` so Settings unlocks fall back cleanly to OpenDirectory ([ADR-002](docs/archive/adr/ADR-002-keystore-auth-boundary.md)).
 - **Bluetooth + Accessibility**: Stage `native_macos27.py`-patched `bluetoothd`, `QcaBTType0.dylib`, `BlueTool`, `piano-bt-runtime-mount`, extend `sign_macho_4k.py` with XML/DER entitlements, update `trustcache`, and enable `piano-bt=5 piano-bt-delay=60` (unblocks `+[HCUtilities supportsLEA2]` deadlock in Accessibility & eliminates `system_profiler SPBluetoothDataType` zombies).

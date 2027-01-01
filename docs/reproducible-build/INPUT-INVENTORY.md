@@ -503,6 +503,24 @@ IPSW→input-seed extraction script.
 每个条目包含旧 SHA-256、新 SHA-256、来源提交、类别 A 及状态。可执行位由 Git 记录。
 Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 
+### Computer Use diagnostics and signed helper comparison on 26C5035r (2027-01-01)
+
+Source branch `fix/issue-73-cua-tools` at base `4e8fe002` for [#73](https://github.com/mccding/Snapdragon8Elite-Hackintosh/issues/73).
+The signed helper comparison used ChatGPT `26.1218.102019` on one installed 144 Hz tablet.
+With launcher v5, Calculator reads and clicks succeeded on deployment, reuse after a full quit,
+and switching back to `26.1204.1002225`. The `26.1222.1002638` control stalled at authorization
+during the read. The two scripts and their host tests are byte-identical to the tested snapshot.
+Only the changelog, troubleshooting guide and these two inventory files changed after testing.
+The following public sources are independent of the kernel and boot image. Device retesting is described
+in the [troubleshooting guide](../zh-CN/troubleshooting.md#10-computer-use-授权循环).
+
+- `CHANGELOG.md` | `8828f5a49ff2d708ed210149c4fbde3d5d19f34b330b9bac4c7d8a3aa6793f35` → `1cafca0411f14982c15ddce33a26d635f85f11221dff0ef48f6ad43c34af97ae` (5704 bytes)
+- `docs/zh-CN/troubleshooting.md` | `74adb08ef1028ee9ed4ab980c2dfb1a9a081142f678887b9e71d943eb2b3df0e` → `ff1b87feddf9f1fa30e8b1b6cd0f72678464b6247e67b06726045cecacd64f0b` (31541 bytes)
+- `tooling/native/piano-cua-check.sh` | `new` → `54f8e68f035a50b8fa492a21d33ab24c1ca304d25198a6f8948410f3ad4dc1d9` (15140 bytes)
+- `tooling/native/piano-cua-trial.sh` | `new` → `d05ae797c42fe266943e4bcf2081d758a3e1401d0ab6e3340811f3280c533ac2` (21186 bytes)
+- `tools/tests/test_piano_cua.py` | `new` → `3ca1e40b68024a489b9aa0d488e6cfce391bf636311aff6f97aaecedefcccad9` (15555 bytes)
+- `tools/tests/test_piano_cua_trial.py` | `new` → `feb471ceb4567e3f0e72ef51548b86a492452ba7ea56650b7fff9412196b11d4` (35046 bytes)
+
 ### 21 GiB 窗口、120Hz v2 profile 与运行时同步改动
 
 monorepo 公开 main 基线上的交付同步进 `inventory.json` 的 `oss_audit_source_changes`（来源统一记为 `public-main`）：

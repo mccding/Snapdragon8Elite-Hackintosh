@@ -2273,6 +2273,54 @@
       "status": "committed"
     },
     {
+      "path": "CHANGELOG.md",
+      "old_sha256": "8828f5a49ff2d708ed210149c4fbde3d5d19f34b330b9bac4c7d8a3aa6793f35",
+      "new_sha256": "1cafca0411f14982c15ddce33a26d635f85f11221dff0ef48f6ad43c34af97ae",
+      "source": "fix/issue-73-cua-tools",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "docs/zh-CN/troubleshooting.md",
+      "old_sha256": "74adb08ef1028ee9ed4ab980c2dfb1a9a081142f678887b9e71d943eb2b3df0e",
+      "new_sha256": "ff1b87feddf9f1fa30e8b1b6cd0f72678464b6247e67b06726045cecacd64f0b",
+      "source": "fix/issue-73-cua-tools",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tooling/native/piano-cua-check.sh",
+      "old_sha256": null,
+      "new_sha256": "54f8e68f035a50b8fa492a21d33ab24c1ca304d25198a6f8948410f3ad4dc1d9",
+      "source": "fix/issue-73-cua-tools",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tooling/native/piano-cua-trial.sh",
+      "old_sha256": null,
+      "new_sha256": "d05ae797c42fe266943e4bcf2081d758a3e1401d0ab6e3340811f3280c533ac2",
+      "source": "fix/issue-73-cua-tools",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tools/tests/test_piano_cua.py",
+      "old_sha256": null,
+      "new_sha256": "3ca1e40b68024a489b9aa0d488e6cfce391bf636311aff6f97aaecedefcccad9",
+      "source": "fix/issue-73-cua-tools",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tools/tests/test_piano_cua_trial.py",
+      "old_sha256": null,
+      "new_sha256": "feb471ceb4567e3f0e72ef51548b86a492452ba7ea56650b7fff9412196b11d4",
+      "source": "fix/issue-73-cua-tools",
+      "class": "A",
+      "status": "committed"
+    },
+    {
       "path": "tooling/native/piano-policy-agent/piano-policy-agent.sh",
       "old_sha256": "501bee49bbd56e58570b0aca4a7223e94c0dba21e1be0a90406522d7895ef71b",
       "new_sha256": "7ac65e652533450e550c11344890942e78a6ffe0c714c408ef5281e058ae3daf",
