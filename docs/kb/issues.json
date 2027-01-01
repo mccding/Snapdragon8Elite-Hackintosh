@@ -410,6 +410,14 @@
       "status": "resolved",
       "snapshot": "v0.7.4-20261225",
       "path": "docs/kb/v0.7.4-20261225/issues/camera/CAM-003-zero-click-offline-baked-sysext-seed.md"
+    },
+    {
+      "id": "AUDIO-004",
+      "domain": "audio",
+      "title": "Speaker tuning: SweepLab A/B measurement and PEQ/GEQ targets pending maintainer-side DAP integration",
+      "status": "mitigated",
+      "snapshot": "v0.7.6-20261228",
+      "path": "docs/kb/v0.7.6-20261228/issues/audio/AUDIO-004-speaker-tuning-sweeplab-peq-and-dap-integration.md"
     }
   ]
 }

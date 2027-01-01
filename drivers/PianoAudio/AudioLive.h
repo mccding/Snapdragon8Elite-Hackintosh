@@ -21,14 +21,15 @@
  * amplifier whose status changes while it plays, ends that path for the boot; a late period stops it (the third time for the boot).
  * Two clocks: the devices run on the host clock, the DSP on the TDM's; each ring's fill is held near its target by dropping or
  * repeating single frames (counted).
- * Speaker protection (levels 9-10, piano-audio-spk=1 or machdep.piano_audio_spk=1 while the speaker is down; AudioSpkProt.h): the
- * speaker plan is the stock FSADSP pair instead of the passthrough device graph, with the two private files the session's ops carry;
+ * Speaker protection (levels 8-10, AudioSpkProt.h): valid private files enable the stock FSADSP pair from the first start
+ * unless piano-audio-spk=0. The worker takes machdep.piano_audio_spk at the next speaker start. The session carries both files;
  * while it runs, every SPK_MONITOR_MS the battery voltage goes to SP_RX and its live data is read and logged ("PianoSpeakerProtV1
  * live ch..."). Any FSADSP command error (the plan, the monitor, a refused or late period on that graph) undoes the pair and the
  * speaker comes back on the passthrough graph in the same boot ("PianoSpeakerProtV1: FALLBACK"); missing or mismatched private
  * files leave it on the passthrough graph from the start. The amplifiers' gain cap and every safety rule above are unchanged.
- * MIPLAY (piano-audio-miplay or machdep.piano_audio_miplay, default 0 off; AudioSpkProt.h): inside the protection plan only, the stock
- * Dolby/MiSound subgraph between the stream and the speaker graph's MFC, with the private file spk-dolby.bin. Every speaker start logs
+ * MIPLAY (AudioSpkProt.h): a valid spk-dolby.bin and an enabled protection plan select request 1 unless piano-audio-miplay
+ * overrides it. The worker takes machdep.piano_audio_miplay at the next protection start. The stock Dolby/MiSound subgraph
+ * runs between the stream and the speaker graph's MFC inside that plan only. Every speaker start logs
  * its MIPLAY state ("PianoMiplayV1: speaker start N: MIPLAY ..."); any error of a start or a run with MIPLAY (a plan step, the
  * monitor, a refused or late period) undoes it all and the speaker comes back on the protection plan without MIPLAY
  * ("PianoMiplayV1: FALLBACK ..."), until a new request; the protection plan's own fallback to passthrough is unchanged.
@@ -128,7 +129,7 @@ uint32_t audio_live_capture(AudioLiveShared *sh, int16_t *mono, uint32_t frames)
 void audio_live_control(AudioLiveShared *sh, int volume_percent, int mute);
 /* A/B policy selector: only 192 or 231; invalid values leave the request unchanged. Level 8 still clamps to 160. */
 int audio_live_gain_select(AudioLiveShared *sh, unsigned gain);
-/* Speaker protection on (1) or off (0) from the next start of the speaker path; -1 for another value. */
+/* Next speaker start: 0 for passthrough or a valid odd mask (spk_request_valid). Returns -1 for an invalid request. */
 int audio_live_spk_select(AudioLiveShared *sh, int on);
 /* MIPLAY (AudioSpkProt.h spk_miplay_valid: 0 off, 1 or 2 the perf mode, +4 the pregain following the volume, +16 x (r + 1) the
  * rotation r) from the next start of the protection plan; -1 for another value. */
@@ -177,11 +178,11 @@ typedef struct {
     int mic;                             /* level 10: the Mic's capture path (0: the Mic stays silent) */
     int mic_route, mic_diag;
     void (*mic_route_apply)(int route, uint32_t generation); /* owner only; no MMIO */
-    int spk_prot;                        /* piano-audio-spk: speaker protection asked for from the first start */
+    int spk_prot;                        /* piano-audio-spk: -1 auto when the files are ready, 0 off, or a request mask */
     AudioLiveSpk *spk_state;             /* its state, the owner's (zeroed, kept for the boot); null: passthrough only */
     int duplex_hold;                     /* piano-audio-duplex-hold: audio_live_hold_select's mask from the first start (0 off) */
     int age_old;                         /* piano-audio-age=0: the old unsigned sound-age test (A/B control); default the signed one */
-    int miplay;                          /* piano-audio-miplay: audio_live_miplay_select's request from the first start (0 off) */
+    int miplay;                          /* piano-audio-miplay: -1 auto when its file and protection are ready, 0 off, or a request */
     int spk_probe;                       /* piano-audio-spk-probe=1: audio_live_spk_probe's requests are taken (0: ignored) */
 } AudioLiveConfig;
 void audio_live_defaults(AudioLiveConfig *c, uint32_t level);
@@ -287,7 +288,7 @@ typedef struct {
     int mip_active;                      /* this start of the protection pair has MIPLAY */
     int mip_failed;                      /* a MIPLAY fallback happened: none until a new request (miplay_gen) */
     uint32_t mip_request;                /* this start's request (spk_miplay_valid) */
-    uint32_t mip_gen;
+    uint32_t mip_gen, mip_boot_gen;     /* last consumed request and initial generation before sysctl overrides */
     const char *mip_why;                 /* why it is not ready, or the last fallback */
     uint32_t mip_starts, mip_fallbacks, preg_updates;
     int32_t preg_sent;                   /* the DAP's pregain the DSP has (1/16 dB) */

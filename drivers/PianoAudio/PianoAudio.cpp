@@ -76,6 +76,33 @@ uint32_t bootArg(const char *name, uint32_t fallback)
   return v;
 }
 
+// The two speaker requests distinguish omission from explicit off. Read the text so an oversized
+// number cannot wrap to a valid mask in PE_parse_boot_argn. Preserve XNU's numeric bases.
+uint32_t bootArg(const char *name, uint32_t fallback, bool *given)
+{
+  char text[32] = {};
+  *given = PE_parse_boot_arg_str(name, text, sizeof text);
+  if (!*given) return fallback;
+  if (!text[0] || text[sizeof text - 2]) return 0;   // empty or possibly truncated
+  const char *p = text;
+  unsigned base = 10;
+  if (p[0] == '0' && p[1]) {
+    if (p[1] == 'x') {base = 16; p += 2;}
+    else if (p[1] == 'b') {base = 2; p += 2;}
+    else base = 8;
+  }
+  unsigned value = 0;
+  for (; *p; ++p) {
+    const unsigned digit = *p >= '0' && *p <= '9' ? *p - '0' :
+                           *p >= 'a' && *p <= 'f' ? *p - 'a' + 10 :
+                           *p >= 'A' && *p <= 'F' ? *p - 'A' + 10 : 16;
+    if (digit >= base) return 0;
+    value = value * base + digit;
+    if (value >= 128) return 0;   // both request formats fit in seven bits
+  }
+  return value;
+}
+
 void readArgs()
 {
   gArgs.sleep = bootArg("piano-audio-sleep", 0);
@@ -115,11 +142,12 @@ void readArgs()
   l.liveCeilingDb = bootArg("piano-audio-ceiling", 0); // 1..40 dB below full scale, level 9 and up; 0: the level's own
   l.liveIdleMs = bootArg("piano-audio-idle", 0);
   l.micGain = bootArg("piano-audio-mic-gain", 0);
-  l.spk = bootArg("piano-audio-spk", 0);   // 0, or 1 + the round-2 variant bits (AudioSpkProt.h SPK_VAR_*)
-  if (!spk_request_valid(int(l.spk))) l.spk = 0;   // speaker protection (levels 8-10; machdep.piano_audio_spk at run time)
+  bool spkGiven = false, mipGiven = false;
+  l.spk = bootArg("piano-audio-spk", UINT32_MAX, &spkGiven);   // no argument: auto; 0 off, or 1 + the round-2 variant bits (AudioSpkProt.h SPK_VAR_*)
+  if (spkGiven && !spk_request_valid(int(l.spk))) l.spk = 0;   // speaker protection (levels 8-10; machdep.piano_audio_spk at run time)
   l.ageOld = bootArg("piano-audio-age", 1) == 0 ? 1 : 0;   // duplex-age1: 1 (default) the signed sound age, 0 the old test (A/B)
-  l.miplay = bootArg("piano-audio-miplay", 0);   // 0 off; 1/2 MIPLAY (Dolby) at perf 1/2, +4 pregain tracked, +16(r+1) rotation r
-  if (!spk_miplay_valid(int(l.miplay))) l.miplay = 0;   // inside the protection plan only (machdep.piano_audio_miplay at run time)
+  l.miplay = bootArg("piano-audio-miplay", UINT32_MAX, &mipGiven);   // no argument: auto; 0 off; 1/2 MIPLAY (Dolby) at perf 1/2, +4 pregain tracked, +16(r+1) rotation r
+  if (mipGiven && !spk_miplay_valid(int(l.miplay))) l.miplay = 0;   // inside the protection plan only (machdep.piano_audio_miplay at run time)
   l.duplexHold = bootArg("piano-audio-duplex-hold", 0);   // duplex-hold1 A/B: 0 off, 1 the two LPASS votes, 3 also the VA mclk
   if (!ar_hold_valid(int(l.duplexHold))) l.duplexHold = 0;   // level 10 (machdep.piano_audio_duplex_hold at run time)
   l.spkProbe = l.level >= 9 && piano_audio_spk_probe_enabled(PE_boot_args());

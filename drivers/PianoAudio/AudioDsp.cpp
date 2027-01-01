@@ -635,9 +635,9 @@ void liveRun(const PianoAudioLevelArgs *a)
     lc.mic_route = a->micRoute;
     lc.mic_diag = a->micRouteDiag;
     lc.mic_route_apply = pianoaudio::boardSetMicRoute;
-    lc.spk_prot = int(a->spk);   // 0, or the round-2 mask (AudioSpkProt.h SPK_VAR_*), checked by PianoAudio.cpp and AudioLive
+    lc.spk_prot = a->spk == UINT32_MAX ? -1 : int(a->spk);   // -1 auto, 0 passthrough, or the round-2 mask (AudioSpkProt.h SPK_VAR_*)
     lc.age_old = int(a->ageOld);   // duplex-age1 A/B control
-    lc.miplay = int(a->miplay);   // MIPLAY: 0, or AudioSpkProt.h's request (checked by PianoAudio.cpp and AudioLive)
+    lc.miplay = a->miplay == UINT32_MAX ? -1 : int(a->miplay);   // MIPLAY: -1 auto, 0 off, or AudioSpkProt.h's request
     lc.spk_probe = int(a->spkProbe);   // spk-probe1: 0 ignores machdep.piano_audio_spk_probe, 1 takes it
     lc.duplex_hold = int(a->duplexHold);   // duplex-hold1: 0, 1 or 3 (checked by PianoAudio.cpp and AudioLive)
     static AudioLiveSpk *spkState;   // kept for the boot, as gLive

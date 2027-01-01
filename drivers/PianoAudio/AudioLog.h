@@ -19,10 +19,10 @@ struct PianoAudioLevelArgs {
   uint32_t i2cSwap, i2cHalfUs, smmu;
   int micRoute, micRouteDiag;         // signed route and opt-in pre-mix diagnostic
   uint32_t liveGain, liveCeilingDb, liveIdleMs, micGain;   // levels 8-10 (0: the level's default)
-  uint32_t spk;                       // piano-audio-spk: speaker protection from the first start (odd: 1 + SPK_VAR_* bits, AudioSpkProt.h); 0 passthrough
+  uint32_t spk;                       // piano-audio-spk: UINT32_MAX auto (starts when the private files are staged and valid), 0 passthrough or odd 1 + SPK_VAR_* bits (AudioSpkProt.h)
   uint32_t ageOld;                    // piano-audio-age=0: duplex-age1's A/B control (the old unsigned sound-age test)
   uint32_t duplexHold;                // piano-audio-duplex-hold: duplex-hold1's mask (AudioLive.h audio_live_hold_select: 0 off, 1, 3)
-  uint32_t miplay;                    // piano-audio-miplay: MIPLAY inside the protection plan (AudioSpkProt.h spk_miplay_valid; 0 off)
+  uint32_t miplay;                    // piano-audio-miplay: UINT32_MAX auto inside the protection plan, 0 off or AudioSpkProt.h spk_miplay_valid's request
   uint32_t spkProbe;                  // piano-audio-spk-probe=1: machdep.piano_audio_spk_probe may start spk-probe1 (AudioLive.h audio_live_spk_probe)
   uint32_t tap;                       // piano-audio-tap: the microphone tap for "Mic (noise reduced)" at level 10 (AudioTap.h; default 1)
 };

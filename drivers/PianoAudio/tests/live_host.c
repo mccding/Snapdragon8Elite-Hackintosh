@@ -366,6 +366,19 @@ static void describe(const GprPacket *p, char *s, unsigned size)
 
 static uint64_t dsp_period_us(void) {return (uint64_t)(10000.0 / (1.0 + w.dsp_ppm * 1e-6) + 0.5);}
 
+static GprPacket dsp_reply(const GprPacket *p, uint32_t opcode)
+{
+    GprPacket r;
+    memset(&r, 0, sizeof r);
+    r.dst_domain = GPR_DOMAIN_APPS;
+    r.src_domain = GPR_DOMAIN_ADSP;
+    r.src_port = p->dst_port;
+    r.dst_port = p->src_port;
+    r.token = p->token;
+    r.opcode = opcode;
+    return r;
+}
+
 static void dsp_write(const GprPacket *p)
 {
     const uint8_t *d = p->payload;
@@ -385,8 +398,7 @@ static void dsp_write(const GprPacket *p)
     if (fixture_write) fixture_write();
     const int k = (int)w.writes;
     if (k >= w.drop_writes_from && k < w.drop_writes_until) {w.slot_busy[slot] = 0; return;}   // never played, never answered
-    GprPacket r = {.dst_domain = GPR_DOMAIN_APPS, .src_domain = GPR_DOMAIN_ADSP, .src_port = p->dst_port, .dst_port = p->src_port,
-                   .token = p->token, .opcode = AR_OP_WRITE_DONE};
+    GprPacket r = dsp_reply(p, AR_OP_WRITE_DONE);
     const uint32_t words[4] = {le32(d), le32(d + 4), le32(d + 8), k == w.write_error_at ? 5u : 0u};
     if (g_status_read_us && live.unmuted && w.out_running && w.play_until_us < w.now_us) ++w.queue_gaps;
     uint64_t at = w.play_until_us > w.now_us ? w.play_until_us : w.now_us;
@@ -440,8 +452,7 @@ static void dsp_read(const GprPacket *p)
         violate("a READ of another buffer");
         return;
     }
-    GprPacket r = {.dst_domain = GPR_DOMAIN_APPS, .src_domain = GPR_DOMAIN_ADSP, .src_port = p->dst_port, .dst_port = p->src_port,
-                   .token = p->token, .opcode = AR_OP_READ_DONE};
+    GprPacket r = dsp_reply(p, AR_OP_READ_DONE);
     const uint32_t short_bytes[] = {1920, 1916, 960, 0, 4, 576};
     const uint32_t bytes = g_mic_clock && w.reads == 1 ? 576 : w.capture_short ? short_bytes[w.reads % 6] : AUDIO_MIC_PERIOD_BYTES;
     const uint32_t words[14] = {0, le32(d), le32(d + 4), H_MIC, bytes,
@@ -606,8 +617,7 @@ static int dsp_send(void *ctx, const uint8_t *b, uint32_t n)
         if (!strcmp(line, "CLOSE 0x4008")) {if (w.va_on) violate("the mic graph closed under the DMIC path"); w.mic_prepared = 0;}
         if (!strcmp(line, "CLOSE 0x4003")) w.cap_prepared = 0;
     }
-    GprPacket r = {.dst_domain = GPR_DOMAIN_APPS, .src_domain = GPR_DOMAIN_ADSP, .src_port = p.dst_port, .dst_port = p.src_port,
-                   .token = p.token};
+    GprPacket r = dsp_reply(&p, 0);
     const uint64_t due = w.now_us + 1000;
     w.outstanding = 1;
     if (p.opcode == AR_OP_MEM_MAP && !status) {
@@ -1800,7 +1810,7 @@ static void spk_files(void)
     g_re25_bytes = 16;
     g_spk_files = 1;
 }
-static void spk_reset(void) {g_spk = g_spk_files = g_live_header_bad = 0; g_battery_uv = 4012000; g_fail = 0; g_drop = 0; g_kind = 0; g_miplay = g_mip_files = 0;}
+static void spk_reset(void) {g_spk = -1; g_spk_files = g_live_header_bad = 0; g_battery_uv = 4012000; g_fail = 0; g_drop = 0; g_kind = 0; g_miplay = -1; g_mip_files = 0;}
 
 static const char *kProtUp[] = {"PRM REQ 0x202 6144000", "MAP 0x19da00000", "OPEN 0xb0000002", "CFG 0x4023", "CFG 0x4023",
                                 "CFG 0x4046 0x10001fb0 oob", "CFG 0x4046 0x10001fa7", "OPEN 0x4001", "CFG 0x6001", "CFG 0x6002", "CFG 0x6004",
@@ -1964,8 +1974,21 @@ static void testMiplay(void)
     CHECK(logged("PianoMiplayV1: speaker start 1: MIPLAY ON (request 1: perf 1, pregain fixed 0 dB, rotation 1 (Android's)): Dolby DAP 0x411f "
                  "in MIPLAY 0xb000019f between the stream and MFC 0x4032; 15 parameters (7 of the DAP)"));
     CHECK(logged("PianoMiplayV1: up: the Dolby DAP runs in MIPLAY 0xb000019f") && logged("PianoSpeakerProtV1: up: SP_RX protects"));
-    // off by default with the file there: the protection plan exactly as before
-    spk_reset(); spk_files(); mip_files(); g_spk = 1;
+    // auto with the file there and no boot argument: MIPLAY runs from the first start
+    spk_reset(); spk_files(); mip_files();
+    run(&sc);
+    at = expect_mip_start(live_from());
+    CHECK(!w.violations && live.mip_ready && live.mip_starts == 1 && live.prot_starts == 1 && !live.mip_fallbacks && !live.prot_fallbacks);
+    CHECK(sh.spk_prot == 1 && sh.miplay == 1 && w.mip_rotation == 1 && !w.mip_preg && !w.preg_sets);
+    CHECK(logged("request 1 (perf 1, pregain fixed 0 dB, rotation 1 (Android's), auto: spk-dolby.bin is staged and valid;"));
+    CHECK(logged("PianoMiplayV1: speaker start 1: MIPLAY ON (request 1:"));
+    // An automatic MIPLAY start that fails must not be described as an explicit request.
+    spk_reset(); spk_files(); mip_files(); g_fail = "OPEN 0xb000019f";
+    run(&sc);
+    CHECK(!w.violations && live.mip_fallbacks == 1 && live.mip_failed && !live.prot_fallbacks);
+    CHECK(logged("MIPLAY off (auto: a MIPLAY fallback of this boot") && !logged("asked for"));
+    // explicit piano-audio-miplay=0 with the file there: the protection plan exactly as before
+    spk_reset(); spk_files(); mip_files(); g_miplay = 0;
     run(&sc);
     at = expect(live_from(), kProtUp, N(kProtUp));
     CHECK(!w.violations && live.mip_ready && !live.mip_starts && !w.mip_cfgs && logged("PianoMiplayV1: speaker start 1: MIPLAY off (request 0)"));
@@ -1975,15 +1998,32 @@ static void testMiplay(void)
     expect(live_from(), kProtUp, N(kProtUp));
     CHECK(!w.violations && !live.mip_ready && logged("PianoMiplayV1: OFF: not staged (test); the protection plan runs without MIPLAY"));
     CHECK(logged("PianoMiplayV1: speaker start 1: MIPLAY off (request 1 asked for: not staged (test))"));
-    // asked for without protection: passthrough, MIPLAY off
-    spk_reset(); spk_files(); mip_files(); g_miplay = 2;
+    // asked for without protection (explicit piano-audio-spk=0): passthrough, MIPLAY off
+    spk_reset(); spk_files(); mip_files(); g_spk = 0; g_miplay = 2;
     run(&sc);
     expect(live_from(), kSpkUp, N(kSpkUp));
     CHECK(!w.violations && !live.mip_starts && logged("MIPLAY off (request 2 asked for: MIPLAY runs only inside the protection plan"));
+    // auto with piano-audio-spk=0: the protection off means no auto MIPLAY either
+    spk_reset(); spk_files(); mip_files(); g_spk = 0;
+    run(&sc);
+    expect(live_from(), kSpkUp, N(kSpkUp));
+    CHECK(!w.violations && !live.mip_starts && !sh.miplay && !w.mip_cfgs && logged("request 0 (off; piano-audio-miplay, machdep.piano_audio_miplay"));
+    CHECK(!logged("asked for") && !logged(": OFF:"));
+    // A ready Dolby file alone cannot enable either graph, even with an invalid protection mask.
+    spk_reset(); mip_files();
+    run(&sc);
+    CHECK(!w.violations && !live.prot_ready && live.mip_ready && !sh.spk_prot && !sh.miplay && !w.mip_cfgs);
+    CHECK(!logged("asked for") && !logged(": OFF:"));
+    expect(live_from(), kSpkUp, N(kSpkUp));
+    spk_reset(); spk_files(); mip_files(); g_spk = 2;
+    run(&sc);
+    CHECK(!w.violations && live.prot_ready && live.mip_ready && !sh.spk_prot && !sh.miplay && !w.mip_cfgs);
+    expect(live_from(), kSpkUp, N(kSpkUp));
     // perf 2, rotation 3 (+16 x 4) on another clock variant (piano-audio-spk=5): the same order (the model has no endpoint clock)
     spk_reset(); spk_files(); mip_files(); g_spk = 5; g_miplay = 2 + 64;
     run(&sc);
     CHECK(!w.violations && live.mip_starts == 1 && w.mip_rotation == 3 && count_cmd("START 0xb000019f", live_from()) == 1);
+    CHECK(logged("on from the first start (piano-audio-spk=5)"));
     CHECK(logged("PianoSpeakerProtV1: variant 5") && logged("MIPLAY ON (request 66: perf 2, pregain fixed 0 dB, rotation 3)"));
     expect_mip_start(live_from());
     // a damaged file: refused at init, the protection plan without MIPLAY
@@ -2082,20 +2122,49 @@ static void testMiplayPregain(void)
 }
 
 // The run-time switch while the speaker is down: MIPLAY from the next start; after a fallback a new request clears it.
-static void mip_switch(uint32_t t)
+static void two_starts(uint32_t t)
 {
     if (t == 200 && !w.out_running) device(1, 0);
     w.amplitude = 16000;
     w.sound_on = (t >= 500 && t < 1500) || (t >= 7000 && t < 8000);
+}
+static void protection_off(uint32_t t)
+{
+    two_starts(t);
+    if (t == 6000 && !g_mark) {
+        g_mark = 1;
+        CHECK(live.spk_state == LiveDown && audio_live_spk_select(&sh, 0) == 0);
+        if (g_kind) CHECK(audio_live_miplay_select(&sh, 1) == 0);
+    }
+}
+static void mip_switch(uint32_t t)
+{
+    two_starts(t);
     if (t == 6000 && g_mark == 0) {g_mark = 1; CHECK(live.spk_state == LiveDown && audio_live_miplay_select(&sh, 1) == 0);}
 }
 static void testMiplaySwitch(void)
 {
-    spk_reset(); spk_files(); mip_files(); g_spk = 1; g_mark = 0;
+    spk_reset(); spk_files(); mip_files(); g_spk = 1; g_miplay = 0; g_mark = 0;
     const struct Scenario sc = {9, 0, 1, 0, 12000, AudioPortsUbuntu, 1, mip_switch};
     run(&sc);
     CHECK(!w.violations && g_mark == 1 && live.spk_starts == 2 && live.prot_starts == 2 && live.mip_starts == 1);
     CHECK(logged("speaker start 1: MIPLAY off (request 0)") && logged("speaker start 2: MIPLAY ON (request 1"));
+    // auto from the first start: both starts carry MIPLAY without a request
+    spk_reset(); spk_files(); mip_files();
+    const struct Scenario automatic = {9, 0, 1, 0, 12000, AudioPortsUbuntu, 1, two_starts};
+    run(&automatic);
+    CHECK(!w.violations && !sh.miplay_gen && !sh.spk_prot_gen && live.spk_starts == 2 && live.prot_starts == 2 && live.mip_starts == 2);
+    CHECK(logged("speaker start 1: MIPLAY ON (request 1") && logged("speaker start 2: MIPLAY ON (request 1"));
+    // Turning protection off keeps MIPLAY inactive. Only an explicit override should say "asked for".
+    const struct Scenario disabled = {9, 0, 1, 0, 12000, AudioPortsUbuntu, 1, protection_off};
+    for (int override_mip = 0; override_mip <= 1; ++override_mip) {
+        spk_reset(); spk_files(); mip_files(); g_mark = 0; g_kind = override_mip;
+        run(&disabled);
+        CHECK(!w.violations && g_mark && live.spk_starts == 2 && live.prot_starts == 1 && live.mip_starts == 1);
+        CHECK(count_cmd("START 0xb000019f", live_from()) == 1 && count_cmd("START 0x4005", live_from()) == 1);
+        CHECK(logged("speaker start 2: MIPLAY off (request 1 asked for:") == override_mip);
+        CHECK(logged("speaker start 2: MIPLAY off (auto: MIPLAY runs only inside the protection plan") == !override_mip);
+    }
     // a MIPLAY fallback at the first start, then a new request: the second start has MIPLAY again
     spk_reset(); spk_files(); mip_files(); g_spk = 1; g_miplay = 1; g_mark = 0; g_fail = "OPEN 0xb000019f";
     run(&sc);
@@ -2148,10 +2217,19 @@ static void testProtFiles(void)
     spk_reset(); spk_files(); g_spk = 1; g_spk_file[16 + 12 + 4 + 12] = 2;   // the V/I source's lane is not lane 0
     run(&sc);
     CHECK(!w.violations && !live.prot_ready && logged("format or lane that is not the driver's"));
-    spk_reset(); spk_files();   // the files there, the boot argument off: ready, not used
+    spk_reset(); spk_files();   // the files there, no boot argument: auto, used from the first start
+    run(&sc);
+    CHECK(!w.violations && live.prot_ready && live.prot_starts == 1 && logged("on from the first start (auto: the private files are staged and valid)"));
+    CHECK(count_cmd("OPEN 0x4005", live_from()) == 0 && count_cmd("START 0xb0000002", live_from()) == 1);
+    CHECK(!live.mip_ready && !sh.miplay && !w.mip_cfgs && !logged(": OFF:") && !logged("asked for"));
+    spk_reset(); spk_files(); g_spk = 0;   // explicit piano-audio-spk=0: ready, not used
     run(&sc);
     CHECK(!w.violations && live.prot_ready && !live.prot_starts && logged("off (piano-audio-spk=0") && count_cmd("OPEN 0x4005", live_from()) == 1);
     CHECK(!logged("PianoSpeakerProtV1: asked for"));
+    spk_reset();   // auto with no files: silent passthrough, no OFF line
+    run(&sc);
+    CHECK(!w.violations && !live.prot_ready && !live.prot_starts && count_cmd("OPEN 0x4005", live_from()) == 1);
+    CHECK(!sh.spk_prot && !sh.miplay && !logged(": OFF:") && !logged("asked for"));
     CHECK(audio_live_spk_select(&sh, 2) == -1 && audio_live_spk_select(&sh, -1) == -1);
     spk_reset();
 }
@@ -2160,22 +2238,20 @@ static void testProtFiles(void)
 // clears it.
 static void spk_switch(uint32_t t)
 {
-    if (t == 200 && !w.out_running) device(1, 0);
-    w.amplitude = 16000;
-    w.sound_on = (t >= 500 && t < 1500) || (t >= 7000 && t < 8000);
-    if (t == 100 && g_mark == 0) {g_mark = 1; CHECK(audio_live_spk_select(&sh, 1) == 0);}
+    two_starts(t);
+    if (t == 100 && g_mark == 0) {g_mark = 1; CHECK(!sh.spk_prot && audio_live_spk_select(&sh, 1) == 0);}
     if (t == 6000 && g_mark == 1) {g_mark = 2; CHECK(live.spk_state == LiveDown && audio_live_spk_select(&sh, g_kind) == 0);}
 }
 static void testProtSwitch(void)
 {
-    spk_reset(); spk_files(); g_mark = 0; g_kind = 0;
+    spk_reset(); spk_files(); g_spk = 0; g_mark = 0; g_kind = 0;
     const struct Scenario sc = {9, 0, 1, 0, 12000, AudioPortsUbuntu, 1, spk_switch};
     run(&sc);
     CHECK(!w.violations && g_mark == 2 && live.spk_starts == 2 && live.prot_starts == 1);
     CHECK(count_cmd("START 0xb0000002", live_from()) == 1 && count_cmd("START 0x4005", live_from()) == 1);
     CHECK(find_cmd("START 0xb0000002", live_from()) < find_cmd("START 0x4005", live_from()));
     // a fallback at the first start (the speaker graph refused), then a new request: the second start is protected again
-    spk_reset(); spk_files(); g_mark = 0; g_kind = 1; g_fail = "OPEN 0xb0000002";
+    spk_reset(); spk_files(); g_spk = 0; g_mark = 0; g_kind = 1; g_fail = "OPEN 0xb0000002";
     run(&sc);
     CHECK(!w.violations && g_mark == 2 && live.prot_fallbacks == 1 && live.prot_starts == 2 && !live.prot_failed);
     CHECK(count_cmd("START 0xb0000002", live_from()) == 1 && count_cmd("START 0x4005", live_from()) == 1 && logged("a new request: the fallback"));
@@ -2565,13 +2641,19 @@ static void testProbeMalformedLiveData(void)
 
 static void testSpkLiveBounds(void)
 {
-    AudioLiveSpkStatus status = {.live_reads = 1, .live_at = UINT32_MAX - 10, .enabled = 1};
+    AudioLiveSpkStatus status;
+    memset(&status, 0, sizeof status);
+    status.live_reads = 1;
+    status.live_at = UINT32_MAX - 10;
+    status.enabled = 1;
     for (unsigned c = 0; c < 4; ++c) status.re25[c] = 10000;
     status.live_data = (SpkLive){
         .re = {7000, 15000, 10000, UINT32_MAX},
         .temp = {4096, (uint32_t)-4096, 0, (uint32_t)INT32_MIN},
+        .w2 = {0},
         .f0 = {200 * 256, 2000 * 256, 2000 * 256 + 1, 0},
         .q = {3, 4, 5, UINT32_MAX},
+        .w5 = {0},
     };
     char line[640];
     audio_live_spk_live_text(&status, 5, line, sizeof line);

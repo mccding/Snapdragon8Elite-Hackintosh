@@ -753,8 +753,13 @@ static void mip_report(AudioLive *l, const char *off)
     } else if (!request) {
         LOG(l, MIP ": speaker start %u: MIPLAY off (request 0)", l->spk_starts);
     } else {
-        LOG(l, MIP ": speaker start %u: MIPLAY off (request %d asked for: %s)", l->spk_starts, request,
-            off ? off : "MIPLAY runs only inside the protection plan, which is not this start's");
+        const char *why = off ? off : "MIPLAY runs only inside the protection plan, which is not this start's";
+        /* A sysctl write makes even the same value an explicit request. The protection plan
+         * can be off, so mip_choose may not have consumed the new generation yet. */
+        if (l->cfg.miplay < 0 && __atomic_load_n(&l->sh->miplay_gen, __ATOMIC_ACQUIRE) == l->mip_boot_gen)
+            LOG(l, MIP ": speaker start %u: MIPLAY off (auto: %s)", l->spk_starts, why);
+        else
+            LOG(l, MIP ": speaker start %u: MIPLAY off (request %d asked for: %s)", l->spk_starts, request, why);
     }
 }
 
@@ -1886,7 +1891,7 @@ int audio_live_init(AudioLive *l, const AudioLiveConfig *c, const AudioSession *
         __atomic_fetch_or(&sh->mic_control, MicGraphReleased | setting | (setting << MicAppliedShift) |
                           (1ull << MicGenerationShift), __ATOMIC_RELEASE);
     }
-    /* speaker protection: the private files checked once; asked for by the boot argument (the sysctl may ask later) */
+    /* Resolve boot defaults once, after checking the private files. Later requests come from the sysctls. */
     const char *why = l->ops.spk_why;
     l->spk = c->spk_state;
     if (!l->spk) {
@@ -1900,8 +1905,13 @@ int audio_live_init(AudioLive *l, const AudioLiveConfig *c, const AudioSession *
         why = "no private files (PianoAudio/spk-prot.bin and spk-re25.bin)";
     }
     l->prot_why = l->prot_ready ? 0 : why;
-    store(&sh->spk_prot, spk_request_valid(c->spk_prot) ? c->spk_prot : 0);
-    /* MIPLAY: its private file checked once; asked for by the boot argument (the sysctl may ask later) */
+    /* no boot argument (or the configuration's -1) is auto: when the private files are staged and valid, the protection pair runs
+     * from the first start. piano-audio-spk=0 is an explicit off and must not be turned back on by auto (machdep.piano_audio_spk=0
+     * later turns it off for this boot). Without files no argument stays silent passthrough. */
+    const int spk_auto = c->spk_prot < 0 && l->prot_ready;
+    const int spk_request = spk_auto ? 1 : (c->spk_prot >= 0 && spk_request_valid(c->spk_prot) ? c->spk_prot : 0);
+    store(&sh->spk_prot, spk_request);
+    /* MIPLAY has its own private file and runs only inside the protection plan. */
     l->mip_why = l->ops.spk_dolby_why;
     if (!l->spk) {
         l->mip_why = "no memory for its state";
@@ -1911,27 +1921,40 @@ int audio_live_init(AudioLive *l, const AudioLiveConfig *c, const AudioSession *
     } else if (!l->mip_why) {
         l->mip_why = "no private file (PianoAudio/spk-dolby.bin)";
     }
-    store(&sh->miplay, spk_miplay_valid(c->miplay) ? c->miplay : 0);
-    l->mip_gen = __atomic_load_n(&sh->miplay_gen, __ATOMIC_ACQUIRE);
+    /* MIPLAY follows the same default: with spk-dolby.bin staged and parsed, the stock Dolby/MiSound subgraph runs inside the
+     * protection plan from the first start (request 1: perf 1, pregain fixed 0 dB, Android's rotation 1) when no boot argument was
+     * given. piano-audio-miplay=0 is explicit off; auto needs protection requested, since MIPLAY is inert outside that plan. */
+    const int mip_auto = c->miplay < 0 && l->mip_ready && l->prot_ready && spk_request != 0;
+    const int mip_request = mip_auto ? 1 : (c->miplay >= 0 && spk_miplay_valid(c->miplay) ? c->miplay : 0);
+    store(&sh->miplay, mip_request);
+    l->mip_boot_gen = l->mip_gen = __atomic_load_n(&sh->miplay_gen, __ATOMIC_ACQUIRE);
     __atomic_store_n(&sh->age_signed, c->age_old ? 0 : 1, __ATOMIC_RELEASE);   /* duplex-age1: signed unless piano-audio-age=0 */
     l->prot_gen = __atomic_load_n(&sh->spk_prot_gen, __ATOMIC_ACQUIRE);
     store(&sh->duplex_hold, ar_hold_valid(c->duplex_hold) ? c->duplex_hold : 0);
     l->hold_gen = __atomic_load_n(&sh->duplex_hold_gen, __ATOMIC_ACQUIRE);
     LOG(l, HOLD ": request %d from the boot argument (0 off, 1 the two LPASS votes, 3 also the VA mclk; machdep.piano_audio_duplex_hold "
         "changes it, taken when both paths are down)%s", load(&sh->duplex_hold), l->cfg.mic ? "" : "; no Mic path at this level: inert");
-    if (l->prot_ready)
-        LOG(l, PROT ": ready: %u ACDB parameters (%u bytes) of the V/I and speaker graphs, Re25 for four channels; %s", l->spk->prot.count,
-            l->spk->prot.bytes, c->spk_prot ? "on from the first start (piano-audio-spk=1)" : "off (piano-audio-spk=0; machdep.piano_audio_spk=1 turns it on)");
-    else if (c->spk_prot)
+    if (l->prot_ready) {
+        char mode[80];
+        LiveText text = {mode, 0, sizeof mode};
+        if (spk_auto) lt_s(&text, "on from the first start (auto: the private files are staged and valid)");
+        else if (spk_request) {
+            lt_s(&text, "on from the first start (piano-audio-spk=");
+            lt_u(&text, (uint32_t)spk_request);
+            lt_s(&text, ")");
+        } else lt_s(&text, "off (piano-audio-spk=0; machdep.piano_audio_spk=1 turns it on)");
+        LOG(l, PROT ": ready: %u ACDB parameters (%u bytes) of the V/I and speaker graphs, Re25 for four channels; %s",
+            l->spk->prot.count, l->spk->prot.bytes, mode);
+    } else if (spk_request)
         LOG(l, PROT ": OFF: %s; the speaker plays through the passthrough graph", why);
     {
         char words[96];
-        const int request = load(&sh->miplay);
         if (l->mip_ready)
-            LOG(l, MIP ": ready: %u parameters (%u bytes) of MIPLAY %#x, %u of them the Dolby DAP's; request %d (%s; piano-audio-miplay, "
+            LOG(l, MIP ": ready: %u parameters (%u bytes) of MIPLAY %#x, %u of them the Dolby DAP's; request %d (%s%s; piano-audio-miplay, "
                 "machdep.piano_audio_miplay changes it, taken at the next start of the protection plan)", l->spk->mip.count, l->spk->mip.bytes,
-                SPK_SG_MIP, l->spk->mip.dap, request, spk_miplay_text((uint32_t)request, words, sizeof words));
-        else if (request)
+                SPK_SG_MIP, l->spk->mip.dap, mip_request, spk_miplay_text((uint32_t)mip_request, words, sizeof words),
+                mip_auto ? ", auto: spk-dolby.bin is staged and valid" : "");
+        else if (mip_request)
             LOG(l, MIP ": OFF: %s; the protection plan runs without MIPLAY", l->mip_why);
     }
     return 0;
