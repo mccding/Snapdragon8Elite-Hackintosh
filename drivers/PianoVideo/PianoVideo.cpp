@@ -1972,7 +1972,7 @@ extern "C" int piano_video_native_enc_prepare(uint32_t sid, const session::EncPa
 {
   if (!piano_video_native_ready() || !params) return -22;
   session::EncGeometry geom;
-  if (!geom.configure(params->hevc, params->width, params->height, params->bitDepth, params->stage1)) return -22;
+  if (!params->configureGeometry(geom)) return -22;
   IOLockLock(gNativeLock);
   const bool ours = gNativeState.owns(sid) && findSlotLocked(sid) == nullptr;
   IOLockUnlock(gNativeLock);
@@ -2256,13 +2256,17 @@ IOReturn PianoVideo::setPowerState(unsigned long state, IOService *)
   if (state == pianopower::kOff) {
     gSystemSleeping = true;
     int rc = kOk;
-    if (gBringup.firstHfi && !gBringup.residentCollapsed && !gBringup.quarantineReason && gBringup.activeSessions == 0) {
-      irisIrqDisable(gBringup);
-      rc = gBringup.suspendResident(freeZeroCopyPin);
-      if (rc != kOk && !gBringup.residentCollapsed && gBringup.domainPowerReady()) irisIrqEnable();
+    if (gBringup.firstHfi && !gBringup.residentCollapsed && !gBringup.quarantineReason) {
+      if (gBringup.activeSessions == 0) {
+        irisIrqDisable(gBringup);
+        rc = gBringup.suspendResident(freeZeroCopyPin);
+        if (rc != kOk && !gBringup.residentCollapsed && gBringup.domainPowerReady()) irisIrqEnable();
+      } else {
+        (void)pianopower::cancelSystemSleep("PianoVideo", "active video sessions");
+      }
     }
-    note("sleep: kOff resident=%u collapsed=%u zc-active=%u rc=%d", unsigned(gBringup.firstHfi),
-         unsigned(gBringup.residentCollapsed), gBringup.extSlots.activeCount(), rc);
+    note("sleep: kOff resident=%u collapsed=%u active=%u zc-active=%u rc=%d", unsigned(gBringup.firstHfi),
+         unsigned(gBringup.residentCollapsed), gBringup.activeSessions, gBringup.extSlots.activeCount(), rc);
   } else {
     gSystemSleeping = false;
     int rc = kOk;

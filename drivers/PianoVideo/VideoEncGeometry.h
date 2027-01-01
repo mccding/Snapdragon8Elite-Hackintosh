@@ -201,5 +201,44 @@ inline bool populateEncLayout(Layout &layout, const EncGeometry &g)
          span != 0 && span <= kAvcArenaBytes;
 }
 
+// Validate a pre-populated encoder Layout against EncGeometry without allocating a Layout on the kernel stack.
+inline bool validateEncLayout(const Layout &layout, const EncGeometry &g)
+{
+  if (!g.width || !g.height) return false;
+  const unsigned expectedUsed = 6u + g.inputSlots + EncGeometry::kOutputSlots;
+  if (layout.used != expectedUsed) return false;
+  struct Spec { uint32_t type; uint32_t index; uint32_t cap; uint32_t port; };
+  const Spec fixed[6] = {
+    {Arp, 0, g.arp, 0},
+    {Bin, 0, g.bin, 1},
+    {Comv, 0, g.comv, 1},
+    {NonComv, 0, g.nonComv, 1},
+    {Line, 0, g.line, 1},
+    {Dpb, 0, g.dpb, 1},
+  };
+  uint64_t bytes = 0;
+  auto checkSlot = [&](unsigned slot, uint32_t type, uint32_t index, uint32_t minCap, uint32_t port) -> bool {
+    if (!minCap) return false;
+    const uint64_t off = (bytes + 16383ull) & ~16383ull;
+    const uint64_t end = off + ((uint64_t(minCap) + 16383ull) & ~16383ull) + 16384ull;
+    if (end > layout.arenaLimit()) return false;
+    const Buffer &got = layout.buf[slot];
+    if (got.type != type || got.index != index || got.port != port ||
+        got.off != uint32_t(off) || got.capacity < minCap)
+      return false;
+    bytes = end;
+    return true;
+  };
+  unsigned slot = 0;
+  for (unsigned i = 0; i < 6u; ++i)
+    if (!checkSlot(slot++, fixed[i].type, fixed[i].index, fixed[i].cap, fixed[i].port)) return false;
+  for (unsigned i = 0; i < g.inputSlots; ++i)
+    if (!checkSlot(slot++, Raw, i, g.raw, 2)) return false;
+  for (unsigned i = 0; i < EncGeometry::kOutputSlots; ++i)
+    if (!checkSlot(slot++, Bitstream, i, g.bitstream, 1)) return false;
+  const uint32_t span = layout.arenaBytes();
+  return bytes != 0 && span != 0 && span <= kAvcArenaBytes && bytes <= span;
+}
+
 } // namespace session
 } // namespace pianovideo
