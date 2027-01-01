@@ -2186,6 +2186,37 @@ static void testPace()
     CHECK(!q.quiet && !q.step(20399) && q.step(20400));
     CHECK(std::string(readOnName(ReadOn::blind)) == "without either" && std::string(readOnName(ReadOn::edge)) == "on an edge");
   }
+  // At rest with the interrupt: a quiet controller's frame is read at once. One that never idles and replaces its frame every cycle,
+  // read or not (the CSOT panel after a touch: 144 a second, 2.45 ms a read), is read once per idle period; a fresh edge keeps the
+  // read inside one cycle, an old one does not.
+  {
+    const TouchPace p = touchPace(50, 0);
+    Quiet idling;
+    CHECK(idling.step(kQuietMs) && p.streamSleepMs(idling, 1000, 999) == 0);
+    constexpr uint64_t kCycleUs = 6944, kStreamReadUs = 2450, kSeconds = 60;
+    auto stream = [&](bool fresh, unsigned &reads, unsigned &torn) {
+      Quiet q;
+      reads = torn = 0;
+      for (uint64_t t = kCycleUs, last = 0; t < kSeconds * 1000000; t += kStreamReadUs) {
+        t += p.streamSleepMs(q, t / 1000, last / 1000) * 1000ull;
+        if (fresh) t = (t / kCycleUs + 1) * kCycleUs;
+        q.edge(t / 1000);
+        CHECK(!q.step(t / 1000));
+        last = t;
+        ++reads;
+        torn += t / kCycleUs != (t + kStreamReadUs) / kCycleUs;
+      }
+    };
+    unsigned reads, torn, oldReads, oldTorn;
+    stream(true, reads, torn);
+    stream(false, oldReads, oldTorn);
+    std::printf("feed: 144 frames a second at rest: %u reads a second on a fresh edge, %u torn; on an old one %u torn of %u\n",
+                unsigned(reads / kSeconds), torn, oldTorn, oldReads);
+    CHECK(reads <= 20 * kSeconds && reads >= 15 * kSeconds && torn == 0 && oldTorn > oldReads / 5);
+    // One that waits for the read raises no other edge: read on the level after the sleep and one wait, before it starves.
+    CHECK(readOn(p, ReadCue{false, true, true, false, true, false, 2 * kIdleReadMs}) == ReadOn::level);
+    CHECK(2 * kIdleReadMaxMs * 1000ull < FeedModel{}.unreadLimitUs);
+  }
   // 1. The 2026-11-11 runs, reproduced by the attend images' rules on the model without idling: the display off for 70 s at boot
   //    starves the controller (attend1); no edges at all while a finger is down makes the 12 ms reads collide with the scan
   //    (attend2: 0xfd at once, three downloads, given up). The default rules keep it out of both.

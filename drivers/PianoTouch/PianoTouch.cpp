@@ -2485,6 +2485,12 @@ void PianoTouch::serve()
       const bool systemOff = __atomic_load_n(&fSystemOff, __ATOMIC_ACQUIRE);
       const bool irqWait = !systemOff && fEdgeSeen && fIrqLive && fPin.live() && !fPollNextEdge;
       if (irqWait) {
+        if (const uint32_t ms = pace.streamSleepMs(fQuiet, nowMs(), fLastReadMs)) {
+          wakes.count(pianoirq::Woke::timeout);
+          ++fIdleSleeps;
+          if (fWake.wait(fWake.now(), ms)) continue;   // a power change
+          fPin.clear();
+        }
         if (fPin.latched()) { fEdgeByIrq = fPin.live(); continue; }
         const uint32_t seen = fPin.gen();
         fPin.arm();   // the handler masks it again when the edge comes

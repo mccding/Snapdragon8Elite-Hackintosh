@@ -19,10 +19,11 @@
 //   - busy (a contact, a gesture, watchdog frames, the decoder learning until the controller is quiet) and for kHoldMs after: the
 //     latch looked at every piano-touch-poll ms, every announced frame read at once;
 //   - at rest (paced, piano-touch-idle): the latch looked at once per idle period (or the TLMM interrupt waited for with
-//     piano-touch-irq=1): an announced frame waits at most that long; idling, the controller is not read at all;
+//     piano-touch-irq=1): an announced frame waits at most that long; idling, the controller is not read at all. One that never
+//     idles again after a touch (the CSOT panel: 144 frames a second) is read once per idle period, on a fresh edge (streamSleepMs);
 //   - the display off (TouchPower.h): the latch looked at once per kMutedReadMs;
-//   - a latched edge is never dropped (it is the frame that waits); the latch is cleared when taken, and once after each download
-//     (the edges before it were the old firmware's);
+//   - a latched edge is never dropped (it is the frame that waits), but for streamSleepMs' (one that still waits is read on the
+//     level); the latch is cleared when taken, and once after each download (the edges before it were the old firmware's);
 //   - the controller quiet (Quiet: no edge for kQuietMs): a reference still being learned is formed from its frames so far
 //     (TouchMatrix.h matrixSettle);
 //   - a contact or a gesture without a decoded frame for kStallMs: silence counts as the lift; unusable frames cancel it.
@@ -74,7 +75,8 @@ struct Quiet {
   }
 };
 constexpr uint32_t kNoEdgeBusyMs = 50, kNoEdgeMinMs = 25, kNoEdgeRestMs = 50, kNoEdgeOldMs = 200, kMutedReadMs = 200;
-// An announced frame waits at most this long for its read (the idle period is at most kIdleReadMaxMs, the display off kMutedReadMs).
+// An announced frame waits at most this long for its read (the idle period is at most kIdleReadMaxMs, the display off kMutedReadMs);
+// twice the idle period after streamSleepMs.
 constexpr uint32_t kMaxWaitMs = kIdleReadMaxMs > kMutedReadMs ? kIdleReadMaxMs : kMutedReadMs;
 constexpr uint32_t kFrameCycleUs = 12600;   // a read (5.1 ms at 9.6 MHz) and the next frame's scan (~7.5 ms), measured: ~79 a second
 
@@ -96,6 +98,10 @@ struct TouchPace {
     const uint64_t due = lastReadMs + idleMs;
     return nowMs < due ? uint32_t(due - nowMs) : 0;
   }
+  // At rest with the interrupt: how long to leave a controller alone that keeps announcing frames, before the latch is emptied and
+  // the next edge waited for. It rewrites the event buffer without waiting for the read: a frame read on an old edge can be torn.
+  // 0: quiet, its next frame is read at once.
+  uint32_t streamSleepMs(const Quiet &q, uint64_t nowMs, uint64_t lastReadMs) const { return q.quiet ? 0 : sleepMs(nowMs, lastReadMs); }
   // The old rules (blindMs): how long after the last read a frame was read without an edge.
   uint32_t noEdgeMs(bool rest) const { return !idleMs ? kNoEdgeOldMs : rest ? idleMs + kNoEdgeRestMs : blindMs; }
 };
