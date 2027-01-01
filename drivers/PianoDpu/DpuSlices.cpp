@@ -1434,13 +1434,9 @@ void coldInit()
     else r.va = uintptr_t(r.map->getVirtualAddress());
   }
   if (!why) {
-    // DpuPanelTables.h carries BOE 35-02-0b (NT36532) init & PPS tables only (kPanelIdGpio high = BOE, low = CSOT 42-02-0a).
     const uint32_t panelId = gColdIo.rd(cold::pinIo(kPanelIdGpio));
-    if (panelId == 0xffffffffu || (panelId & 1u) == 0u) {
-      note("cold: panel ID gpio%u reads %#x (non-BOE / CSOT 42-02-0a): refusing DpuCold and keeping warm path",
-           kPanelIdGpio, panelId);
-      why = "unsupported non-BOE panel";
-    }
+    if (panelId == 0xffffffffu) why = "panel ID GPIO is unreadable";
+    else note("cold: panel ID gpio%u reads %#x: %s", kPanelIdGpio, panelId, (panelId & 1u) ? "BOE 35-02-0b" : "CSOT 42-02-0a");
   }
   gColdSnap = why ? nullptr : static_cast<cold::Snapshot *>(IOMallocZero(sizeof(cold::Snapshot)));
   if (!why && !gColdSnap) why = "snapshot alloc failed";

@@ -287,6 +287,7 @@ struct Snapshot {
   bool valid = false;
   unsigned depth = 0;
   unsigned rateHz = 120;
+  bool boe = false;                             // kPanelIdGpio: high = BOE 35-02-0b, low = CSOT 42-02-0a
   uint32_t pinCfg[3] = {};
   uint32_t dsi[2][kDsiWordCount] = {};
   uint32_t dsiCheck[2][kDsiCheckCount] = {};    // kDsiCheckWords as read (depth 2 and 3)
@@ -331,8 +332,8 @@ bool capture(Io &io, unsigned depth, Snapshot &s, const char **why)
   s = Snapshot();
   s.depth = depth;
   const uint32_t panelId = io.rd(pinIo(kPanelIdGpio));
-  if (panelId == 0xffffffffu || (panelId & 1u) == 0u)
-    return *why = "panel ID GPIO 100 is not BOE 35-02-0b", false;
+  if (panelId == 0xffffffffu) return *why = "panel ID GPIO 100 is unreadable", false;
+  s.boe = panelId & 1u;
   for (unsigned i = 0; i < 3; ++i) {
     s.pinCfg[i] = io.rd(pinCfg(kPins[i]));
     if ((s.pinCfg[i] & (kPinFunc | kPinOe)) != kPinOe) return *why = "a panel pin (reset, VSP or VSN) is not a GPIO output", false;
@@ -542,7 +543,7 @@ struct Run {
     return r.ok;
   }
 
-  // Xiaomi Pad 8 Pro (BOE NT36532) power_on, 4-step piano_reset, nt36532-on-command.tbl, 0x11, 0x29, 128B DSC PPS, video mode.
+  // Xiaomi Pad 8 Pro (NT36532, BOE or CSOT) power_on, 4-step piano_reset, nt36532-on-command.tbl, 0x11, 0x29, 128B DSC PPS, video mode.
   bool panelOn()
   {
     at("panel power on");
@@ -564,17 +565,18 @@ struct Run {
     if (!r.ok) return false;
     commandMode();
     at("on-commands");
+    const paneltables::OnCommands on = paneltables::onCommands(s.boe);
     unsigned atByte = 0;
     uint8_t payload[panel::kMaxPacketWords * 4];
-    while (atByte < paneltables::kOnCommandReplayBytes) {
-      const unsigned len = paneltables::kOnCommand[atByte++];
+    while (atByte < on.size) {
+      const unsigned len = on.bytes[atByte++];
       if (!len) {
-        ms(unsigned(paneltables::kOnCommand[atByte]) << 8 | paneltables::kOnCommand[atByte + 1]);
+        ms(unsigned(on.bytes[atByte]) << 8 | on.bytes[atByte + 1]);
         atByte += 2;
         continue;
       }
       if (len > sizeof payload) return fail("an on-command exceeds the packet buffer");
-      for (unsigned i = 0; i < len; ++i) payload[i] = paneltables::kOnCommand[atByte + i];
+      for (unsigned i = 0; i < len; ++i) payload[i] = on.bytes[atByte + i];
       if (s.rateHz && len == 2 && (payload[0] == 0xb2 || payload[0] == 0xb3))
         for (const Mode &m : kModes)
           if (m.hz == s.rateHz) payload[1] = payload[0] == 0xb2 ? m.b2 : m.b3;
