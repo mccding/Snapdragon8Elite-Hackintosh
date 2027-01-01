@@ -1810,9 +1810,9 @@
     },
     {
       "path": "tooling/k27/build-native-piano-bluetooth.sh",
-      "old_sha256": "caa3b8ffeb1773378b82ec43ffbe7c7852c6d96c2c7ba42a54244aa88da18fe4",
-      "new_sha256": "0230c54a66da6453cb8be5646a98199b3a2e66bb11c22b461c670a749fc50cde",
-      "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
+      "old_sha256": "0230c54a66da6453cb8be5646a98199b3a2e66bb11c22b461c670a749fc50cde",
+      "new_sha256": "adfb8468b3a47be9c6137559c7358b6013f06931fc8f5ea9a54decb0e9837621",
+      "source": "fix/piano-sco-hci",
       "class": "A",
       "status": "committed"
     },
@@ -3661,6 +3661,54 @@
       "old_sha256": "cce9d0c4c9665faab7b5ceeca7f37ec25937ee2bb5cb3696305d46489cf91fa4",
       "new_sha256": "cce9d0c4c9665faab7b5ceeca7f37ec25937ee2bb5cb3696305d46489cf91fa4",
       "source": "chore/compliance-notice-attribution",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoBluetooth/BtBringup.h",
+      "old_sha256": "1310ea70c291914b1e33c8309de165ed0100207192a9c48556945a711c69761c",
+      "new_sha256": "1d354a0402b5333dbfc95bc593b0b2a7b517e09d29658e2210805f849d00487c",
+      "source": "fix/piano-sco-hci",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoBluetooth/PianoBluetooth.cpp",
+      "old_sha256": "ff31c6aac1329b12341cb8b61c14cc2a9b30199c9c2e07f3000e80a69a916f7e",
+      "new_sha256": "26e1027c9d0fec374842101305a9069ae8cbd8b1586df3e0ebbd0293e5a755d1",
+      "source": "fix/piano-sco-hci",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoBluetooth/PianoBtHciShim.h",
+      "old_sha256": "6f6227ee6dcc87b5dab5e17987cad64d041c77fd9a71c6f9ba6a0cea7436d04e",
+      "new_sha256": "b51545249042ea1a61f5fc9df0fa3e3e62e817ba5fb94978e67d59687e6e03b5",
+      "source": "fix/piano-sco-hci",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoBluetooth/PianoBtUartIrq.h",
+      "old_sha256": "e9fb52822234676feb5ec6d0c3d875437eba0af08104e7e4e2ef1c75778068ea",
+      "new_sha256": "b8c26d4b7b82c90e316ee1a83827ad216e1cf57bc4111012e6e964618446b6f9",
+      "source": "fix/piano-sco-hci",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoBluetooth/tests/bt_bringup_host.cpp",
+      "old_sha256": "2b748d570ac84d2a5f8051e3436b04ffca713e0b38950b23f7a7806e707be47d",
+      "new_sha256": "381d66abf934b3a0b85000a2d48c8997e626fd865d585b003351c3b7f5b8c737",
+      "source": "fix/piano-sco-hci",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoBluetooth/tests/hci_shim.cpp",
+      "old_sha256": "631d753a657ff2512e9c1a527b66b5f1cf329ed1523c8c5f63d1cfb91b3c56f6",
+      "new_sha256": "ea004ac8aeb15ea79863c5ea3a471508ba1927fbf36fe4931162c17b8d960f69",
+      "source": "fix/piano-sco-hci",
       "class": "A",
       "status": "committed"
     }

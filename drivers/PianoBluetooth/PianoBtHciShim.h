@@ -91,6 +91,8 @@ struct PianoBtHciShim {
     uint8_t leMeta[16] = {};
     size_t pos = 0;
     size_t total = 0;
+    uint8_t translatedOcf = 0;
+    uint64_t translationDeadline = 0;
     bool patchCmdMask = false;
     bool watchBufSize = false;
     bool watchLeFeat = false;
@@ -198,6 +200,11 @@ struct PianoBtHciShim {
   // while keeping rxFramer synchronized with the controller's continuous UART byte stream.
   void resetSession()
   {
+    clearTranslation();
+    invalidateVoice(0);
+    staleVoice = false;
+    sco.clearActive();
+    sco.pending = {};
     txHave = 0;
     txNeed = 0;
     txDiscard = 0;
@@ -214,6 +221,9 @@ struct PianoBtHciShim {
     hasLeFeatures = false;
     for (size_t i = 0; i < sizeof(leFeatures); ++i) leFeatures[i] = 0;
     scoMtu = 0;
+    clearTranslation();
+    invalidateVoice(0);
+    sco.resetLink();
     advSetRandomMask = 0;
     leHandleCount = 0;
     resetRandInjectState();
@@ -268,7 +278,7 @@ struct PianoBtHciShim {
 
   bool isLeHandle(uint16_t handle) const { return findLeHandle(handle) >= 0; }
 
-  bool txPending() const { return txReady || txHave != 0 || txDiscard != 0; }
+  bool txPending() const { return voiceCount || txReady || txHave != 0 || txDiscard != 0; }
   size_t rxAvailable() const { return rxLen; }
 
   static void stripRandomOwnAddr(uint8_t &oat, bool haveRand)
@@ -276,31 +286,307 @@ struct PianoBtHciShim {
     if (!haveRand && (oat == 0x01u || oat == 0x03u)) oat = uint8_t(oat & ~0x01u);
   }
 
-  // Linux include/net/bluetooth/hci.h struct hci_cp_enhanced_setup_sync_conn (0x043d, 59 B, base=0)
-  // and hci_cp_enhanced_accept_sync_conn (0x043e, 63 B, base=4): force non-HCI/non-test data paths
-  // to 0x00 (HCI Transport) and clear PCM/transport-unit fields per BT Core Spec Vol 4 Part E 7.1.45-7.1.46.
+  // HCI Enhanced Setup (59 B) and Accept (63 B) Synchronous Connection.
+  // Offsets relative to the setup layout (Accept has a 6 B address instead
+  // of a 2 B handle). The PCM representation belongs to the I/O codec,
+  // not the transport or the over-air codec. Keep it for Linear PCM.
   static void forceHciScoPath(uint8_t *p, size_t base)
   {
-    const size_t inPath = base + 50u, outPath = base + 51u;
-    const size_t inUnit = base + 52u, outUnit = base + 53u;
-    const size_t inFmt = base + 46u, outFmt = base + 47u;
-    const size_t inMsb = base + 48u, outMsb = base + 49u;
-    if (p[inPath] != 0x00u && p[inPath] != 0xffu) {
-      p[inPath] = 0x00u;
-      p[inUnit] = 0x00u;
-      p[inFmt] = 0x00u;
-      p[inMsb] = 0x00u;
-    } else if (p[inPath] == 0x00u && p[inUnit] != 0x00u) {
-      p[inUnit] = 0x00u;
+    p += base;
+    constexpr uint8_t kLinearPcm = 0x04;
+    for (unsigned dir = 0; dir < 2; ++dir) {
+      const uint8_t path = p[50 + dir];
+      if (path == 0xffu) continue;  // audio test
+      p[50 + dir] = 0;  // HCI
+      p[52 + dir] = 0;  // no external transport unit
+      if (path && p[32 + 5 * dir] != kLinearPcm) {
+        p[46 + dir] = 0;
+        p[48 + dir] = 0;
+      }
     }
-    if (p[outPath] != 0x00u && p[outPath] != 0xffu) {
-      p[outPath] = 0x00u;
-      p[outUnit] = 0x00u;
-      p[outFmt] = 0x00u;
-      p[outMsb] = 0x00u;
-    } else if (p[outPath] == 0x00u && p[outUnit] != 0x00u) {
-      p[outUnit] = 0x00u;
+  }
+
+  // One diagnostic snapshot, owned by the UART worker. No addresses, voice
+  // data or event payloads are retained. Never consume or synthesize an event.
+  struct ScoStats {
+    uint64_t requests = 0, completed = 0, failed = 0, disconnected = 0;
+    uint64_t rx = 0, tx = 0, dropped = 0;
+    uint16_t lastOp = 0, handle = 0xffff;
+    uint8_t cs = 0xff, status = 0xff, reason = 0xff, air = 0xff;
+    uint8_t inCodec = 0xff, outCodec = 0xff;
+    uint16_t rejectedOp = 0;
+    uint8_t rejectedAt = 0, rejection = 0xff;
+
+    // A tty write can contain a burst of voice frames. Schedule them on
+    // the negotiated radio clock without spinning or blocking RX handling.
+    uint64_t nextUs = 0, firstUs = 0, linkTx = 0, creditsReturned = 0;
+    uint16_t txLen = 0, capacity = 0;
+    uint8_t interval = 0;
+    uint32_t inputRate = 0;
+    uint16_t voiceSetting = 0xffff;
+    struct Request {
+      uint32_t inputRate = 0;
+      uint8_t inCodec = 0xff, outCodec = 0xff;
+    } pending;
+    uint8_t enhanced = 0, enhancedAccept = 0;  // unknown / unsupported / supported
+    uint64_t linkRx = 0, starvedSince = 0;
+    static constexpr uint64_t kStartupWaitUs = 40000;
+
+    void received(const uint8_t *p, size_t n)
+    {
+      ++rx;
+      if (n >= 3 && n == 3u + p[2] && (p[0] | ((p[1] & 15) << 8)) == handle) ++linkRx;
     }
+
+    // The piano UART wedged mid-frame immediately after four unanswered
+    // SCO writes. Reserve one slot during CVSD startup until the controller
+    // makes progress. This is not a credit model (flow control is optional).
+    // Once stalled, expire only stale voice frames so ACL and Disconnect
+    // commands remain reachable. Never invent a completion or force CTS.
+    enum class VoiceAction { send, wait, expire };
+    VoiceAction startup(uint16_t h, uint64_t now)
+    {
+      if (h != handle || handle == 0xffff) return VoiceAction::expire;
+      // Transparent air mode alone does not identify mSBC.
+      if (air != 2 || capacity < 2 || linkTx < unsigned(capacity - 1) ||
+          linkRx || creditsReturned) return VoiceAction::send;
+      if (!starvedSince) starvedSince = now;
+      return now - starvedSince < kStartupWaitUs ? VoiceAction::wait : VoiceAction::expire;
+    }
+    uint32_t spacing(unsigned bytes) const
+    {
+      if (handle == 0xffff || !bytes) return 0;
+      const uint64_t us = inputRate ? uint64_t(bytes) * 1000000 / inputRate :
+          (txLen ? uint64_t(bytes) * interval * 625 / txLen : 0);
+      return us >= 1000 && us <= 30000 ? uint32_t(us) : 0;
+    }
+    void sent(uint64_t now, unsigned bytes)
+    {
+      if (handle == 0xffff) return;
+      if (!linkTx++) firstUs = now;
+      ++tx;
+      const uint32_t step = spacing(bytes);
+      // Preserve phase for jitter shorter than one frame, never repay a long
+      // stall with a sequence of back-to-back packets.
+      nextUs = step ? ((nextUs && now >= nextUs && now - nextUs < step ? nextUs : now) + step) : 0;
+    }
+
+    void clearActive()
+    {
+      handle = 0xffff;
+      nextUs = firstUs = linkTx = creditsReturned = 0;
+      txLen = interval = inputRate = 0;
+      air = inCodec = outCodec = 0xff;
+      linkRx = starvedSince = 0;
+    }
+
+    void resetLink()
+    {
+      // IOMallocZeroData does not run C++ member initializers.
+      clearActive();
+      pending = {};
+      capacity = 0;
+      voiceSetting = 0xffff;
+      enhanced = enhancedAccept = 0;
+      lastOp = 0;
+      cs = status = 0xff;
+      if (!disconnected) reason = 0xff;
+      if (!failed) rejection = 0xff;
+    }
+    void reject(uint8_t eventCode, uint8_t error)
+    {
+      // The next retry can start before the five-second property update.
+      // Keep the last failure across both retries and controller resets.
+      pending = {};
+      ++failed;
+      rejectedAt = eventCode;
+      rejectedOp = lastOp;
+      rejection = error;
+    }
+
+    static bool isSync(uint16_t op)
+    {
+      return op == 0x0428 || op == 0x0429 || op == 0x043d || op == 0x043e;
+    }
+    void request(uint16_t op, const uint8_t *p, uint8_t len)
+    {
+      if (!isSync(op)) return;
+      ++requests;
+      lastOp = op;
+      pending = {};
+      voiceSetting = 0xffff;
+      if ((op == 0x0428 && len == 17) || (op == 0x0429 && len == 21)) {
+        const unsigned at = len - 5;
+        voiceSetting = uint16_t(p[at]) | (uint16_t(p[at + 1]) << 8);
+        if (voiceSetting == 0x60) pending.inputRate = 16000;
+      }
+      cs = status = 0xff;
+      if ((op == 0x043d && len == 59) || (op == 0x043e && len == 63)) {
+        const unsigned base = op == 0x043d ? 0 : 4;
+        for (unsigned i = 0; i < 4; ++i) pending.inputRate |= uint32_t(p[base + 24 + i]) << (8 * i);
+        pending.inCodec = p[base + 32];
+        pending.outCodec = p[base + 37];
+      }
+    }
+    void event(const uint8_t *e, size_t n)
+    {
+      if (n < 2 || n != 2u + e[1]) return;
+      // Read Local Supported Commands, octet 29 bits 3 and 4 are independent.
+      if (e[0] == 0x0e && n == 70 && e[3] == 2 && e[4] == 0x10 && !e[5]) {
+        enhanced = e[6 + 29] & 8 ? 2 : 1;
+        enhancedAccept = e[6 + 29] & 16 ? 2 : 1;
+      }
+      if (e[0] == 0x0e && n == 13 && e[3] == 5 && e[4] == 0x10 && !e[5])
+        capacity = uint16_t(e[11]) | (uint16_t(e[12]) << 8);
+      if (e[0] == 0x13 && n >= 3 && n == 3u + 4u * e[2] && handle != 0xffff)
+        for (size_t i = 3; i < n; i += 4)
+          if ((uint16_t(e[i]) | (uint16_t(e[i+1] & 15) << 8)) == handle)
+            creditsReturned += uint16_t(e[i+2]) | (uint16_t(e[i+3]) << 8);
+      if (e[0] == 0x0f && n == 6 && lastOp && (uint16_t(e[4]) | (uint16_t(e[5]) << 8)) == lastOp) {
+        cs = e[2];
+        if (cs) reject(e[0], cs);
+      } else if (e[0] == 0x0e && n >= 6 && lastOp && (uint16_t(e[3]) | (uint16_t(e[4]) << 8)) == lastOp) {
+        // An unsupported opcode can fail via Command Complete instead of
+        // Command Status. This is not a Synchronous Connection Complete.
+        if (e[5]) reject(e[0], e[5]);
+      } else if (e[0] == 0x2c && n == 19) {
+        status = e[2];
+        if (status) { reject(e[0], status); return; }
+        ++completed;
+        clearActive();
+        inputRate = pending.inputRate;
+        inCodec = pending.inCodec;
+        outCodec = pending.outCodec;
+        pending = {};
+        handle = uint16_t(e[3]) | (uint16_t(e[4] & 15) << 8);
+        air = e[18];
+        interval = e[12];
+        txLen = uint16_t(e[16]) | (uint16_t(e[17]) << 8);
+      } else if (e[0] == 0x2d && n == 11 &&
+                 (uint16_t(e[3]) | (uint16_t(e[4] & 15) << 8)) == handle) {
+        pending = {};
+        if (e[2]) { reject(e[0], e[2]); return; }
+        interval = e[5];
+        txLen = uint16_t(e[9]) | (uint16_t(e[10]) << 8);
+      } else if (e[0] == 5 && n == 6 && e[2] == 0 &&
+                 (uint16_t(e[3]) | (uint16_t(e[4] & 15) << 8)) == handle) {
+        ++disconnected;
+        reason = e[5];
+        clearActive();
+        pending = {};
+      }
+    }
+  } sco;
+
+  // A paced packet must not occupy txBuf while Disconnect or ACL is behind
+  // it. Keep a bounded FIFO on the worker-owned shim, never on kernel stack.
+  static constexpr unsigned kVoiceSlots = 12;
+  uint8_t voice[kVoiceSlots][4 + 255] = {};
+  unsigned voiceHead = 0, voiceCount = 0;
+  uint32_t staleBytes = 0;
+  bool staleVoice = false;
+
+  // Before publishing a link boundary to the host, mark the existing tty
+  // prefix stale. Finish parsing even a partial packet to preserve framing.
+  // Handle equality alone cannot distinguish a rapid reuse of the same ID.
+  void invalidateVoice(uint32_t queuedBytes)
+  {
+    sco.dropped += voiceCount;
+    voiceCount = voiceHead = 0;
+    voiceDeadline = 0;
+    staleBytes = queuedBytes;
+    if (txHave && txBuf[0] == 3) staleVoice = true;
+  }
+
+  void popVoice()
+  {
+    voiceHead = (voiceHead + 1) % kVoiceSlots;
+    --voiceCount;
+  }
+
+  static uint16_t voiceHandle(const uint8_t *frame)
+  {
+    return uint16_t(frame[1]) | (uint16_t(frame[2] & 15) << 8);
+  }
+
+  void queueVoice()
+  {
+    if (staleVoice || sco.handle == 0xffff || voiceHandle(txBuf) != sco.handle) {
+      ++sco.dropped;
+    } else {
+      if (voiceCount == kVoiceSlots) {
+        popVoice();
+        ++sco.dropped;
+      }
+      auto *dst = voice[(voiceHead + voiceCount++) % kVoiceSlots];
+      for (size_t i = 0; i < txHave; ++i) dst[i] = txBuf[i];
+    }
+    consumeForwarded();
+  }
+
+  uint64_t voiceDeadline = 0;
+  const uint8_t *dueVoice(uint64_t now)
+  {
+    voiceDeadline = 0;
+    while (voiceCount) {
+      auto *frame = voice[voiceHead];
+      if (now < sco.nextUs) { voiceDeadline = sco.nextUs; return nullptr; }
+      const auto act = sco.startup(voiceHandle(frame), now);
+      if (act == ScoStats::VoiceAction::send) return frame;
+      if (act == ScoStats::VoiceAction::wait) {
+        voiceDeadline = sco.starvedSince + ScoStats::kStartupWaitUs;
+        return nullptr;
+      }
+      ++sco.dropped;
+      popVoice();
+    }
+    return nullptr;
+  }
+
+  // Only a successfully transmitted command owns a reply. A new sync
+  // command supersedes a lost reply, even for a native enhanced request.
+  uint8_t txTranslation = 0;
+  void clearTranslation()
+  {
+    txTranslation = rxFramer.translatedOcf = 0;
+    rxFramer.translationDeadline = 0;
+  }
+  void expireTranslation(uint64_t now)
+  {
+    if (rxFramer.translatedOcf && now >= rxFramer.translationDeadline) {
+      clearTranslation();
+      sco.pending = {};
+    }
+  }
+
+  // Legacy Setup/Accept have no data path selector. Only translate 16-bit
+  // linear PCM / CVSD, leaving transparent and vendor formats alone.
+  bool expandCvsd(uint16_t op)
+  {
+    const bool accept = op == 0x0429;
+    const unsigned base = accept ? 4 : 0;
+    uint8_t *p = txBuf + 4 + base;
+    if ((accept ? sco.enhancedAccept : sco.enhanced) != 2 ||
+        txHave != 21 + base || p[12] != 0x60 || p[13]) return false;
+    // Only the standard 8 kB/s CVSD link in both directions.
+    for (unsigned i = 2; i <= 6; i += 4)
+      if (p[i] != 0x40 || p[i + 1] != 0x1f || p[i + 2] || p[i + 3]) return false;
+    const uint8_t latencyLo = p[10], latencyHi = p[11], effort = p[14], maskLo = p[15], maskHi = p[16];
+    for (unsigned i = 10; i < 59; ++i) p[i] = 0;
+    p[10] = p[15] = 2;  // CVSD over the air
+    p[20] = p[22] = 60;
+    p[24] = p[28] = 0x80;
+    p[25] = p[29] = 0x3e;  // 16000 bytes/s in each direction
+    p[32] = p[37] = 4;
+    p[42] = p[44] = 16;
+    p[46] = p[47] = 2;  // signed PCM; HCI path and transport unit zero
+    p[54] = latencyLo; p[55] = latencyHi;
+    p[56] = maskLo; p[57] = maskHi; p[58] = effort;
+    txBuf[1] = accept ? 0x3e : 0x3d;
+    txBuf[3] = uint8_t(59 + base);
+    txHave = txNeed = 63 + base;
+    txTranslation = uint8_t(op);
+    return true;
   }
 
   // Offsets from Linux erhai-v0.12.2 include/net/bluetooth/hci.h:
@@ -315,6 +601,7 @@ struct PianoBtHciShim {
   //   0x2043 hci_cp_le_ext_create_conn.own_addr_type (1, len >= 10)
   void sanitizeStandardCmd(uint16_t opcode, uint8_t *params, uint8_t plen)
   {
+    sco.request(opcode, params, plen);
     if (opcode == 0x0c03u) {
       resetControllerState();
     } else if (opcode == 0x043du && plen == 59u) {
@@ -853,13 +1140,13 @@ struct PianoBtHciShim {
       }
       if (rxLen != 0 && rxFramer.pos == 0) break;
 
-      if (rxFramer.pos == 0 && (awaitingInternalCc() || rxHoldLen != 0u)) {
+      if (rxFramer.pos == 0 && (rxFramer.translatedOcf || awaitingInternalCc() || rxHoldLen != 0u)) {
         if (rxHoldLen == 0u && p[totalAccepted] != 0x04u) {
           // Non-event packet (ACL/SCO/ISO): forward normally without holding.
         } else {
           while (totalAccepted < n && rxHoldLen < 7u) {
             rxHold[rxHoldLen++] = p[totalAccepted++];
-            if (rxHoldLen == 2u && rxHold[1] != 0x0eu) {
+            if (rxHoldLen == 2u && rxHold[1] != 0x0eu && !(rxFramer.translatedOcf && rxHold[1] == 0x0f)) {
               rxHoldFlushing = true;
               rxHoldPos = 0;
               break;
@@ -872,9 +1159,19 @@ struct PianoBtHciShim {
           }
           if (rxHoldFlushing) continue;
           if (rxHoldLen < 7u) break;
+          // Inspect both opcode bytes, including across fragmented reads.
+          // Restore the host opcode only. Never fake status or command credits.
+          const bool cs = rxHold[1] == 0x0f;
+          const unsigned offset = cs ? 5 : 4;
+          if (rxFramer.translatedOcf && (!cs || rxHold[2] == 4) &&
+              rxHold[offset] == (rxFramer.translatedOcf == 0x28 ? 0x3d : 0x3e) &&
+              rxHold[offset + 1] == 4) {
+            rxHold[offset] = rxFramer.translatedOcf;
+            clearTranslation();
+          }
           const uint16_t op = uint16_t(rxHold[4]) | (uint16_t(rxHold[5]) << 8);
           const uint8_t st = rxHold[6];
-          if (awaitingInternalCc() && op == expectedInternalCcOp()) {
+          if (!cs && awaitingInternalCc() && op == expectedInternalCcOp()) {
             const size_t rem = (3u + size_t(rxHold[2])) - 7u;
             rxHoldLen = 0;
             if (rem == 0u) {
@@ -902,7 +1199,7 @@ struct PianoBtHciShim {
       for (size_t i = 0; i < limit; ++i) {
         tmp[i] = filterRxByte(trial, p[totalAccepted + i]);
         if (trial.stopAfterFrame || (rxLen != 0 && trial.pos == 0) ||
-            (awaitingInternalCc() && trial.pos == 0)) {
+            ((rxFramer.translatedOcf || awaitingInternalCc()) && trial.pos == 0)) {
           chunk = i + 1u;
           break;
         }
@@ -1183,8 +1480,13 @@ struct PianoBtHciShim {
   //   1 = forward txBuf[0..txHave) to WCN7860,
   //   2 = intercepted VSC / Erroneous Data Reporting command (reply queued in rxBuf).
   template <class Take>
-  int pullFrame(Take &&take)
+  int pullFrame(Take &&readBytes)
   {
+    auto take = [&](uint8_t *dst, uint32_t count) {
+      const auto got = readBytes(dst, count);
+      staleBytes = got >= staleBytes ? 0 : staleBytes - uint32_t(got);
+      return got;
+    };
     if (txReady) return 1;
     if (awaitingInternalCc()) return 0;
     if (deferredTxReady && deferredTxLen > 0u && deferredTxLen <= kMaxDeferredCmdBytes) {
@@ -1211,6 +1513,7 @@ struct PianoBtHciShim {
         if (got < want) return 0;
       }
       if (txHave == 0) {
+        staleVoice = staleBytes != 0;
         uint8_t type = 0;
         if (!take(&type, 1u)) {
           // Host TX FIFO is quiescent: coalesce any pending MultiAdv state into legacy HCI commit
@@ -1273,7 +1576,10 @@ struct PianoBtHciShim {
           txReady = true;
           return 1;
         }
-        sanitizeStandardCmd(opcode, txBuf + 4, txBuf[3]);
+        if (ScoStats::isSync(opcode)) clearTranslation();
+        const bool expanded = (opcode == 0x0428 || opcode == 0x0429) && expandCvsd(opcode);
+        sanitizeStandardCmd(expanded ? uint16_t(0x0400 | txBuf[1]) : opcode, txBuf + 4, txBuf[3]);
+        if (expanded) sco.voiceSetting = 0x60;
       } else if (txBuf[0] == 0x02u && txNeed >= 5u) {
         // Bluetooth Core Spec Vol 4 Part E 5.4.2: Host-to-Controller ACL on an LE-U logical link
         // allows only PB = 0b00 (start non-auto-flushable) and 0b01 (continuation), never PB = 0b10.
@@ -1283,6 +1589,7 @@ struct PianoBtHciShim {
           ++leAclPbFixed;
         }
       } else if (txBuf[0] == 0x03u && (txBuf[3] == 0u || (scoMtu != 0u && txBuf[3] > scoMtu))) {
+        ++sco.dropped;
         txHave = 0;
         txNeed = 0;
         continue;
@@ -1293,9 +1600,17 @@ struct PianoBtHciShim {
     }
   }
 
-  void consumeForwarded()
+  void consumeForwarded(bool success = true, uint64_t now = 0)
   {
-    if (!txIsInternal && txHave >= 4u && txBuf[0] == 0x01u && hostCmdInFlight < 255u) {
+    if (!success) {
+      clearTranslation();
+      sco.pending = {};
+    } else if (txTranslation) {
+      rxFramer.translatedOcf = txTranslation;
+      rxFramer.translationDeadline = now + 1000000;
+      txTranslation = 0;
+    }
+    if (success && !txIsInternal && txHave >= 4u && txBuf[0] == 0x01u && hostCmdInFlight < 255u) {
       ++hostCmdInFlight;
     }
     txIsInternal = false;

@@ -196,7 +196,7 @@ struct PianoBtUartIrq {
     return rc;
   }
 
-  bool sleepIfIdle(bool canSleep, uint32_t obs, bool rxPending)
+  bool sleepIfIdle(bool canSleep, uint32_t obs, bool rxPending, uint64_t deadline)
   {
     return wake.waitIfIdle(
         canSleep, obs, rxPending,
@@ -211,7 +211,11 @@ struct PianoBtUartIrq {
           return ok;
         },
         [&] { return seVa && (mmioRd(seVa + kRxFifoStatus) & kRxWordsMask); },
-        [&] { return assert_wait(static_cast<event_t>(wakeEvent), THREAD_UNINT) == THREAD_WAITING; },
+        [&] {
+          const auto event = static_cast<event_t>(wakeEvent);
+          return (deadline ? assert_wait_deadline(event, THREAD_UNINT, deadline)
+                           : assert_wait(event, THREAD_UNINT)) == THREAD_WAITING;
+        },
         [&] { IOLockUnlock(wakeLock); },
         [&] { thread_block(THREAD_CONTINUE_NULL); },
         [&] { IOLockLock(wakeLock); },

@@ -265,10 +265,185 @@ static void testOversizedUnknownDropAndA2dpReassembly()
   assert((toCtrl[1] == std::vector<uint8_t>{0x01, 0x03, 0x0c, 0x00}));
 }
 
+static void testScoPcmPreserved()
+{
+  // The air codec and the two host sample formats are independent. An
+  // offload-to-UART path change must not erase linear PCM representation.
+  for (unsigned base : {0u, 4u}) {
+    std::vector<uint8_t> wire(4 + base + 59, 0);
+    wire[0] = 1; wire[1] = base ? 0x3e : 0x3d; wire[2] = 4; wire[3] = uint8_t(59 + base);
+    uint8_t *p = wire.data() + 4 + base;
+    p[10] = p[15] = 2; // CVSD
+    p[32] = p[37] = 4; // Linear PCM
+    p[42] = p[44] = 16;
+    p[46] = 2; p[47] = 3;
+    p[48] = 1; p[49] = 2;
+    p[50] = 1; p[51] = 2;
+    p[52] = p[53] = 16;
+    p[54] = 13; p[56] = 0x38; p[57] = 3; p[58] = 2;
+    auto expected = wire;
+    for (unsigned j = 50; j < 54; ++j) expected[4 + base + j] = 0;
+    PianoBtHciShim shim;
+    Fifo tx;
+    std::vector<std::vector<uint8_t>> sent;
+    std::vector<uint8_t> host;
+    for (auto byte : wire) {
+      tx.push({byte});
+      drainAllTx(shim, tx, sent, host);
+    }
+    assert(sent.size() == 1 && sent[0] == expected && host.empty());
+    assert(shim.sco.requests == 1 && shim.sco.pending.inCodec == 4 && shim.sco.pending.outCodec == 4);
+    assert(shim.sco.lastOp == (base ? 0x43e : 0x43d));
+    // Direction-specific: transparent out, PCM in, including an existing HCI input.
+    p[37] = 3; p[50] = 0;
+    PianoBtHciShim::forceHciScoPath(wire.data() + 4, base);
+    assert(p[46] == 2 && p[48] == 1 && !p[47] && !p[49] && !p[52] && !p[53]);
+  }
+}
+
+static void testScoEventDiagnostics()
+{
+  PianoBtHciShim shim;
+  {
+    auto timing = shim.sco;
+    timing.resetLink();
+    uint8_t ev[19] = {0x2c,17,0,0x34,2};
+    ev[12] = 12; ev[16] = 60;
+    uint8_t buf[13] = {0x0e,11,1,5,0x10,0,0,0,240,0,0,4,0};
+    timing.event(buf, sizeof buf);
+    assert(timing.capacity == 4 && timing.spacing(60) == 0);
+    timing.event(ev, sizeof ev);
+    assert(timing.spacing(60) == 7500);
+    ev[18] = 2;
+    timing.event(ev,sizeof ev);
+    using Action = decltype(timing)::VoiceAction;
+    assert(timing.startup(0x234,9999)==Action::send);
+    timing.sent(10000,60);
+    assert(timing.nextUs == 17500);
+    timing.sent(18000,60);
+    assert(timing.nextUs == 25000);
+    timing.sent(50000,60);
+    assert(timing.nextUs == 57500);
+    assert(timing.startup(0x235,60000)==Action::expire);
+    assert(timing.startup(0x234,60000)==Action::wait);
+    assert(timing.startup(0x234,99999)==Action::wait);
+    assert(timing.startup(0x234,100000)==Action::expire);
+    auto other = timing;
+    uint8_t inbound[] = {0x35,2,1,0};
+    other.received(inbound,4);
+    assert(other.startup(0x234,100001)==Action::expire);
+    inbound[0] = 0x34;
+    other.received(inbound,4);
+    assert(other.startup(0x234,100002)==Action::send);
+    uint8_t count[] = {0x13,5,1,0x34,2,3,0};
+    timing.event(count,sizeof count);
+    assert(timing.creditsReturned == 3);
+    assert(timing.startup(0x234,100010)==Action::send);
+    uint8_t setup[59] = {};
+    setup[24] = 0x80; setup[25] = 0x3e;
+    timing.request(0x043d,setup,sizeof setup);
+    timing.event(ev,sizeof ev);
+    assert(timing.spacing(60) == 3750 && !timing.nextUs && !timing.creditsReturned);
+    timing.sent(123,60);
+    uint8_t dc[] = {5,4,0,0x34,2,0x13};
+    timing.event(dc,sizeof dc);
+    assert(!timing.nextUs && !timing.spacing(60));
+  }
+  auto &stats = shim.sco;
+  stats.cs = stats.status = stats.air = stats.inCodec = stats.outCodec = stats.reason = stats.rejection = 0;
+  shim.resetController();
+  assert(stats.cs == 0xff && stats.status == 0xff && stats.air == 0xff && stats.inCodec == 0xff &&
+         stats.outCodec == 0xff && stats.reason == 0xff && stats.rejection == 0xff);
+  uint8_t cs[] = {0x0f, 4, 0x12, 1, 0x28, 4};
+  uint8_t complete[19] = {0x2c, 17, 0, 0x34, 2};
+  complete[18] = 3;
+  uint8_t dc[] = {5, 4, 0, 0x35, 2, 0x13};
+  stats.request(0x0428, nullptr, 0);
+  for (size_t n = 0; n < sizeof cs; ++n) stats.event(cs, n);
+  for (size_t n = 0; n < sizeof complete; ++n) stats.event(complete, n);
+  assert(!stats.failed && !stats.completed && stats.cs == 0xff);
+  stats.event(cs, sizeof cs);
+  assert(stats.cs == 0x12 && stats.failed == 1);
+  stats.request(0x0429, nullptr, 0);
+  assert(stats.rejectedAt == 0x0f && stats.rejectedOp == 0x0428 && stats.rejection == 0x12);
+  stats.event(cs, sizeof cs);  // unrelated opcode
+  assert(stats.cs == 0xff && stats.failed == 1);
+  cs[2] = 0; cs[4] = 0x29;
+  stats.event(cs, sizeof cs);
+  complete[2] = 0x1a;
+  stats.event(complete, sizeof complete);
+  assert(stats.cs == 0 && stats.status == 0x1a && stats.failed == 2 && stats.handle == 0xffff);
+  complete[2] = 0;
+  stats.event(complete, sizeof complete);
+  assert(stats.completed == 1 && stats.air == 3 && stats.handle == 0x234);
+  stats.event(dc, sizeof dc);
+  assert(stats.disconnected == 0);
+  dc[3] = 0x34;
+  stats.event(dc, sizeof dc);
+  stats.event(dc, sizeof dc);
+  assert(stats.disconnected == 1 && stats.reason == 0x13);
+  stats.event(complete, sizeof complete);
+  shim.resetController();
+  stats.event(dc, sizeof dc);
+  assert(stats.disconnected == 1 && stats.lastOp == 0 && stats.completed == 2);
+  assert(stats.reason == 0x13 && stats.rejectedAt == 0x2c && stats.rejectedOp == 0x0429 && stats.rejection == 0x1a);
+  assert(stats.status == 0xff && stats.cs == 0xff && stats.air == 0xff);
+
+  uint8_t unsupported[] = {0x0e, 4, 1, 0x3d, 4, 1};
+  uint8_t setup[59] = {};
+  stats.request(0x043d, setup, sizeof setup);
+  for (size_t n = 0; n < sizeof unsupported; ++n) stats.event(unsupported, n);
+  unsupported[3] = 0x3e;  // another opcode
+  stats.event(unsupported, sizeof unsupported);
+  unsupported[3] = 0x3d; unsupported[5] = 0;  // not a rejection or a link
+  stats.event(unsupported, sizeof unsupported);
+  assert(stats.failed == 2 && stats.completed == 2);
+  unsupported[5] = 1;
+  stats.event(unsupported, sizeof unsupported);
+  stats.request(0x0428, nullptr, 0);
+  assert(stats.failed == 3 && stats.rejectedAt == 0x0e && stats.rejectedOp == 0x043d && stats.rejection == 1);
+  assert(stats.status == 0xff && stats.cs == 0xff && stats.completed == 2);
+}
+
 static void testHfpScoVscRoutingAndFraming()
 {
   PianoBtHciShim shim;
   shim.resetController();
+
+  for (unsigned mode = 0; mode < 6; ++mode) {
+    PianoBtHciShim bridge;
+    uint8_t commands[70] = {0x0e,68,1,2,0x10,0};
+    commands[35] = mode == 3 ? 0 : 8;
+    if (mode != 4) bridge.sco.event(commands, sizeof commands);
+    Fifo src;
+    src.push({1,0x28,4,17,1,0,0x40,31,0,0,0x40,31,0,0,10,0,
+              uint8_t(mode == 2 ? 0x63 : 0x60),0,2,0x38,3});
+    std::vector<std::vector<uint8_t>> frames;
+    std::vector<uint8_t> reply;
+    if (mode==5) ++src.bytes[6];
+    drainAllTx(bridge,src,frames,reply);
+    assert(frames.size()==1 && reply.empty());
+    const auto &v=frames.front();
+    if (mode>=2) {
+      assert(v==src.bytes && !bridge.rxFramer.translatedOcf);
+      assert(bridge.sco.voiceSetting == (mode==2 ? 0x63 : 0x60));
+      continue;
+    }
+    assert(v.size()==63 && v[1]==0x3d && v[3]==59 && v[54]==0 && v[55]==0);
+    assert(v[58]==10 && v[60]==0x38 && v[61]==3 && v[62]==2 && bridge.sco.pending.inputRate==16000);
+    std::vector<uint8_t> e = mode ? std::vector<uint8_t>{4,14,4,1,0x3d,4,1} :
+                                    std::vector<uint8_t>{4,15,4,0,1,0x3d,4};
+    std::vector<uint8_t> sent={4,14,4,1,0x3d,0x20,0};
+    sent.insert(sent.end(),e.begin(),e.end());
+    for (auto byte:sent) {
+      auto n=bridge.forwardRealRx(&byte,1,[&](const uint8_t *p,size_t len){
+        reply.insert(reply.end(),p,p+len); return len;
+      });
+      assert(n==1);
+    }
+    sent[7+(mode ? 4 : 5)]=0x28;
+    assert(sent==reply && !bridge.rxFramer.translatedOcf);
+  }
 
   // 1. Unimplemented Apple/Broadcom VSCs captured on device must stay Unknown HCI Command (0x01),
   // never blindly ACKed as 0x00 (PatchRAM 0xfc2e/0xfc4c/0xfc4e, HW filters 0xfce9/0xfd47, etc.).
@@ -368,6 +543,7 @@ static void testHfpScoVscRoutingAndFraming()
   txIn.push(scoTooBig.data(), scoTooBig.size());
   txIn.push(scoValid.data(), scoValid.size());
   drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(shim.sco.dropped == 2u);
   assert(toCtrl.size() == 1u && toCtrl[0] == scoValid);
 
   // RX H4 SCO 0x03 frame passes cleanly byte-by-byte through RxFramer.
@@ -619,6 +795,178 @@ static void testLeEventMaskAndLinkReadySynthesis()
   assert(streamOut[7] == 0x04u && streamOut[11] == 0x01u && streamOut[12] == 0xfcu);
 }
 
+static void testAcceptAndLostReplies()
+{
+  const std::vector<uint8_t> accept = {1,0x29,4,21,1,2,3,4,5,6,0x40,31,0,0,0x40,31,0,0,10,0,0x60,0,2,0x38,3};
+  for (unsigned mode = 0; mode < 7; ++mode) {
+    PianoBtHciShim shim;
+    shim.resetController();
+    uint8_t commands[70] = {0x0e,68,1,2,0x10,0};
+    commands[35] = mode ? 16 : 8;
+    shim.sco.event(commands, sizeof commands);
+    Fifo tx;
+    auto pull = [&] {
+      assert(shim.pullFrame([&](uint8_t *d, uint32_t n) { return tx.take(d,n); }) == 1);
+    };
+    tx.push(accept.data(), accept.size());
+    pull();
+    const auto *p = shim.txBuf;
+    assert(!shim.rxFramer.translatedOcf);
+    if (!mode) {
+      assert(!shim.txTranslation && shim.txHave == accept.size() && !memcmp(p,accept.data(),accept.size()));
+      continue;
+    }
+    assert(shim.txTranslation == 0x29 && shim.txHave == 67 && p[1] == 0x3e && p[3] == 63);
+    assert(!memcmp(p+4,accept.data()+4,14) && p[18] == 2 && p[23] == 2);
+    assert(p[54] == 2 && p[55] == 2 && !p[58] && !p[59] && p[62] == 10 && p[64] == 0x38 && p[66] == 2);
+    std::vector<uint8_t> native(p,p+67);
+    shim.consumeForwarded(mode != 3,100);
+    if (mode == 3) assert(!shim.rxFramer.translatedOcf && !shim.sco.pending.inputRate);
+    if (mode == 4) {
+      shim.expireTranslation(1000099);
+      assert(shim.rxFramer.translatedOcf == 0x29);
+      shim.expireTranslation(1000100);
+      assert(!shim.sco.pending.inputRate);
+    }
+    if (mode == 5) {
+      tx.push(native.data(),native.size());
+      pull();
+      shim.consumeForwarded();
+    }
+    if (mode == 6) {
+      tx.push(accept.data(),accept.size());
+      pull();
+      assert(shim.txTranslation == 0x29);
+      shim.consumeForwarded();
+    }
+    std::vector<uint8_t> wire = {4,15,4,0,1,0x3d,4, 4,14,4,1,0x3e,0x20,0};
+    const bool cs = mode != 2;
+    if (cs) wire.insert(wire.end(), {4,15,4,0x12,1,0x3e,4});
+    else wire.insert(wire.end(), {4,14,4,1,0x3e,4,1});
+    std::vector<uint8_t> host;
+    for (auto byte : wire)
+      assert(shim.forwardRealRx(&byte,1,[&](const uint8_t *b,size_t n) {
+        host.insert(host.end(),b,b+n);
+        return n;
+      }) == 1);
+    if (mode <= 2 || mode == 6) wire[14 + (cs ? 5 : 4)] = 0x29;
+    assert(host == wire && !shim.rxFramer.translatedOcf);
+  }
+}
+
+static void testVoiceQueueAndRenegotiation()
+{
+  PianoBtHciShim shim;
+  shim.resetController();
+  auto &s = shim.sco;
+  uint8_t complete[19] = {0x2c,17,0,0x34,2};
+  complete[18] = 2;
+  uint8_t setup[59] = {};
+  setup[24] = 0x80; setup[25] = 0x3e; setup[32] = setup[37] = 4;
+  s.request(0x043d,setup,sizeof setup);
+  s.event(complete,sizeof complete);
+  s.sent(1000,60);
+  s.sent(6750,60);  // 2 ms late, preserve phase
+  assert(s.nextUs == 8500);
+  s.sent(12250,60); // full frame late, rebase
+  assert(s.nextUs == 16000);
+  setup[24] = 0; setup[25] = 0; setup[32] = 3;
+  s.request(0x043d,setup,sizeof setup);
+  assert(s.air == 2 && s.spacing(60) == 3750 && s.inCodec == 4);
+  uint8_t rejected[] = {15,4,0x12,1,0x3d,4};
+  s.event(rejected,sizeof rejected);
+  assert(s.air == 2 && s.spacing(60) == 3750 && s.nextUs == 16000);
+  s.request(0x043d,setup,sizeof setup);
+  uint8_t change[] = {0x2d,9,0,0x35,2,6,0,0,0,60,1};
+  s.event(change,sizeof change);
+  assert(!s.interval);
+  change[3] = 0x34;
+  s.event(change,sizeof change - 1);
+  assert(!s.interval);
+  s.event(change,sizeof change);
+  assert(s.interval == 6 && s.txLen == 316 && s.spacing(60) == 3750 && s.inCodec == 4);
+  change[2] = 1; change[5] = 12;
+  s.event(change,sizeof change);
+  assert(s.interval == 6 && s.linkTx == 3);
+  for (unsigned cap : {0,1,2,4,8}) {
+    auto link = s;
+    link.capacity = cap;
+    link.linkTx = cap ? cap - 1 : 0;
+    using Action = decltype(link)::VoiceAction;
+    assert(link.startup(0x234,16000) == (cap < 2 ? Action::send : Action::wait));
+  }
+
+  Fifo tx;
+  auto pull = [&] { return shim.pullFrame([&](uint8_t *d,uint32_t n) { return tx.take(d,n); }); };
+  s.capacity = 4;
+  tx.push({3,0x34,2,1,9, 1,6,4,3,0x34,2,0x13, 2,1,0,1,0,42});
+  assert(pull() == 1);
+  shim.queueVoice();
+  assert(!shim.dueVoice(15000) && shim.voiceDeadline == 16000);
+  assert(!shim.dueVoice(16000) && shim.voiceDeadline == 56000);
+  assert(pull() == 1 && shim.txBuf[1] == 6);
+  shim.consumeForwarded();
+  assert(pull() == 1 && shim.txBuf[0] == 2);
+  shim.consumeForwarded();
+  assert(shim.txPending() && !shim.dueVoice(56000) && !shim.txPending() && s.dropped == 1);
+  s.linkRx = s.creditsReturned = 1;
+  for (unsigned i = 0; i <= shim.kVoiceSlots; ++i) {
+    tx.push({3,0x34,2,1,uint8_t(i)});
+    assert(pull() == 1);
+    shim.queueVoice();
+  }
+  assert(shim.dueVoice(57000)[4] == 1 && s.dropped == 2);
+  tx.push({3,0x34});
+  assert(!pull());
+  tx.push({2,1,9, 3,0x34,2,1,10, 1,6,4,3,0x34,2,0x13});
+  uint8_t dc[] = {5,4,0,0x34,2,0x13};
+  s.event(dc,sizeof dc);
+  shim.invalidateVoice(uint32_t(tx.bytes.size()-tx.pos));
+  assert(!s.linkRx && !s.linkTx && !s.firstUs && !s.nextUs && !s.starvedSince && !s.creditsReturned);
+  assert(s.capacity == 4 && s.tx == 3 && s.startup(0x234,58000) == decltype(s.startup(0,0))::expire);
+  s.event(complete,sizeof complete); // immediate reuse, same handle
+  shim.invalidateVoice(uint32_t(tx.bytes.size()-tx.pos));
+  tx.push({3,0x35,2,1,11, 3,0x34,2,1,12});
+  for (unsigned i = 0; i < 5; ++i) {
+    assert(pull() == 1);
+    if (i == 2) {
+      assert(shim.txBuf[0] == 1);
+      shim.consumeForwarded();
+    } else shim.queueVoice();
+  }
+  assert(s.dropped == 5 + shim.kVoiceSlots && shim.voiceCount == 1 && shim.dueVoice(59000)[4] == 12);
+  shim.resetSession();
+  assert(!shim.txPending() && !shim.dueVoice(60000));
+
+  // Alternate RX progress and no RX with immediate handle reuse.
+  // Tail packets after every disconnect must never reach the next link.
+  const uint64_t before = s.dropped;
+  for (unsigned i = 0; i < 1000; ++i) {
+    const uint64_t now = 100000 + uint64_t(i) * 10000;
+    s.event(complete,sizeof complete);
+    shim.invalidateVoice(0);
+    tx.push({3,0x34,2,1,7, 3,0x34,2,1,8});
+    for (unsigned j = 0; j < 2; ++j) {
+      assert(pull() == 1);
+      shim.queueVoice();
+    }
+    assert(shim.dueVoice(now)[4] == 7);
+    s.sent(now,1);
+    shim.popVoice();
+    if (i & 1) {
+      uint8_t inbound[] = {0x34,2,1,0};
+      s.received(inbound,sizeof inbound);
+    }
+    s.event(dc,sizeof dc);
+    shim.invalidateVoice(0);
+    tx.push({3,0x34,2,1,9});
+    assert(pull() == 1);
+    shim.queueVoice();
+    assert(!shim.dueVoice(now+1) && !shim.txPending());
+  }
+  assert(s.dropped - before == 2000);
+}
+
 }  // namespace
 
 int main()
@@ -626,6 +974,10 @@ int main()
   testVscAndRxFramerAcrossSessions();
   testLeOwnAddressSanitization();
   testOversizedUnknownDropAndA2dpReassembly();
+  testScoEventDiagnostics();
+  testAcceptAndLostReplies();
+  testVoiceQueueAndRenegotiation();
+  testScoPcmPreserved();
   testHfpScoVscRoutingAndFraming();
   testLeAclPacketBoundarySanitization();
   testLeEventMaskAndLinkReadySynthesis();

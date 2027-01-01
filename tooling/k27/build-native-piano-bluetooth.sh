@@ -17,7 +17,7 @@ P=$D/drivers/PianoBluetooth; O=$D/out/native-kexts/PianoBluetooth
 INC=(-I "$P" -I "$D/drivers/PianoPower" -I "$D/drivers/PianoKeyboard")
 mkdir -p "$O/host-tests"
 "$D/drivers/include/tests/run.sh"   # PianoWcnRails.h: the rails both radios share (docs/drivers/bluetooth.md section 7.1)
-for t in bt_host bt_bringup_host; do
+for t in bt_host bt_bringup_host hci_shim uart_irq; do
   "${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror "${INC[@]}" -I "$D/drivers/include" "$P/tests/$t.cpp" -o "$O/host-tests/$t"
   "$O/host-tests/$t" || { echo "Error: PianoBluetooth host tests failed ($t)" >&2; exit 1; }
 done

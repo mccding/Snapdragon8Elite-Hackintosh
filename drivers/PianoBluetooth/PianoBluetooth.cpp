@@ -1282,11 +1282,24 @@ void PianoBluetooth::pump()
     });
   };
   auto flush = [&]() {
+    if (fShim->rxFramer.translatedOcf) fShim->expireTranslation(nowUs());
     drainShimRx();
     if (p.rawHave > fObserved) {
       fRxDecoder.feed(gStream + fObserved, p.rawHave - fObserved, [&](uint8_t type, const uint8_t *packet, size_t bytes) {
         if (!packet) return;
         ++fRxPackets;
+        if (type == kH4Sco) fShim->sco.received(packet, bytes);
+        if (type == kH4Event) {
+          const auto &stats = fShim->sco;
+          const auto links = stats.completed, disconnects = stats.disconnected;
+          fShim->sco.event(packet, bytes);
+          if (links != stats.completed || disconnects != stats.disconnected)
+            fShim->invalidateVoice(qbt_transport_tx_pending());
+          if (bytes == 19 && packet[0] == 0x2c)
+            note("SCO negotiated status=%02x air=%02x interval=%u len=%u", packet[2], packet[18], packet[12], le16(packet+16));
+          if (packet[0] == 0x0f && bytes == 6 && le16(packet + 4) == 0x043d)
+            note("SCO setup enhanced status=%02x", packet[2]);
+        }
         if (type == kH4Event && bytes >= 5 && packet[0] == kEvCommandComplete) {
           ++fCompletions;
           if (fCompletions <= 24) {
@@ -1327,29 +1340,64 @@ void PianoBluetooth::pump()
     size_t budget = QBT_TTY_FIFO_BYTES;
     while (budget > 0) {
       drainShimRx();
-      const int action = fShim->pullFrame([&](uint8_t *dst, uint32_t max) -> uint32_t {
-        const uint32_t cap = max < budget ? max : uint32_t(budget);
-        if (!cap) return 0;
-        const uint32_t got = qbt_transport_tx_take(dst, cap);
-        budget -= got;
-        return got;
-      });
-      if (!action) break;
-      if (action == 2) {
-        drainShimRx();
-        continue;
+      const uint64_t startUs = fShim->voiceCount ? nowUs() : 0;
+      const uint8_t *frame = fShim->dueVoice(startUs);
+      const bool voice = frame != nullptr;
+      if (!voice) {
+        const int action = fShim->pullFrame([&](uint8_t *dst, uint32_t max) -> uint32_t {
+          const uint32_t cap = max < budget ? max : uint32_t(budget);
+          if (!cap) return 0;
+          const uint32_t got = qbt_transport_tx_take(dst, cap);
+          budget -= got;
+          return got;
+        });
+        if (!action) break;
+        if (action == 2) {
+          drainShimRx();
+          continue;
+        }
+        if (fShim->txBuf[0] == kH4Sco) {
+          fShim->queueVoice();
+          continue;
+        }
+        frame = fShim->txBuf;
       }
-      const uint32_t n = uint32_t(fShim->txHave);
-      if (fShim->sawLeMaskThisFrame && fShim->leMaskCount <= 16)
+      const uint32_t n = voice ? 4u + frame[3] : uint32_t(fShim->txHave);
+      if (!voice && fShim->sawLeMaskThisFrame && fShim->leMaskCount <= 16)
         note("bt-lemask1: LE event mask %016llx -> %016llx (piano-bt-lemask=%u)",
              (unsigned long long)fShim->lastLeMaskFrom,
              (unsigned long long)fShim->lastLeMaskTo, lemask ? 1u : 0u);
+      if (n >= 4 && frame[0] == kH4Command) {
+        const uint16_t op = le16(frame + 1);
+        if (PianoBtHciShim::ScoStats::isSync(op))
+          note("SCO route op=%04x voice=%04x enhanced=%u bridge=%u", op, fShim->sco.voiceSetting,
+               (op == 0x0429 || op == 0x043e) ? fShim->sco.enhancedAccept : fShim->sco.enhanced,
+               unsigned(fShim->txTranslation != 0));
+        if (op == 0x0c2f && n == 5) note("SCO flow request=%02x", frame[4]);
+      }
       ++fTxPackets;
-      if (qbt_bt_trace_enabled && fTxPackets <= 24 && fShim->txBuf[0] == kH4Command && n >= 4)
-        note("bt-reset-phase: HCI TX queued opcode=%04x bytes=%u", le16(fShim->txBuf + 1), n - 1);
+      if (qbt_bt_trace_enabled && fTxPackets <= 24 && frame[0] == kH4Command && n >= 4)
+        note("bt-reset-phase: HCI TX queued opcode=%04x bytes=%u", le16(frame + 1), n - 1);
       // Bounded 1000 ms per-frame GENI UART TX deadline (BtBringup.h portSend).
-      const int rc = portSend(p, fShim->txBuf, n, 1000);
-      fShim->consumeForwarded();
+      const int rc = portSend(p, frame, n, 1000);
+      if (!rc && voice) fShim->sco.sent(startUs, n - 4);
+      if (voice && (rc == kBtTx || (!rc && fShim->sco.linkTx == 1))) {
+        const auto &s = fShim->sco;
+        note("SCO clock op=%04x air=%02x in=%02x out=%02x rate=%u interval=%u len=%u cap=%u credits=%llu sent=%llu elapsed=%llu step=%u",
+             s.lastOp, s.air, s.inCodec, s.outCodec, s.inputRate, s.interval, s.txLen, s.capacity,
+             s.creditsReturned, s.linkTx, s.firstUs ? startUs - s.firstUs : 0, s.spacing(n - 4));
+      }
+      if (rc == kBtTx) {
+        const auto &s = fShim->sco;
+        note("H4 timeout type=%02x op=%04x queued=%u/%u fifo=%u active=%u cts_high=%u irq=%08x "
+             "sco_req=%llu ok=%llu fail=%llu disc=%llu event=%02x error=%02x rx=%llu tx=%llu drop=%llu",
+             frame[0], frame[0] == kH4Command && n >= 4 ? le16(frame + 1) : 0,
+             p.timeoutQueued, n, p.timeoutFifo, unsigned((p.timeoutStatus & kMCmdActive) != 0),
+             unsigned((p.timeoutIos & kIosCts) != 0), p.timeoutIrq, s.requests, s.completed, s.failed,
+             s.disconnected, s.rejectedAt, s.rejection, s.rx, s.tx, s.dropped);
+      }
+      if (voice) fShim->popVoice();
+      else fShim->consumeForwarded(rc == kBtOk, fShim->txTranslation ? nowUs() : 0);
       if (qbt_bt_trace_enabled && !fFirstTx && !rc) {
         fFirstTx = true;
         note("bt-reset-phase: runtime UART first TX bytes=%u", n);
@@ -1386,6 +1434,15 @@ void PianoBluetooth::pump()
     fNextStats = nowUs() + 5000000;
     setProperty("piano-bt-h4-rx-bytes", p.rxBytes, 64);
     setProperty("piano-bt-h4-tx-bytes", p.txBytes, 64);
+    const auto &sco = fShim->sco;
+    char summary[320];
+    snprintf(summary, sizeof summary,
+             "req=%llu ok=%llu fail=%llu disc=%llu op=%04x cs=%02x complete=%02x reason=%02x air=%02x in=%02x out=%02x "
+             "mtu=%u rx=%llu tx=%llu drop=%llu rejectop=%04x event=%02x error=%02x",
+             sco.requests, sco.completed, sco.failed, sco.disconnected, sco.lastOp, sco.cs, sco.status,
+             sco.reason, sco.air, sco.inCodec, sco.outCodec, fShim->scoMtu, sco.rx, sco.tx, sco.dropped,
+             sco.rejectedOp, sco.rejectedAt, sco.rejection);
+    setProperty("piano-bt-h4-sco", summary);
     setProperty("piano-bt-h4-completions", fCompletions, 64);
     setProperty("piano-bt-h4-le-reports", fLeReports, 64);
     setProperty("piano-bt-h4-le-connections", fLeConnections, 64);
@@ -1636,10 +1693,15 @@ void PianoBluetooth::run()
       pump();
       const bool rxPending = (detail::seRd(gB.port, kRxFifoStatus) & kRxWordsMask) != 0;
       const bool drainPending = __atomic_load_n(&qbt_transport_drain_waiters, __ATOMIC_ACQUIRE) != 0;
-      const bool idle = !fWant && !fPowerRequest && !fSuspended && !fBootError &&
+      // Only wait for a future deadline. Budget exhaustion can leave a
+      // newly queued packet that has not been examined by dueVoice yet.
+      uint64_t deadline = 0;
+      if (fShim->voiceCount && fShim->voiceDeadline > nowUs())
+        nanoseconds_to_absolutetime(fShim->voiceDeadline * 1000, &deadline);
+      const bool idle = (!fShim->voiceCount || deadline) && !fWant && !fPowerRequest && !fSuspended && !fBootError &&
                         !__atomic_load_n(&gAbort, __ATOMIC_ACQUIRE) &&
-                        !gB.port.rawHave && !qbt_transport_tx_pending() && !drainPending;
-      slept = fUartIrq.sleepIfIdle(idle, obs, rxPending);
+                        !gB.port.rawHave && !fShim->txReady && !qbt_transport_tx_pending() && (!drainPending || deadline);
+      slept = fUartIrq.sleepIfIdle(idle, obs, rxPending, deadline);
       const bool rxNow = (detail::seRd(gB.port, kRxFifoStatus) & kRxWordsMask) != 0;
       fastYield = !slept && (gB.port.rxBytes != rxBefore || fTxPackets != txBefore ||
                              fWant || fPowerRequest || fSuspended ||

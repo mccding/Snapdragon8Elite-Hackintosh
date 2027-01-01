@@ -230,6 +230,8 @@ static void testFaults()
     b.rtsStuck = true;
     const int rc = bringUp(gB, hwFor(b), options(4), fwFor(b), gNvm, sizeof gNvm);
     CHECK(rc == kBtSetup && gB.setup.step == -kStepReset0 && gB.setup.error == kSetupTransport && gB.port.txTimeouts == 1);
+    CHECK(gB.port.timeoutQueued && (gB.port.timeoutStatus & kMCmdActive));
+    CHECK((gB.port.timeoutIos & kIosCts) && !(gB.port.timeoutIrq & kMCmdDone));
     checkSafe(b);
   }
   {   // deaf at the new speed

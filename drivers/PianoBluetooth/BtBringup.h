@@ -181,6 +181,8 @@ struct Port {
   int lastError = 0;
   uint64_t txBytes = 0, rxBytes = 0;
   unsigned txTimeouts = 0, cancels = 0, aborts = 0, droppedPackets = 0, dropped = 0, ibs = 0;
+  // Snapshot before CANCEL destroys the live UART stall evidence.
+  uint32_t timeoutQueued = 0, timeoutFifo = 0, timeoutStatus = 0, timeoutIrq = 0, timeoutIos = 0;
   H4Decoder dec;
   static constexpr unsigned kQueue = 4;
   uint8_t ev[kQueue][2 + 255] = {};
@@ -320,6 +322,16 @@ inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs)
   seWr(p, kMCmd0, kUartStartTx << kOpcodeShift, "main sequencer: START_TX");
   const uint64_t deadline = hw.nowUs(hw.ctx) + uint64_t(timeoutMs) * 1000;
   size_t i = 0;
+  auto timedOut = [&]() {
+    ++p.txTimeouts;
+    p.timeoutQueued = uint32_t(i);
+    p.timeoutFifo = seRd(p, kTxFifoStatus) & kTxWordsMask;
+    p.timeoutStatus = seRd(p, kGeniStatus);
+    p.timeoutIrq = seRd(p, kMIrqStatus);
+    p.timeoutIos = seRd(p, kGeniIos);
+    portStopTx(p);
+    return kBtTx;
+  };
   while (i < n) {
     if ((seRd(p, kTxFifoStatus) & kTxWordsMask) < p.txDepth) {
       const size_t take = n - i < 4 ? n - i : 4;
@@ -332,9 +344,7 @@ inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs)
       return kBtCancelled;
     }
     if (hw.nowUs(hw.ctx) >= deadline) {
-      ++p.txTimeouts;
-      portStopTx(p);
-      return kBtTx;
+      return timedOut();
     }
     if (p.rxOn) (void)portPoll(p);
     hw.udelay(hw.ctx, 5);
@@ -345,9 +355,7 @@ inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs)
       return kBtCancelled;
     }
     if (hw.nowUs(hw.ctx) >= deadline) {
-      ++p.txTimeouts;
-      portStopTx(p);
-      return kBtTx;
+      return timedOut();
     }
     if (p.rxOn) (void)portPoll(p);
     hw.udelay(hw.ctx, 5);
