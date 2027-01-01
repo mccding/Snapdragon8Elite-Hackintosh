@@ -41,6 +41,19 @@ namespace awdl {
 constexpr uint32_t kAwdlVdevId = 1u;
 constexpr uint32_t kVdevSubtypeP2pDevice = 1u;
 constexpr uint32_t kMonVdevId = 2u;
+constexpr uint32_t kAwdlHwdpVdevId = 3u;
+constexpr uint32_t kAwdlHwdpMaxInFlightMgmt = 8u;
+constexpr uint32_t kAwdlHwdpIdleTimeoutMs = 3000u;
+constexpr uint32_t kAwdlHwdpStaBusyIdleTimeoutMs = 1000u;
+constexpr uint32_t kAwdlHwdpPeerStickyMs = 2000u;
+constexpr uint32_t kAwdlHwdpBringupCooldownMs = 2000u;
+constexpr uint32_t kAwdlBulkPeersMax = 4u;
+constexpr uint32_t kAwdlBulkWindowMs = 2000u;
+constexpr uint32_t kAwdlBulkMinFrames = 6u;
+constexpr uint32_t kAwdlBulkMinBytes = 8192u;
+constexpr uint32_t kAwdlHwdpCmdTimeoutMs = 300u;
+constexpr uint32_t kAwdlHwdpDrainTimeoutMs = 150u;
+constexpr uint32_t kAwdlHwdpBmissMax = 65535u;
 constexpr uint32_t kWmiVdevTypeMonitor = 4u;
 constexpr uint32_t kWmiVdevSubtypeMonitor = 0u;
 constexpr uint32_t kMonFallbackFreqMhz = 5745u;
@@ -61,10 +74,13 @@ constexpr uint32_t kWbmRelInfo0SwIdleMsduLink = 0x44u;
 constexpr uint32_t kHttSelWordInfo2 = 11u;
 constexpr uint32_t kHttSelWordInfo3 = 16u;
 constexpr uint32_t kHttRxSelFlags1ActionAll = 0x7e00u;
+constexpr uint32_t kHttRxSelFlags1ActionMoOnly = 0x4800u;  // MO_ACTION(BIT11)|MO_ACTION_NOACK(BIT14) only; never steals FP ADDBA_RESP!
 constexpr uint32_t kHttRxSelFlags3MoData = (1u << 20) | (1u << 23);
 constexpr uint32_t kHttRxSelMonStatusTlvs =
     (1u << 0) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 12);
+constexpr uint32_t kHttRxSelInfo1MgmtLen = (7u << 16);
 constexpr uint32_t kHttRxSelInfo1MgmtDataLen = (7u << 16) | (7u << 22);
+constexpr uint32_t kHttRxSelInfo2LogMgmt = (1u << 17);
 constexpr uint32_t kHttRxSelInfo2LogMgmtData = (1u << 17) | (1u << 19);
 constexpr uint32_t kHttRxSelInfo3PktTlvOff1 = 1u | (1u << 1);
 
@@ -91,6 +107,7 @@ constexpr uint32_t kVdevSettleMs = 40u;
 constexpr uint32_t kRocGapAssocMs = 200u;
 constexpr uint32_t kRocGapIdleMs = 150u;
 constexpr uint32_t kPreemptCooldownMs = 80u;
+constexpr uint32_t kPreemptStaDataCooldownMs = 1500u;
 constexpr uint32_t kRocStartTimeoutMs = 500u;
 constexpr uint32_t kRocStopTimeoutMs = 200u;
 constexpr uint32_t kVdevDeleteTimeoutMs = 300u;
@@ -114,8 +131,8 @@ constexpr uint32_t kAwdlDataHdrBytes = 6u;   // {0x03, 0x04, seq_le16[2], 0x00, 
 constexpr uint32_t kAwdlLlcSnapBytes = 8u;
 constexpr uint32_t kAwdlActionDedupSlots = 16u;
 constexpr uint64_t kAwdlActionDedupWindowMs = 50u;
-constexpr uint32_t kAwdlTxRingSlots = 64u;
-constexpr uint32_t kAwdlRxRingSlots = 64u;
+constexpr uint32_t kAwdlTxRingSlots = 2048u;
+constexpr uint32_t kAwdlRxRingSlots = 512u;
 constexpr uint32_t kAwdlAfTxSlots = 16u;
 constexpr uint32_t kAwdlPeerStaleMs = 20000u;
 
@@ -126,7 +143,7 @@ constexpr uint8_t kBaActDelba = 2u;
 constexpr uint32_t kBaAddbaFrameBytes = 33u;
 constexpr uint32_t kBaDelbaFrameBytes = 30u;
 constexpr uint32_t kBaRxQueueSlots = 16u;
-constexpr uint32_t kBaRxExpiryMs = 400u;
+constexpr uint32_t kBaRxExpiryMs = 800u;
 constexpr uint32_t kBaGateDeadlineMs = 400u;
 constexpr uint32_t kBaDedupWindowMs = 1000u;
 constexpr uint32_t kBaBackoffFastMs = 300u;
@@ -332,6 +349,9 @@ struct AwdlCoexPolicy {
     return len <= 128u;
   }
 
+  // Coex hold predicate: AirDrop TCP port 8770 or bulk TCP/UDP payload (> 512 B).
+  // NEVER matches arbitrary ephemeral TCP SYN (background rapportd/sharingd probes across nearby
+  // Apple devices) and NEVER directly triggers HWDP vdev 3 bringup (gated strictly by hasBulkPeer).
   static PIANO_AWDL_ENG_NOINLINE bool isXferTriggerEth(const uint8_t *eth, uint32_t len)
   {
     if (!eth || len < 14u + 40u || (eth[0] & 0x01u) != 0u) return false;
@@ -342,8 +362,7 @@ struct AwdlCoexPolicy {
       const uint8_t *tcp = ip6 + 40u;
       const uint16_t sport = uint16_t((uint16_t(tcp[0]) << 8u) | tcp[1]);
       const uint16_t dport = uint16_t((uint16_t(tcp[2]) << 8u) | tcp[3]);
-      const uint8_t flags = tcp[13];
-      if ((flags & 0x02u) != 0u || sport == 8770u || dport == 8770u || len > 512u) return true;
+      if (sport == 8770u || dport == 8770u || len > 512u) return true;
     } else if (ip6[6] == 17u && len > 512u) {
       return true;
     }
@@ -360,7 +379,8 @@ inline bool isAwdlDataFrame(const uint8_t *frame, uint32_t length)
   if (sub != 0x00u && sub != 0x80u) return false;
   if ((frame[1] & 0x43u) != 0u) return false;
   if (!bytesEqual(frame + 16u, kPianoAwdlBssid, 6u)) return false;
-  const uint32_t hdrBytes = (sub == 0x80u) ? 26u : 24u;
+  uint32_t hdrBytes = (sub == 0x80u) ? 26u : 24u;
+  if (sub == 0x80u && (frame[1] & 0x80u) != 0u) hdrBytes += 4u;  // +HTC Control
   if (length < hdrBytes + kAwdlLlcSnapBytes) return false;
   if (bytesEqual(frame + hdrBytes, kAwdlLlcSnap, kAwdlLlcSnapBytes)) {
     return length >= hdrBytes + kAwdlLlcSnapBytes + NW_AWDL_DATA_SUBHDR_LEN;
@@ -411,6 +431,42 @@ inline PIANO_AWDL_ENG_NOINLINE uint32_t encapEthToDot11Data(const uint8_t *eth,
   return total;
 }
 
+// IEEE 802.3 length-framed Apple AWDL encapsulation for HAL_TCL_ENCAP_TYPE_ETHERNET (2):
+//   [DA 6B][SA 6B][len_be16 <= 1500][AA AA 03 00 17 F2 08 00][03 04 seq_le16 00 00 ethertype_be16][payload]
+// Because awdl0 MTU is 1484 B, 8B SNAP + 8B AWDL subheader + payload <= 1500 (0x05dc), so IEEE 802.3 / TCL
+// hardware preserves the Apple LLC/SNAP payload verbatim while engaging the full ETHERNET TQM A-MPDU/A-MSDU path.
+inline PIANO_AWDL_ENG_NOINLINE uint32_t encapEthToAwdl8023(const uint8_t *eth,
+                                                           uint32_t ethLen,
+                                                           const uint8_t selfMac[6],
+                                                           uint16_t seq12,
+                                                           uint8_t *out,
+                                                           uint32_t cap)
+{
+  if (!eth || !selfMac || !out || ethLen < 14u || ethLen > kAwdlEthMax) return 0u;
+  const uint32_t payloadLen = ethLen - 14u;
+  const uint32_t llcLen = kAwdlLlcSnapBytes + kAwdlDataHdrBytes + 2u + payloadLen;
+  if (llcLen > 1500u) return 0u;
+  const uint32_t total = 14u + llcLen;
+  if (total > cap) return 0u;
+
+  piano_awdl_memcpy(out + 0u, eth, 6u);
+  piano_awdl_memcpy(out + 6u, selfMac, 6u);
+  out[12] = uint8_t((llcLen >> 8u) & 0xffu);
+  out[13] = uint8_t(llcLen & 0xffu);
+  uint8_t *p = out + 14u;
+  piano_awdl_memcpy(p, kAwdlLlcSnap, kAwdlLlcSnapBytes);
+  p += kAwdlLlcSnapBytes;
+  p[0] = 0x03u;
+  p[1] = 0x04u;
+  putLe16(p + 2u, seq12);
+  p[4] = 0x00u;
+  p[5] = 0x00u;
+  p[6] = eth[12];
+  p[7] = eth[13];
+  if (payloadLen > 0u) piano_awdl_memcpy(p + 8u, eth + 14u, payloadLen);
+  return total;
+}
+
 inline PIANO_AWDL_ENG_NOINLINE uint32_t decapDot11DataToEth(const uint8_t *frame,
                                                              uint32_t length,
                                                              uint8_t *ethOut,
@@ -450,6 +506,8 @@ struct AwdlBaRxEvent {
   uint8_t tid = 0;
   uint8_t immediate = 0;
   uint8_t initiator = 0;
+  uint8_t counted = 0;
+  uint8_t reoDone = 0;
   uint16_t status = 0;
   uint16_t winSz = 0;
   uint16_t ssn = 0;
@@ -471,6 +529,11 @@ struct AwdlBaManager {
   uint32_t reqTx = 0;
   uint32_t respRx = 0;
   uint32_t delbaRx = 0;
+  uint16_t lastRespStatus = 0xffffu;
+  uint16_t lastRespWin = 0u;
+  uint8_t lastRespTid = 0xffu;
+  uint8_t lastRespImmed = 0u;
+  uint8_t lastRespToken = 0u;
   uint64_t baListenUntilMs = 0;
   uint64_t baListenAfterMs = 0;
 
@@ -579,7 +642,7 @@ struct AwdlBaManager {
     out[24] = kBaCategory;
     out[25] = action;
     out[26] = token;
-    const uint16_t bap = uint16_t(0x0002u | ((uint16_t(tid) & 0x0fu) << 2u) | ((winSz & 0x3ffu) << 6u));
+    const uint16_t bap = uint16_t(0x0003u | ((uint16_t(tid) & 0x0fu) << 2u) | ((winSz & 0x3ffu) << 6u));
     if (action == kBaActReq) {
       putLe16(out + 27u, bap);
       putLe16(out + 29u, 0u);
@@ -622,8 +685,7 @@ struct AwdlBaManager {
   {
     if (!frame || len < kBaDelbaFrameBytes) return false;
     if ((frame[0] & 0xfcu) != 0xd0u || frame[24] != kBaCategory) return false;
-    const uint8_t actPeek = frame[25];
-    if (actPeek != kBaActResp && !bytesEqual(frame + 16u, kPianoAwdlBssid, 6u)) return false;
+    if (!bytesEqual(frame + 16u, kPianoAwdlBssid, 6u)) return false;
 
     while (rxCount > 0u && nowMs >= rxQ[rxHead].receivedMs &&
            (nowMs - rxQ[rxHead].receivedMs) > kBaRxExpiryMs) {
@@ -672,44 +734,65 @@ struct AwdlBaManager {
                      EnsurePeerFn ensurePeerHook, SetupReoFn setupReo, TxMgmtFn txMgmt)
   {
     while (rxCount > 0u) {
-      const AwdlBaRxEvent ev = rxQ[rxHead];
-      rxHead = (rxHead + 1u) % kBaRxQueueSlots;
-      --rxCount;
-      if (!protoEnabled || nowMs < ev.receivedMs || (nowMs - ev.receivedMs) > kBaRxExpiryMs) {
+      AwdlBaRxEvent &headRef = rxQ[rxHead];
+      const uint32_t headIdx = rxHead;
+      if (!protoEnabled || nowMs < headRef.receivedMs || (nowMs - headRef.receivedMs) > kBaRxExpiryMs) {
+        rxHead = (rxHead + 1u) % kBaRxQueueSlots;
+        --rxCount;
         continue;
       }
-      if (ev.action == kBaActResp) {
-        ++respRx;
-        const int pidx = findPeer(ev.sa);
-        if (pidx >= 0 && ev.tid == 0u && ev.immediate && ev.winSz > 0u && ev.winSz <= 64u &&
-            ev.status == kBaStatusSuccess) {
-          AwdlBaPeer &peer = peers[pidx];
-          if (!peer.kickoutPending && peer.baTxSent && ev.token == peer.baTxToken &&
-              ev.receivedMs >= peer.baTxLastMs && (ev.receivedMs - peer.baTxLastMs) <= kBaRxExpiryMs) {
-            peer.baTxOk = 1u;
+      if (headRef.action != kBaActReq) {
+        const AwdlBaRxEvent ev = headRef;
+        rxHead = (rxHead + 1u) % kBaRxQueueSlots;
+        --rxCount;
+        if (ev.action == kBaActResp) {
+          ++respRx;
+          lastRespStatus = ev.status;
+          lastRespWin = ev.winSz;
+          lastRespTid = ev.tid;
+          lastRespImmed = ev.immediate;
+          lastRespToken = ev.token;
+          const int pidx = findPeer(ev.sa);
+          if (pidx >= 0 && ev.tid == 0u && ev.immediate && ev.winSz > 0u && ev.winSz <= 64u &&
+              ev.status == kBaStatusSuccess) {
+            AwdlBaPeer &peer = peers[pidx];
+            if (!peer.kickoutPending && peer.baTxSent && ev.token == peer.baTxToken &&
+                ev.receivedMs >= peer.baTxLastMs && (ev.receivedMs - peer.baTxLastMs) <= kBaRxExpiryMs) {
+              peer.baTxOk = 1u;
+            }
           }
+          continue;
         }
-        continue;
-      }
-      if (ev.action == kBaActDelba) {
-        ++delbaRx;
-        const int pidx = findPeer(ev.sa);
-        if (pidx >= 0) {
-          AwdlBaPeer &peer = peers[pidx];
-          if (ev.initiator) {
-            peer.baRxOk = 0u;
-          } else {
-            peer.baTxOk = 0u;
-            peer.baTxSent = 0u;
-            peer.baAttempts = 0u;
-            peer.baTxFirstMs = 0u;
+        if (ev.action == kBaActDelba) {
+          ++delbaRx;
+          const int pidx = findPeer(ev.sa);
+          if (pidx >= 0) {
+            AwdlBaPeer &peer = peers[pidx];
+            if (ev.initiator) {
+              peer.baRxOk = 0u;
+            } else {
+              peer.baTxOk = 0u;
+              peer.baTxSent = 0u;
+              peer.baAttempts = 0u;
+              peer.baTxFirstMs = 0u;
+            }
           }
+          continue;
         }
         continue;
       }
       // ADDBA Request: verify unicast/immediate/REO setup BEFORE building ADDBA Response.
-      ++reqRx;
-      if ((ev.sa[0] & 0x01u) != 0u) continue;
+      // Preserve head entry on transient txMgmt failure so the next 250us turn retries instead of losing BA64.
+      if (!headRef.counted) {
+        headRef.counted = 1u;
+        ++reqRx;
+      }
+      const AwdlBaRxEvent ev = headRef;
+      if ((ev.sa[0] & 0x01u) != 0u) {
+        rxHead = (rxHead + 1u) % kBaRxQueueSlots;
+        --rxCount;
+        continue;
+      }
       const uint16_t win = (ev.winSz > 0u && ev.winSz < 64u) ? ev.winSz : 64u;
       const int pidx = ensurePeerHook(ev.sa);
       bool ready = (ev.immediate != 0u) && (pidx >= 0) && !peers[pidx].kickoutPending;
@@ -720,8 +803,9 @@ struct AwdlBaManager {
                     peer.baRxSsn == ev.ssn && peer.baRxWin == win &&
                     nowMs >= peer.baRxMs && (nowMs - peer.baRxMs) < kBaDedupWindowMs;
       }
-      if (ready && !duplicate) {
+      if (ready && !duplicate && !ev.reoDone) {
         ready = setupReo(ev.sa, ev.tid, win, ev.ssn);
+        if (ready && rxCount > 0u && rxHead == headIdx) rxQ[headIdx].reoDone = 1u;
       }
       const int pidxCheck = findPeer(ev.sa);
       ready = ready && (pidxCheck >= 0) && (pidxCheck == pidx) && !peers[pidxCheck].kickoutPending;
@@ -732,6 +816,10 @@ struct AwdlBaManager {
       const uint32_t rlen = buildAddbaAction(resp, ev.sa, selfMac, ev.bssid, kBaActResp,
                                              ev.token, status, ev.tid, win, 0u, seq);
       if (txMgmt(resp, rlen)) {
+        if (rxCount > 0u && rxHead == headIdx) {
+          rxHead = (rxHead + 1u) % kBaRxQueueSlots;
+          --rxCount;
+        }
         ++respTx;
         if (ready && findPeer(ev.sa) == pidx && !peers[pidx].kickoutPending) {
           AwdlBaPeer &peer = peers[pidx];
@@ -742,6 +830,8 @@ struct AwdlBaManager {
           peer.baRxWin = win;
           peer.baRxMs = nowMs;
         }
+      } else {
+        break;  // keep ADDBA Request queued for immediate retry on next turn
       }
     }
   }
@@ -1052,30 +1142,39 @@ inline uint32_t buildMonVdevStart(WmiWriter &w, uint8_t *buf, uint32_t cap, uint
   return assocBuildVdevStart(w, buf, cap, s);
 }
 
-inline uint32_t buildAwdlRxSelectionHostBuf(uint8_t *at, uint32_t cap, uint32_t radio, bool enableAwdl)
+inline uint32_t buildAwdlRxSelectionHostBuf(uint8_t *at, uint32_t cap, uint32_t radio, bool enableAwdl,
+                                            bool actionOnly = false, bool moOnly = true)
 {
   const uint32_t n = httBuildRxSelection(at, cap, radio);
   if (!n || !enableAwdl) return n;
-  dpdetail::put32(at + 4u, dpdetail::get32(at + 4u) | kHttRxSelInfo1MgmtDataLen);
-  dpdetail::put32(at + 4u * 3u, kHttRxSelFlags1ActionAll);
-  dpdetail::put32(at + 4u * 5u, dpdetail::get32(at + 4u * 5u) | kHttRxSelFlags3MoData);
-  dpdetail::put32(at + 4u * kHttSelWordInfo2, kHttRxSelInfo2LogMgmtData);
+  dpdetail::put32(at + 4u, dpdetail::get32(at + 4u) | (actionOnly ? kHttRxSelInfo1MgmtLen : kHttRxSelInfo1MgmtDataLen));
+  dpdetail::put32(at + 4u * 3u, moOnly ? kHttRxSelFlags1ActionMoOnly : kHttRxSelFlags1ActionAll);
+  if (!actionOnly) {
+    dpdetail::put32(at + 4u * 5u, dpdetail::get32(at + 4u * 5u) | kHttRxSelFlags3MoData);
+  }
+  dpdetail::put32(at + 4u * kHttSelWordInfo2, actionOnly ? kHttRxSelInfo2LogMgmt : kHttRxSelInfo2LogMgmtData);
   return n;
 }
 
-inline uint32_t buildAwdlRxSelectionMonStatus(uint8_t *at, uint32_t cap, uint32_t radio, bool enableAwdl)
+inline uint32_t buildAwdlRxSelectionMonStatus(uint8_t *at, uint32_t cap, uint32_t radio, bool enableAwdl,
+                                              bool actionOnly = false, bool moOnly = true,
+                                              bool keepRxMonOnReset = true)
 {
   const uint32_t bytes = kHttRxSelectionWords * 4u;
   if (!at || cap < bytes) return 0u;
   piano_awdl_memset(at, 0, bytes);
   dpdetail::put32(at + 0u,
                   kHttMsgRxRingSelectionCfg | ((radio + 1u) & 0xffu) << 8u |
-                      kHttRingRxdmaMonitorStatus << 16u | kHttRxSelRxMon);
-  dpdetail::put32(at + 4u, (kRxBufferBytes & 0xffffu) | (enableAwdl ? kHttRxSelInfo1MgmtDataLen : 0u));
-  dpdetail::put32(at + 4u * 3u, enableAwdl ? kHttRxSelFlags1ActionAll : 0u);
-  dpdetail::put32(at + 4u * 5u, enableAwdl ? kHttRxSelFlags3MoData : 0u);
+                      kHttRingRxdmaMonitorStatus << 16u |
+                      ((enableAwdl || keepRxMonOnReset) ? kHttRxSelRxMon : 0u));
+  dpdetail::put32(at + 4u,
+                  (kRxBufferBytes & 0xffffu) |
+                      (enableAwdl ? (actionOnly ? kHttRxSelInfo1MgmtLen : kHttRxSelInfo1MgmtDataLen) : 0u));
+  dpdetail::put32(at + 4u * 3u, enableAwdl ? (moOnly ? kHttRxSelFlags1ActionMoOnly : kHttRxSelFlags1ActionAll) : 0u);
+  dpdetail::put32(at + 4u * 5u, (enableAwdl && !actionOnly) ? kHttRxSelFlags3MoData : 0u);
   dpdetail::put32(at + 4u * 6u, enableAwdl ? kHttRxSelMonStatusTlvs : 0u);
-  dpdetail::put32(at + 4u * kHttSelWordInfo2, enableAwdl ? kHttRxSelInfo2LogMgmtData : 0u);
+  dpdetail::put32(at + 4u * kHttSelWordInfo2,
+                  enableAwdl ? (actionOnly ? kHttRxSelInfo2LogMgmt : kHttRxSelInfo2LogMgmtData) : 0u);
   dpdetail::put32(at + 4u * kHttSelWordInfo3, enableAwdl ? kHttRxSelInfo3PktTlvOff1 : 0u);
   return bytes;
 }
@@ -1130,11 +1229,14 @@ struct MonitorVdevEngine {
     uint8_t radio = 0;
     bool isMonStatus = false;
     bool enableAwdl = false;
+    bool actionOnly = false;
   };
 
   MonState state = MonState::kOff;
   uint8_t monMac[6] = {};
   bool macReady = false;
+  bool skipVdev = false;  // WCN7860 HTT-only RX filter mode (no HT20 WMI_VDEV_TYPE_MONITOR that throttles en0)
+  bool actionOnly = false; // When true, enables HTT 0x0c flags1=0x7e00 ACTION-only (no MO_DATA) during HWDP vdev 3
   bool vdevCreated = false;
   bool vdevStarted = false;
   bool vdevUp = false;
@@ -1178,7 +1280,7 @@ struct MonitorVdevEngine {
   }
 
   bool isActive() const { return state != MonState::kOff && state != MonState::kFailed; }
-  bool ownsErrDst() const { return vdevCreated && (vdevUp || httEnabled); }
+  bool ownsErrDst() const { return (vdevCreated && (vdevUp || httEnabled)) || (skipVdev && httEnabled); }
 
   void forceOff()
   {
@@ -1187,6 +1289,7 @@ struct MonitorVdevEngine {
     vdevStarted = false;
     vdevUp = false;
     httEnabled = false;
+    actionOnly = false;
     cmdInFlight = false;
     triedFallback = false;
     teardownToFail = false;
@@ -1240,7 +1343,8 @@ struct MonitorVdevEngine {
     return true;
   }
 
-  PIANO_AWDL_ENG_NOINLINE Action step(bool wantEnable, bool urgentTeardown, uint32_t prefFreqMhz, uint64_t nowMs)
+  PIANO_AWDL_ENG_NOINLINE Action step(bool wantEnable, bool urgentTeardown, uint32_t prefFreqMhz, uint64_t nowMs,
+                                      bool wantActionOnly = false)
   {
     Action act;
     if (state == MonState::kFailed) {
@@ -1267,10 +1371,16 @@ struct MonitorVdevEngine {
     const uint32_t timeoutMs = urgentTeardown ? kMonUrgentTimeoutMs : kMonCmdTimeoutMs;
     switch (state) {
     case MonState::kOff:
-      if (!wantEnable || urgentTeardown || !macReady) return act;
+      if (!wantEnable || urgentTeardown || (!skipVdev && !macReady)) return act;
       triedFallback = false;
       teardownToFail = false;
+      actionOnly = wantActionOnly;
       activeFreqMhz = prefFreqMhz ? prefFreqMhz : kMonFallbackFreqMhz;
+      if (skipVdev) {
+        state = MonState::kHttCfgHost0;
+        act = {Action::Kind::kSendHttCfg, 0u, 0u, false, true, actionOnly};
+        return act;
+      }
       state = MonState::kCreatePending;
       act.kind = Action::Kind::kSendVdevCreate;
       return act;
@@ -1310,30 +1420,35 @@ struct MonitorVdevEngine {
       act.kind = Action::Kind::kSendVdevUp;
       return act;
     case MonState::kHttCfgHost0:
-      act = {Action::Kind::kSendHttCfg, 0u, 0u, false, true};
+      act = {Action::Kind::kSendHttCfg, 0u, 0u, false, true, actionOnly};
       return act;
     case MonState::kHttCfgHost1:
-      act = {Action::Kind::kSendHttCfg, 0u, 1u, false, true};
+      act = {Action::Kind::kSendHttCfg, 0u, 1u, false, true, actionOnly};
       return act;
     case MonState::kHttCfgMon0:
-      act = {Action::Kind::kSendHttCfg, 0u, 0u, true, true};
+      act = {Action::Kind::kSendHttCfg, 0u, 0u, true, true, actionOnly};
       return act;
     case MonState::kHttCfgMon1:
-      act = {Action::Kind::kSendHttCfg, 0u, 1u, true, true};
+      act = {Action::Kind::kSendHttCfg, 0u, 1u, true, true, actionOnly};
       return act;
     case MonState::kActive:
+      if (skipVdev && wantEnable && !urgentTeardown && actionOnly != wantActionOnly) {
+        actionOnly = wantActionOnly;
+        state = MonState::kHttCfgHost0;
+        act = {Action::Kind::kSendHttCfg, 0u, 0u, false, true, actionOnly};
+      }
       return act;
     case MonState::kHttRestoreHost0:
-      act = {Action::Kind::kSendHttCfg, 0u, 0u, false, false};
+      act = {Action::Kind::kSendHttCfg, 0u, 0u, false, false, false};
       return act;
     case MonState::kHttRestoreHost1:
-      act = {Action::Kind::kSendHttCfg, 0u, 1u, false, false};
+      act = {Action::Kind::kSendHttCfg, 0u, 1u, false, false, false};
       return act;
     case MonState::kHttRestoreMon0:
-      act = {Action::Kind::kSendHttCfg, 0u, 0u, true, false};
+      act = {Action::Kind::kSendHttCfg, 0u, 0u, true, false, false};
       return act;
     case MonState::kHttRestoreMon1:
-      act = {Action::Kind::kSendHttCfg, 0u, 1u, true, false};
+      act = {Action::Kind::kSendHttCfg, 0u, 1u, true, false, false};
       return act;
     case MonState::kStopPending:
       if (!vdevStarted) {
@@ -1415,7 +1530,9 @@ struct MonitorVdevEngine {
         else if (state == MonState::kHttRestoreMon0) state = MonState::kHttRestoreMon1;
         else if (state == MonState::kHttRestoreMon1) {
           httEnabled = false;
-          state = vdevStarted ? MonState::kStopPending : (vdevUp ? MonState::kDownPending : MonState::kDeletePending);
+          state = vdevStarted ? MonState::kStopPending
+                              : (vdevUp ? MonState::kDownPending
+                                        : (vdevCreated ? MonState::kDeletePending : MonState::kOff));
         }
       }
       break;
@@ -1594,7 +1711,8 @@ inline PIANO_AWDL_ENG_NOINLINE uint32_t drainMonitorErrDst(Dp &dp, HttRx &rx, co
             if (len >= kDot11HeaderBytes && kRxDescBytes + pad + len <= kRxBufferBytes) {
               if (decap == kRxDecapRaw && len > 4u) len -= 4u;
               if (len >= kDot11HeaderBytes) {
-                onRaw(va + kRxDescBytes + pad, len);
+                const uint8_t *rf = va + kRxDescBytes + pad;
+                onRaw(rf, len);
                 ++mon.rawToAwdl;
               }
             }
@@ -1727,6 +1845,8 @@ struct P2pRocEngine {
   uint64_t lastMifTxMs = 0;
   uint64_t lastCh6RocMs = 0;
   uint64_t txSentAtMs = 0;
+  uint32_t maxTxInFlight = 1u;
+  uint32_t txInFlightCount = 0u;
   uint64_t preferredUntilMs = 0;
 
   uint32_t vdevCreates = 0;
@@ -1793,6 +1913,7 @@ struct P2pRocEngine {
     teardownWanted = false;
     urgentTeardown = false;
     txInFlight = false;
+    txInFlightCount = 0u;
     lastTxDescId = 0u;
     activeUserTxDescId = 0u;
     activeUserTxSeq = 0u;
@@ -1856,6 +1977,7 @@ struct P2pRocEngine {
     if (!macReady) return Action{};
     if (txInFlight && ctx.nowMs >= txSentAtMs + kTxTimeoutMs) {
       txInFlight = false;
+      txInFlightCount = 0u;
       activeUserTxDescId = 0u;
       activeUserTxSeq = 0u;
       ++txTimeouts;
@@ -1937,7 +2059,8 @@ struct P2pRocEngine {
     }
     if (state == RocState::kReadyIdle) {
       if (ctx.preempt != PreemptReason::kNone) {
-        const uint64_t hold = ctx.nowMs + kPreemptCooldownMs;
+        const uint32_t cd = (ctx.preempt == PreemptReason::kStaData) ? kPreemptStaDataCooldownMs : kPreemptCooldownMs;
+        const uint64_t hold = ctx.nowMs + cd;
         if (hold > nextRocAtMs) nextRocAtMs = hold;
         return Action{};
       }
@@ -1978,7 +2101,8 @@ struct P2pRocEngine {
     if (state == RocState::kRocStarting || state == RocState::kRocOnChannel) {
       if (ctx.preempt != PreemptReason::kNone) return makeStopAction(ctx.preempt, false);
       if (ctx.nowMs >= rocDeadlineMs) return makeStopAction(PreemptReason::kNone, true);
-      if (state == RocState::kRocOnChannel && ctx.hasTxBuf && !txInFlight && activeSocialIdx < 3u &&
+      const uint32_t cap = maxTxInFlight ? maxTxInFlight : 1u;
+      if (state == RocState::kRocOnChannel && ctx.hasTxBuf && txInFlightCount < cap && activeSocialIdx < 3u &&
           (ctx.txSocialMask & uint8_t(1u << activeSocialIdx)) != 0u) {
         if (ctx.wantedMode == kModeUserBridge && ctx.hasUserTx && ctx.userTxFreq == activeFreqMhz) {
           Action a;
@@ -2062,6 +2186,7 @@ struct P2pRocEngine {
       if (act.stopReason != PreemptReason::kNone) ++rocPreempted;
       return;
     case Action::Kind::kSendPsfTx:
+      ++txInFlightCount;
       txInFlight = true;
       lastTxDescId = act.descId;
       txSentAtMs = nowMs;
@@ -2074,6 +2199,7 @@ struct P2pRocEngine {
       ++awSeq;
       return;
     case Action::Kind::kSendMifTx:
+      ++txInFlightCount;
       txInFlight = true;
       lastTxDescId = act.descId;
       txSentAtMs = nowMs;
@@ -2083,6 +2209,7 @@ struct P2pRocEngine {
       ++dot11Seq;
       return;
     case Action::Kind::kSendUserTx:
+      ++txInFlightCount;
       txInFlight = true;
       lastTxDescId = act.descId;
       activeUserTxDescId = act.descId;
@@ -2187,15 +2314,867 @@ struct P2pRocEngine {
     if (!isActive() || (c.descId & kTxDescMask) != kTxDescBase) return false;
     if (c.status == kWmiMgmtTxStatusOk) ++txAcked;
     else ++txFailed;
-    if (c.descId == lastTxDescId) txInFlight = false;
+    if (txInFlightCount > 0u) --txInFlightCount;
+    if (c.descId == lastTxDescId && txInFlightCount == 0u) txInFlight = false;
+    else txInFlight = (txInFlightCount > 0u);
     return true;
   }
 };
 
+// ---- Phase 2B: WCN7860 Native TCL/REO HWDP VHT80 2x2 State Machine (Clean-Room) ----
+enum class AwdlTxRoute : uint8_t {
+  kMgmtTx = 0,
+  kHwdpTclBank1 = 1,
+};
+
+// Pitfall 3 guard: multicast/broadcast (including IPv6 mDNS multicast) MUST bypass TCL ADDRX_EN
+// and take WMI_MGMT_TX so discovery/AirDrop handshake never hits an AST lookup black hole.
+inline AwdlTxRoute awdlRouteTxFrame(const uint8_t *eth, uint32_t len, bool hwdpActive, bool peerReady)
+{
+  if (!eth || len < 14u) return AwdlTxRoute::kMgmtTx;
+  if ((eth[0] & 0x01u) != 0u) return AwdlTxRoute::kMgmtTx;
+  if (!hwdpActive || !peerReady) return AwdlTxRoute::kMgmtTx;
+  return AwdlTxRoute::kHwdpTclBank1;
+}
+
+inline bool awdlIsVht80Freq(uint32_t freqMhz)
+{
+  return freqMhz == 5180u || freqMhz == 5200u || freqMhz == 5220u || freqMhz == 5240u ||
+         freqMhz == 5745u || freqMhz == 5765u || freqMhz == 5785u || freqMhz == 5805u;
+}
+
+inline uint32_t awdlVht80CenterFreq(uint32_t freqMhz, uint8_t bwMhz)
+{
+  if (bwMhz < 80u) return freqMhz;
+  if (freqMhz == 5745u || freqMhz == 5765u || freqMhz == 5785u || freqMhz == 5805u) {
+    return 5775u;  // UNII-3 ch 149..161 (center ch 155, Opclass 128)
+  }
+  if (freqMhz == 5180u || freqMhz == 5200u || freqMhz == 5220u || freqMhz == 5240u) {
+    return 5210u;  // UNII-1 ch 36..48  (center ch 42, Opclass 128)
+  }
+  return freqMhz;
+}
+
+// VDEV_CREATE for HWDP vdev 3 with NON_MBSSID_AP flag (supports STA=2, AP=1, IBSS=3).
+inline uint32_t buildHwdpVdevCreate(WmiWriter &w, uint8_t *buf, uint32_t cap, uint32_t vdevId,
+                                    const uint8_t mac[6], uint32_t pdevId, uint32_t chains,
+                                    uint32_t vdevType = kWmiVdevTypeStation,
+                                    uint32_t vdevSubtype = kWmiVdevSubtypeNone)
+{
+  if (!mac || !wmiMacUsable(mac)) return 0u;
+  wmiBegin(w, buf, cap, kWmiCmdVdevCreate);
+  uint8_t *cmd = wmiStruct(w, kWmiTagVdevCreateCmd, 11u);
+  if (cmd) {
+    wmiPut(cmd, 0u, vdevId);
+    wmiPut(cmd, 1u, vdevType);
+    wmiPut(cmd, 2u, vdevSubtype);
+    for (uint32_t i = 0u; i < 6u; ++i) cmd[3u * 4u + i] = mac[i];
+    wmiPut(cmd, 5u, kWmiBandCount);
+    wmiPut(cmd, 6u, pdevId);
+    wmiPut(cmd, 9u, kWmiMbssidNonMbssidAp);
+    wmiPut(cmd, 10u, kWmiVdevStatsIdInvalid);
+  }
+  uint8_t *arr = wmiTlv(w, kWmiTagArrayStruct, kWmiBandCount * 16u);
+  if (arr) {
+    const uint32_t nss = chains ? chains : 1u;
+    for (uint32_t band = 0u; band < kWmiBandCount; ++band) {
+      uint8_t *entry = arr + band * 16u;
+      const uint32_t hdr = (3u * 4u) | ((uint32_t(kWmiTagVdevTxrxStreams) & 0xffffu) << kWmiTlvTagShift);
+      putLe32(entry, hdr);
+      wmiPut(entry + 4u, 0u, band);
+      wmiPut(entry + 4u, 1u, nss);
+      wmiPut(entry + 4u, 2u, nss);
+    }
+  }
+  return wmiEnd(w);
+}
+
+enum class HwdpState : uint8_t {
+  kIdle = 0,
+  kCreateVdev,
+  kVdevSettle,
+  kSetTxEncap,
+  kSetRxDecap,
+  kSetNss,
+  kSetPsRxWake,
+  kSetPsTxWake,
+  kSetPsPoll,
+  kSetPsOff,
+  kSetRoamOff,
+  kSetBmissMax,
+  kSetBmissFirst,
+  kSetBmissFinal,
+  kSetEarlyRxBmiss,
+  kSetBaMode,
+  kSetAmpduPerAc,
+  kSetRxFilter,
+  kSetSlotTime,
+  kSetProtMode,
+  kSetDynBwRts,
+  // Dual-peer WCN7860 vdev_start_delay bringup (STA vdev 3 + Anchor BSS peer + TDLS data peer):
+  //   1. Anchor BSS peer (anchorMac(), DEFAULT) -> wait HTT PEER_MAP -> ROUTING -> VDEV_START (bcn100) -> ANCHOR_ASSOC -> VDEV_UP
+  //   2. Data peer (peerMac, TDLS) -> wait PEER_MAP -> ROUTING -> 17x REO -> PEER_ASSOC -> AMPDU/CHWIDTH/NSS/PHYMODE -> AUTHORIZE -> ACTIVE
+  kCreateAnchorPeer,
+  kWaitAnchorMap,
+  kSetAnchorRouting,
+  kStartVdev,
+  kWaitStartResp,
+  kAssocAnchor,
+  kWaitAnchorAssocConf,
+  kVdevUp,
+  kCreatePeer,
+  kWaitPeerMap,
+  kSetPeerRouting,
+  kSetupReo,
+  kAssocPeer,
+  kWaitPeerAssocConf,
+  kSetPeerAmpdu,
+  kSetPeerChwidth,
+  kSetPeerNss,
+  kSetPeerPhymode,
+  kAuthorizePeer,
+  kActive,
+  // Strict teardown barrier:
+  //   DrainTx -> ReoLocal -> [DelbaWait] -> VDEV_DOWN -> PEER_DELETE(data) -> WaitPeerDel(RESP + HTT_UNMAP) ->
+  //   PEER_DELETE(anchor) -> WaitAnchorDel(RESP + HTT_UNMAP) -> VDEV_STOP -> WaitStopped -> VDEV_DELETE -> WaitVdevDel
+  kTeardownDrainTx,
+  kTeardownReo,
+  kTeardownDelbaWait,
+  kTeardownVdevDown,
+  kTeardownPeerDelete,
+  kTeardownWaitPeerDel,
+  kTeardownAnchorDelete,
+  kTeardownWaitAnchorDel,
+  kTeardownVdevStop,
+  kTeardownWaitStopped,
+  kTeardownVdevDelete,
+  kTeardownWaitVdevDel,
+};
+
+enum class HwdpOp : uint8_t {
+  kNone = 0,
+  kSendVdevCreate,
+  kSendSetTxEncapNative,
+  kSendSetRxDecapNative,
+  kSendSetNss,
+  kSendSetPsRxWake,
+  kSendSetPsTxWake,
+  kSendSetPsPoll,
+  kSendSetPsOff,
+  kSendSetRoamOff,
+  kSendSetBmissMax,
+  kSendSetBmissFirst,
+  kSendSetBmissFinal,
+  kSendSetEarlyRxBmiss,
+  kSendSetBaMode,
+  kSendSetAmpduPerAc,
+  kSendSetRxFilter,
+  kSendSetSlotTime,
+  kSendSetProtMode,
+  kSendSetDynBwRts,
+  kSendAnchorPeerCreate,
+  kSendAnchorRouting,
+  kSendVdevStart,
+  kSendAnchorAssoc,
+  kSendVdevUp,
+  kSendPeerCreateTdls,
+  kSendPeerRouting,
+  kSendSetupReo,
+  kSendPeerAssoc,
+  kSendSetPeerAmpdu,
+  kSendSetPeerChwidth,
+  kSendSetPeerNss,
+  kSendSetPeerPhymode,
+  kSendPeerAuthorize,
+  kTeardownReoLocal,
+  kSendVdevDown,
+  kSendPeerDelete,
+  kSendAnchorDelete,
+  kSendVdevStop,
+  kSendVdevDelete,
+};
+
+struct AwdlHwdpEngine {
+  HwdpState state = HwdpState::kIdle;
+  bool enabled = true;
+  bool vdevCreated = false;
+  bool vdevStarted = false;
+  bool vdevUp = false;
+  bool anchorCreated = false;
+  bool peerCreated = false;
+  bool peerAssociated = false;
+  bool delbaWaitPending = false;
+  bool peerDelRespSeen = false;
+  bool staPsSuspended = false;
+  bool peerSupportsVht80 = false;
+  uint8_t reqBwMhz = 80u;
+  uint8_t activeBwMhz = 0u;
+  uint8_t peerNss = 2u;
+  uint8_t reoTid = 0u;
+  uint32_t activeFreqMhz = 0u;
+  uint32_t activeCenterFreqMhz = 0u;
+  uint8_t selfMac[6] = {};
+  uint8_t peerMac[6] = {};
+  uint64_t stateEnteredMs = 0u;
+  uint64_t activeEnteredMs = 0u;
+  uint64_t lastChSwitchMs = 0u;
+  uint64_t lastActivityMs = 0u;
+  uint32_t bringups = 0u;
+  uint32_t teardowns = 0u;
+  uint32_t urgentTeardowns = 0u;
+  uint32_t chSwitches = 0u;
+  uint32_t staPsSuspendCount = 0u;
+  uint32_t staPsRestoreCount = 0u;
+  uint32_t cmdTimeouts = 0u;
+  uint64_t lastTeardownMs = 0u;
+  bool lastTeardownWasChSwitch = false;
+  uint32_t bringupCooldownMs = kAwdlHwdpBringupCooldownMs;
+
+  struct StepContext {
+    bool wantActive = false;
+    bool urgentStop = false;       // S2Idle sleep, en0 re-assoc, mode off, peer lost
+    bool staBusy = false;          // en0 scanning or in 4-way handshake (Pitfall 6)
+    bool staBulkIdleRelease = false; // en0 bulk transfer wants the radio back quickly once AWDL is idle
+    bool radioReady = true;        // true only once Monitor (vdev 2) & P2P ROC (vdev 1) are fully torn down
+    bool peerMapped = false;       // true once HTT_T2H PEER_MAP has arrived for current anchor or data peer
+    bool peerUnmapped = true;      // true once HTT_T2H PEER_UNMAP has arrived after WMI_PEER_DELETE
+    bool delbaDone = false;        // true once DELBA WMI_MGMT_TX completion returned during kTeardownDelbaWait
+    bool peerSupportsVht80 = true;
+    uint8_t peerNss = 2u;
+    uint32_t targetFreqMhz = 5745u;
+    uint32_t inFlightTcl = 0u;
+    const uint8_t *peerMac = nullptr;
+    uint64_t nowMs = 0u;
+  };
+
+  void reset() { *this = AwdlHwdpEngine{}; }
+
+  bool isIdle() const { return state == HwdpState::kIdle; }
+  bool isActive() const { return state == HwdpState::kActive; }
+  bool isTearingDown() const { return state >= HwdpState::kTeardownDrainTx; }
+  uint32_t vdevType() const { return kWmiVdevTypeStation; }
+  uint32_t vdevSubtype() const { return kWmiVdevSubtypeNone; }
+  uint32_t dataPeerType() const { return kWmiPeerTypeTdls; }
+  uint32_t wmiTxEncapType() const { return kWmiTxRxNativeWifi; }
+  uint32_t beaconIntervalTu() const { return 100u; }
+  const uint8_t *anchorMac() const { return kPianoAwdlBssid; }
+  const uint8_t *vdevUpBssid() const { return kPianoAwdlBssid; }
+  uint32_t bankConfig() const { return kDpBankAwdlNativeIdx; }
+  bool isPeerReady(const uint8_t mac[6]) const
+  {
+    return state == HwdpState::kActive && peerAssociated && mac && bytesEqual(mac, peerMac, 6u);
+  }
+  // Pitfall 2: never advertise TLV 0x11 + Opclass 128 unless 80 MHz HWDP is active.
+  bool shouldAdvertiseVht80() const { return state == HwdpState::kActive && activeBwMhz >= 80u; }
+
+  void beginTeardown(bool urgent, uint64_t nowMs, bool isChSwitch = false)
+  {
+    if (state == HwdpState::kIdle || isTearingDown()) return;
+    if (urgent) ++urgentTeardowns;
+    ++teardowns;
+    lastTeardownWasChSwitch = isChSwitch;
+    stateEnteredMs = nowMs;
+    if (peerCreated || peerAssociated || anchorCreated || vdevUp) {
+      state = HwdpState::kTeardownDrainTx;
+    } else if (vdevStarted) {
+      state = HwdpState::kTeardownVdevStop;
+    } else if (vdevCreated) {
+      state = HwdpState::kTeardownVdevDelete;
+    } else {
+      finishIdle(nowMs);
+    }
+  }
+
+  void finishIdle(uint64_t nowMs = 0u)
+  {
+    if (staPsSuspended) {
+      staPsSuspended = false;
+      ++staPsRestoreCount;
+    }
+    state = HwdpState::kIdle;
+    vdevCreated = false;
+    vdevStarted = false;
+    vdevUp = false;
+    anchorCreated = false;
+    peerCreated = false;
+    peerAssociated = false;
+    delbaWaitPending = false;
+    peerDelRespSeen = false;
+    reoTid = 0u;
+    activeBwMhz = 0u;
+    activeFreqMhz = 0u;
+    activeCenterFreqMhz = 0u;
+    activeEnteredMs = 0u;
+    lastChSwitchMs = 0u;
+    if (nowMs > 0u) lastTeardownMs = nowMs;
+    piano_awdl_memset(peerMac, 0, 6u);
+  }
+
+  // Hard reset on chip power-down / ladderReset() so rebooted firmware never sees stale vdev 3 state.
+  void forceIdle()
+  {
+    finishIdle(0u);
+    lastTeardownMs = 0u;
+    lastTeardownWasChSwitch = false;
+    stateEnteredMs = 0u;
+    lastActivityMs = 0u;
+  }
+
+  PIANO_AWDL_ENG_NOINLINE HwdpOp step(const StepContext &ctx)
+  {
+    if (!enabled) {
+      if (!isIdle()) beginTeardown(true, ctx.nowMs);
+    }
+    if (ctx.urgentStop && !isIdle() && !isTearingDown()) {
+      beginTeardown(true, ctx.nowMs);
+    }
+
+    switch (state) {
+    case HwdpState::kIdle:
+      if (!enabled || !ctx.wantActive || ctx.urgentStop || ctx.staBusy || !ctx.radioReady) return HwdpOp::kNone;
+      if (!lastTeardownWasChSwitch && lastTeardownMs > 0u && bringupCooldownMs > 0u &&
+          ctx.nowMs < lastTeardownMs + bringupCooldownMs) {
+        return HwdpOp::kNone;
+      }
+      if (!ctx.peerMac || !wmiMacUsable(ctx.peerMac) || !wmiMacUsable(selfMac)) return HwdpOp::kNone;
+      if (ctx.targetFreqMhz < 5000u) return HwdpOp::kNone;
+      lastTeardownWasChSwitch = false;
+      piano_awdl_memcpy(peerMac, ctx.peerMac, 6u);
+      activeFreqMhz = ctx.targetFreqMhz;
+      peerSupportsVht80 = ctx.peerSupportsVht80;
+      peerNss = (ctx.peerNss >= 2u) ? 2u : 1u;
+      activeBwMhz = (reqBwMhz >= 80u && peerSupportsVht80 && awdlIsVht80Freq(activeFreqMhz)) ? 80u : 20u;
+      activeCenterFreqMhz = awdlVht80CenterFreq(activeFreqMhz, activeBwMhz);
+      if (!staPsSuspended) {
+        staPsSuspended = true;
+        ++staPsSuspendCount;
+      }
+      state = HwdpState::kCreateVdev;
+      reoTid = 0u;
+      stateEnteredMs = ctx.nowMs;
+      lastActivityMs = ctx.nowMs;
+      ++bringups;
+      return HwdpOp::kSendVdevCreate;
+
+    case HwdpState::kCreateVdev: return HwdpOp::kSendVdevCreate;
+    case HwdpState::kVdevSettle:
+      if (ctx.nowMs < stateEnteredMs + 25u) return HwdpOp::kNone;
+      state = HwdpState::kSetTxEncap;
+      stateEnteredMs = ctx.nowMs;
+      return HwdpOp::kSendSetTxEncapNative;
+    case HwdpState::kSetTxEncap:      return HwdpOp::kSendSetTxEncapNative;
+    case HwdpState::kSetRxDecap:      return HwdpOp::kSendSetRxDecapNative;
+    case HwdpState::kSetNss:          return HwdpOp::kSendSetNss;
+    case HwdpState::kSetPsRxWake:     return HwdpOp::kSendSetPsRxWake;
+    case HwdpState::kSetPsTxWake:     return HwdpOp::kSendSetPsTxWake;
+    case HwdpState::kSetPsPoll:       return HwdpOp::kSendSetPsPoll;
+    case HwdpState::kSetPsOff:        return HwdpOp::kSendSetPsOff;
+    case HwdpState::kSetRoamOff:      return HwdpOp::kSendSetRoamOff;
+    case HwdpState::kSetBmissMax:     return HwdpOp::kSendSetBmissMax;
+    case HwdpState::kSetBmissFirst:   return HwdpOp::kSendSetBmissFirst;
+    case HwdpState::kSetBmissFinal:   return HwdpOp::kSendSetBmissFinal;
+    case HwdpState::kSetEarlyRxBmiss: return HwdpOp::kSendSetEarlyRxBmiss;
+    case HwdpState::kSetBaMode:       return HwdpOp::kSendSetBaMode;
+    case HwdpState::kSetAmpduPerAc:   return HwdpOp::kSendSetAmpduPerAc;
+    case HwdpState::kSetRxFilter:     return HwdpOp::kSendSetRxFilter;
+    case HwdpState::kSetSlotTime:     return HwdpOp::kSendSetSlotTime;
+    case HwdpState::kSetProtMode:     return HwdpOp::kSendSetProtMode;
+    case HwdpState::kSetDynBwRts:     return HwdpOp::kSendSetDynBwRts;
+    case HwdpState::kCreateAnchorPeer: return HwdpOp::kSendAnchorPeerCreate;
+    case HwdpState::kWaitAnchorMap:
+      if (ctx.peerMapped || ctx.nowMs >= stateEnteredMs + kAwdlHwdpCmdTimeoutMs) {
+        if (!ctx.peerMapped) ++cmdTimeouts;
+        state = HwdpState::kSetAnchorRouting;
+        stateEnteredMs = ctx.nowMs;
+        return HwdpOp::kSendAnchorRouting;
+      }
+      return HwdpOp::kNone;
+    case HwdpState::kSetAnchorRouting: return HwdpOp::kSendAnchorRouting;
+    case HwdpState::kStartVdev: return HwdpOp::kSendVdevStart;
+    case HwdpState::kWaitStartResp:
+      if (ctx.nowMs >= stateEnteredMs + kAwdlHwdpCmdTimeoutMs) {
+        ++cmdTimeouts;
+        beginTeardown(true, ctx.nowMs);
+      }
+      return HwdpOp::kNone;
+    case HwdpState::kAssocAnchor: return HwdpOp::kSendAnchorAssoc;
+    case HwdpState::kWaitAnchorAssocConf:
+      if (ctx.nowMs >= stateEnteredMs + kAwdlHwdpCmdTimeoutMs) {
+        ++cmdTimeouts;
+        state = HwdpState::kVdevUp;
+        stateEnteredMs = ctx.nowMs;
+        return HwdpOp::kSendVdevUp;
+      }
+      return HwdpOp::kNone;
+    case HwdpState::kVdevUp:     return HwdpOp::kSendVdevUp;
+    case HwdpState::kCreatePeer: return HwdpOp::kSendPeerCreateTdls;
+    case HwdpState::kWaitPeerMap:
+      if (ctx.peerMapped || ctx.nowMs >= stateEnteredMs + kAwdlHwdpCmdTimeoutMs) {
+        if (!ctx.peerMapped) ++cmdTimeouts;
+        state = HwdpState::kSetPeerRouting;
+        stateEnteredMs = ctx.nowMs;
+        return HwdpOp::kSendPeerRouting;
+      }
+      return HwdpOp::kNone;
+    case HwdpState::kSetPeerRouting: return HwdpOp::kSendPeerRouting;
+    case HwdpState::kSetupReo:       return HwdpOp::kSendSetupReo;
+    case HwdpState::kAssocPeer:      return HwdpOp::kSendPeerAssoc;
+    case HwdpState::kWaitPeerAssocConf:
+      if (ctx.nowMs >= stateEnteredMs + kAwdlHwdpCmdTimeoutMs) {
+        ++cmdTimeouts;
+        state = HwdpState::kSetPeerChwidth;
+        stateEnteredMs = ctx.nowMs;
+        return HwdpOp::kSendSetPeerChwidth;
+      }
+      return HwdpOp::kNone;
+    case HwdpState::kSetPeerAmpdu:   return HwdpOp::kSendSetPeerAmpdu;
+    case HwdpState::kSetPeerChwidth: return HwdpOp::kSendSetPeerChwidth;
+    case HwdpState::kSetPeerNss:     return HwdpOp::kSendSetPeerNss;
+    case HwdpState::kSetPeerPhymode: return HwdpOp::kSendSetPeerPhymode;
+    case HwdpState::kAuthorizePeer:  return HwdpOp::kSendPeerAuthorize;
+
+    case HwdpState::kActive: {
+      const bool peerChanged = ctx.wantActive && ctx.peerMac && wmiMacUsable(ctx.peerMac) &&
+                               !bytesEqual(ctx.peerMac, peerMac, 6u) &&
+                               ctx.nowMs >= lastActivityMs + kAwdlHwdpPeerStickyMs;
+      const bool freqChanged = ctx.wantActive && ctx.targetFreqMhz >= 5000u && ctx.targetFreqMhz != activeFreqMhz;
+      const uint32_t idleLimitMs = ctx.staBulkIdleRelease ? kAwdlHwdpStaBusyIdleTimeoutMs : kAwdlHwdpIdleTimeoutMs;
+      if (!ctx.wantActive && ctx.nowMs >= lastActivityMs + idleLimitMs) {
+        beginTeardown(false, ctx.nowMs, false);
+      } else if (peerChanged) {
+        beginTeardown(false, ctx.nowMs, false);
+      } else if (freqChanged && ctx.nowMs >= lastChSwitchMs + 500u) {
+        // Safe Pitfall #1 channel switch: WCN7860 asserts on VDEV_START if TDLS/anchor peers remain attached
+        // across VDEV_STOP. Tear down cleanly (DrainTx -> Reo -> VdevDown -> PeerDel -> AnchorDel -> VdevStop -> VdevDel)
+        // and let the next tick bring vdev 3 cleanly up on targetFreqMhz.
+        lastChSwitchMs = ctx.nowMs;
+        ++chSwitches;
+        beginTeardown(false, ctx.nowMs, true);
+        return HwdpOp::kNone;
+      }
+      return HwdpOp::kNone;
+    }
+
+    // Strict teardown barrier:
+    case HwdpState::kTeardownDrainTx:
+      if (ctx.inFlightTcl == 0u || ctx.nowMs >= stateEnteredMs + kAwdlHwdpDrainTimeoutMs) {
+        state = HwdpState::kTeardownReo;
+        stateEnteredMs = ctx.nowMs;
+        return HwdpOp::kTeardownReoLocal;
+      }
+      return HwdpOp::kNone;
+    case HwdpState::kTeardownReo:
+      return HwdpOp::kTeardownReoLocal;
+    case HwdpState::kTeardownDelbaWait:
+      if (ctx.delbaDone || ctx.nowMs >= stateEnteredMs + 30u) {
+        delbaWaitPending = false;
+        state = vdevUp ? HwdpState::kTeardownVdevDown
+                       : (peerCreated ? HwdpState::kTeardownPeerDelete
+                                      : (anchorCreated ? HwdpState::kTeardownAnchorDelete
+                                                       : (vdevStarted ? HwdpState::kTeardownVdevStop
+                                                                      : HwdpState::kTeardownVdevDelete)));
+        stateEnteredMs = ctx.nowMs;
+        if (state == HwdpState::kTeardownVdevDown) return HwdpOp::kSendVdevDown;
+        if (state == HwdpState::kTeardownPeerDelete) return HwdpOp::kSendPeerDelete;
+        if (state == HwdpState::kTeardownAnchorDelete) return HwdpOp::kSendAnchorDelete;
+        if (state == HwdpState::kTeardownVdevStop) return HwdpOp::kSendVdevStop;
+        return HwdpOp::kSendVdevDelete;
+      }
+      return HwdpOp::kNone;
+    case HwdpState::kTeardownVdevDown:
+      return HwdpOp::kSendVdevDown;
+    case HwdpState::kTeardownPeerDelete:
+      return HwdpOp::kSendPeerDelete;
+    case HwdpState::kTeardownWaitPeerDel:
+      if ((peerDelRespSeen && ctx.peerUnmapped) || ctx.nowMs >= stateEnteredMs + kAwdlHwdpCmdTimeoutMs) {
+        if (!(peerDelRespSeen && ctx.peerUnmapped)) ++cmdTimeouts;
+        peerDelRespSeen = false;
+        state = anchorCreated ? HwdpState::kTeardownAnchorDelete
+                              : (vdevStarted ? HwdpState::kTeardownVdevStop : HwdpState::kTeardownVdevDelete);
+        stateEnteredMs = ctx.nowMs;
+        return anchorCreated ? HwdpOp::kSendAnchorDelete
+                             : (vdevStarted ? HwdpOp::kSendVdevStop : HwdpOp::kSendVdevDelete);
+      }
+      return HwdpOp::kNone;
+    case HwdpState::kTeardownAnchorDelete:
+      return HwdpOp::kSendAnchorDelete;
+    case HwdpState::kTeardownWaitAnchorDel:
+      if ((peerDelRespSeen && ctx.peerUnmapped) || ctx.nowMs >= stateEnteredMs + kAwdlHwdpCmdTimeoutMs) {
+        if (!(peerDelRespSeen && ctx.peerUnmapped)) ++cmdTimeouts;
+        peerDelRespSeen = false;
+        state = vdevStarted ? HwdpState::kTeardownVdevStop : HwdpState::kTeardownVdevDelete;
+        stateEnteredMs = ctx.nowMs;
+        return vdevStarted ? HwdpOp::kSendVdevStop : HwdpOp::kSendVdevDelete;
+      }
+      return HwdpOp::kNone;
+    case HwdpState::kTeardownVdevStop:
+      return HwdpOp::kSendVdevStop;
+    case HwdpState::kTeardownWaitStopped:
+      if (ctx.nowMs >= stateEnteredMs + kAwdlHwdpCmdTimeoutMs) {
+        ++cmdTimeouts;
+        state = HwdpState::kTeardownVdevDelete;
+        stateEnteredMs = ctx.nowMs;
+        return HwdpOp::kSendVdevDelete;
+      }
+      return HwdpOp::kNone;
+    case HwdpState::kTeardownVdevDelete:
+      return HwdpOp::kSendVdevDelete;
+    case HwdpState::kTeardownWaitVdevDel:
+      if (ctx.nowMs >= stateEnteredMs + kAwdlHwdpCmdTimeoutMs) {
+        ++cmdTimeouts;
+        finishIdle(ctx.nowMs);
+      }
+      return HwdpOp::kNone;
+    }
+    return HwdpOp::kNone;
+  }
+
+  void onOpDone(HwdpOp op, bool ok, uint64_t nowMs)
+  {
+    stateEnteredMs = nowMs;
+    if (!ok && !isTearingDown()) {
+      beginTeardown(true, nowMs);
+      return;
+    }
+    switch (op) {
+    case HwdpOp::kSendVdevCreate:
+      vdevCreated = true;
+      state = HwdpState::kVdevSettle;
+      return;
+    case HwdpOp::kSendSetTxEncapNative: state = HwdpState::kSetRxDecap; return;
+    case HwdpOp::kSendSetRxDecapNative: state = HwdpState::kSetNss; return;
+    case HwdpOp::kSendSetNss:           state = HwdpState::kSetPsRxWake; return;
+    case HwdpOp::kSendSetPsRxWake:      state = HwdpState::kSetPsTxWake; return;
+    case HwdpOp::kSendSetPsTxWake:      state = HwdpState::kSetPsPoll; return;
+    case HwdpOp::kSendSetPsPoll:        state = HwdpState::kSetPsOff; return;
+    case HwdpOp::kSendSetPsOff:         state = HwdpState::kSetRoamOff; return;
+    case HwdpOp::kSendSetRoamOff:       state = HwdpState::kSetBmissMax; return;
+    case HwdpOp::kSendSetBmissMax:      state = HwdpState::kSetBmissFirst; return;
+    case HwdpOp::kSendSetBmissFirst:    state = HwdpState::kSetBmissFinal; return;
+    case HwdpOp::kSendSetBmissFinal:    state = HwdpState::kSetEarlyRxBmiss; return;
+    case HwdpOp::kSendSetEarlyRxBmiss:  state = HwdpState::kSetBaMode; return;
+    case HwdpOp::kSendSetBaMode:        state = HwdpState::kSetRxFilter; return;
+    case HwdpOp::kSendSetAmpduPerAc:    state = HwdpState::kSetRxFilter; return;
+    case HwdpOp::kSendSetRxFilter:      state = HwdpState::kSetSlotTime; return;
+    case HwdpOp::kSendSetSlotTime:      state = HwdpState::kSetProtMode; return;
+    case HwdpOp::kSendSetProtMode:      state = HwdpState::kSetDynBwRts; return;
+    case HwdpOp::kSendSetDynBwRts:      state = HwdpState::kCreateAnchorPeer; return;
+    case HwdpOp::kSendAnchorPeerCreate:
+      anchorCreated = true;
+      state = HwdpState::kWaitAnchorMap;
+      return;
+    case HwdpOp::kSendAnchorRouting:
+      state = HwdpState::kStartVdev;
+      return;
+    case HwdpOp::kSendVdevStart:
+      vdevStarted = true;
+      state = HwdpState::kWaitStartResp;
+      return;
+    case HwdpOp::kSendAnchorAssoc:
+      state = HwdpState::kWaitAnchorAssocConf;
+      return;
+    case HwdpOp::kSendVdevUp:
+      vdevUp = true;
+      state = HwdpState::kCreatePeer;
+      return;
+    case HwdpOp::kSendPeerCreateTdls:
+      peerCreated = true;
+      state = HwdpState::kWaitPeerMap;
+      return;
+    case HwdpOp::kSendPeerRouting:
+      reoTid = 0u;
+      state = HwdpState::kSetupReo;
+      return;
+    case HwdpOp::kSendSetupReo:
+      ++reoTid;
+      if (reoTid >= kStaTids) state = HwdpState::kAssocPeer;
+      return;
+    case HwdpOp::kSendPeerAssoc:
+      peerAssociated = true;
+      state = HwdpState::kWaitPeerAssocConf;
+      return;
+    case HwdpOp::kSendSetPeerAmpdu:     state = HwdpState::kSetPeerChwidth; return;
+    case HwdpOp::kSendSetPeerChwidth:   state = HwdpState::kSetPeerNss; return;
+    case HwdpOp::kSendSetPeerNss:       state = HwdpState::kSetPeerPhymode; return;
+    case HwdpOp::kSendSetPeerPhymode:   state = HwdpState::kAuthorizePeer; return;
+    case HwdpOp::kSendPeerAuthorize:
+      state = HwdpState::kActive;
+      if (!activeEnteredMs) activeEnteredMs = nowMs;
+      lastActivityMs = nowMs;
+      return;
+    case HwdpOp::kTeardownReoLocal:
+      if (delbaWaitPending) {
+        state = HwdpState::kTeardownDelbaWait;
+        return;
+      }
+      state = vdevUp ? HwdpState::kTeardownVdevDown
+                     : (peerCreated ? HwdpState::kTeardownPeerDelete
+                                    : (anchorCreated ? HwdpState::kTeardownAnchorDelete
+                                                     : (vdevStarted ? HwdpState::kTeardownVdevStop
+                                                                    : HwdpState::kTeardownVdevDelete)));
+      return;
+    case HwdpOp::kSendVdevDown:
+      vdevUp = false;
+      state = peerCreated ? HwdpState::kTeardownPeerDelete
+                          : (anchorCreated ? HwdpState::kTeardownAnchorDelete
+                                           : (vdevStarted ? HwdpState::kTeardownVdevStop
+                                                          : HwdpState::kTeardownVdevDelete));
+      return;
+    case HwdpOp::kSendPeerDelete:
+      peerCreated = false;
+      peerAssociated = false;
+      peerDelRespSeen = false;
+      state = ok ? HwdpState::kTeardownWaitPeerDel
+                 : (anchorCreated ? HwdpState::kTeardownAnchorDelete
+                                  : (vdevStarted ? HwdpState::kTeardownVdevStop : HwdpState::kTeardownVdevDelete));
+      return;
+    case HwdpOp::kSendAnchorDelete:
+      anchorCreated = false;
+      peerDelRespSeen = false;
+      state = ok ? HwdpState::kTeardownWaitAnchorDel
+                 : (vdevStarted ? HwdpState::kTeardownVdevStop : HwdpState::kTeardownVdevDelete);
+      return;
+    case HwdpOp::kSendVdevStop:
+      if (!ok) {
+        vdevStarted = false;
+        state = HwdpState::kTeardownVdevDelete;
+      } else {
+        state = HwdpState::kTeardownWaitStopped;
+      }
+      return;
+    case HwdpOp::kSendVdevDelete:
+      if (!ok) finishIdle(nowMs);
+      else state = HwdpState::kTeardownWaitVdevDel;
+      return;
+    case HwdpOp::kNone:
+      return;
+    }
+  }
+
+  bool onVdevStartResp(uint32_t vdevId, uint32_t status, uint64_t nowMs)
+  {
+    if (vdevId != kAwdlHwdpVdevId || state != HwdpState::kWaitStartResp) return false;
+    stateEnteredMs = nowMs;
+    if (status == kWmiVdevStartOk) state = HwdpState::kAssocAnchor;
+    else beginTeardown(true, nowMs);
+    return true;
+  }
+
+  bool onPeerAssocConf(uint32_t vdevId, uint64_t nowMs)
+  {
+    if (vdevId != kAwdlHwdpVdevId) return false;
+    if (state == HwdpState::kWaitAnchorAssocConf || state == HwdpState::kAssocAnchor) {
+      state = HwdpState::kVdevUp;
+      stateEnteredMs = nowMs;
+    } else if (state == HwdpState::kWaitPeerAssocConf || state == HwdpState::kAssocPeer) {
+      state = HwdpState::kSetPeerChwidth;
+      stateEnteredMs = nowMs;
+    }
+    return true;
+  }
+
+  bool onPeerDeleteResp(uint32_t vdevId, uint64_t nowMs)
+  {
+    if (vdevId != kAwdlHwdpVdevId) return false;
+    if (state == HwdpState::kTeardownWaitPeerDel || state == HwdpState::kTeardownPeerDelete) {
+      peerCreated = false;
+      peerAssociated = false;
+      peerDelRespSeen = true;
+      state = HwdpState::kTeardownWaitPeerDel;
+      stateEnteredMs = nowMs;
+    } else if (state == HwdpState::kTeardownWaitAnchorDel || state == HwdpState::kTeardownAnchorDelete) {
+      anchorCreated = false;
+      peerDelRespSeen = true;
+      state = HwdpState::kTeardownWaitAnchorDel;
+      stateEnteredMs = nowMs;
+    }
+    return true;
+  }
+
+  bool onVdevStopped(uint32_t vdevId, uint64_t nowMs)
+  {
+    if (vdevId != kAwdlHwdpVdevId) return false;
+    vdevStarted = false;
+    if (state == HwdpState::kTeardownWaitStopped || state == HwdpState::kTeardownVdevStop) {
+      state = HwdpState::kTeardownVdevDelete;
+      stateEnteredMs = nowMs;
+    }
+    return true;
+  }
+
+  bool onVdevDeleteResp(uint32_t vdevId, uint64_t nowMs)
+  {
+    if (vdevId != kAwdlHwdpVdevId) return false;
+    finishIdle(nowMs);
+    return true;
+  }
+
+  // Build the exact WCN7860 WMI command for an op (reusing WifiAssoc.h builders; zero GPL code).
+  PIANO_AWDL_ENG_NOINLINE uint32_t buildWmi(HwdpOp op, WmiWriter &w, uint8_t *buf, uint32_t cap,
+                                            uint32_t pdevId, uint32_t chains, uint64_t reoQueueBus) const
+  {
+    switch (op) {
+    case HwdpOp::kSendVdevCreate:
+      return buildHwdpVdevCreate(w, buf, cap, kAwdlHwdpVdevId, selfMac, pdevId, chains, vdevType(), vdevSubtype());
+    case HwdpOp::kSendSetTxEncapNative:
+      return assocBuildVdevSetParam(w, buf, cap, kAwdlHwdpVdevId, kWmiVdevParamTxEncapType, wmiTxEncapType());
+    case HwdpOp::kSendSetRxDecapNative:
+      return assocBuildVdevSetParam(w, buf, cap, kAwdlHwdpVdevId, kWmiVdevParamRxDecapType, kWmiTxRxNativeWifi);
+    case HwdpOp::kSendSetNss:
+      return assocBuildVdevSetParam(w, buf, cap, kAwdlHwdpVdevId, kWmiVdevParamNss, peerNss);
+    case HwdpOp::kSendSetPsRxWake:
+      return assocBuildStaPsParam(w, buf, cap, kAwdlHwdpVdevId, kWmiStaPsParamRxWakePolicy, kWmiStaPsRxWakePolicyWake);
+    case HwdpOp::kSendSetPsTxWake:
+      return assocBuildStaPsParam(w, buf, cap, kAwdlHwdpVdevId, kWmiStaPsParamTxWakeThreshold, kWmiStaPsTxWakeThresholdAlways);
+    case HwdpOp::kSendSetPsPoll:
+      return assocBuildStaPsParam(w, buf, cap, kAwdlHwdpVdevId, kWmiStaPsParamPspollCount, kWmiStaPsPspollCountNoMax);
+    case HwdpOp::kSendSetPsOff:
+      return assocBuildPowersaveOff(w, buf, cap, kAwdlHwdpVdevId);
+    case HwdpOp::kSendSetRoamOff:
+      return assocBuildVdevSetParam(w, buf, cap, kAwdlHwdpVdevId, kWmiVdevParamRoamFwOffload, 0u);
+    case HwdpOp::kSendSetBmissMax:
+      return assocBuildVdevSetParam(w, buf, cap, kAwdlHwdpVdevId, kWmiVdevParamBmissCountMax, kAwdlHwdpBmissMax);
+    case HwdpOp::kSendSetBmissFirst:
+      return assocBuildVdevSetParam(w, buf, cap, kAwdlHwdpVdevId, kWmiVdevParamBmissFirstBcnt, kAwdlHwdpBmissMax);
+    case HwdpOp::kSendSetBmissFinal:
+      return assocBuildVdevSetParam(w, buf, cap, kAwdlHwdpVdevId, kWmiVdevParamBmissFinalBcnt, kAwdlHwdpBmissMax);
+    case HwdpOp::kSendSetEarlyRxBmiss:
+      return assocBuildVdevSetParam(w, buf, cap, kAwdlHwdpVdevId, kWmiVdevParamEarlyRxTgtBmissNum, kAwdlHwdpBmissMax);
+    case HwdpOp::kSendSetBaMode:
+      // Match WifiSta.h (vdev 0) & upstream ath12k: Auto BA mode with AggrTrig=0 and NO AMPDU_PER_AC/PEER_AMPDU
+      // overrides so WCN7860 wal_ba automatically negotiates full 64-MPDU TX A-MPDU (txst=4) on vdev 3.
+      return assocBuildVdevSetParam(w, buf, cap, kAwdlHwdpVdevId, kWmiVdevParamBaMode, kWmiBaModeAuto);
+    case HwdpOp::kSendSetAmpduPerAc:
+      return assocBuildVdevSetParam(w, buf, cap, kAwdlHwdpVdevId, kWmiVdevParamAmpduPerAc, 0xfu);
+    case HwdpOp::kSendSetRxFilter:
+      return assocBuildVdevSetParam(w, buf, cap, kAwdlHwdpVdevId, kWmiVdevParamRejectAddba, 0u);
+    case HwdpOp::kSendSetSlotTime:
+      return assocBuildVdevSetParam(w, buf, cap, kAwdlHwdpVdevId, kWmiVdevParamAggrTrigEventEnable, 0u);
+    case HwdpOp::kSendSetProtMode:
+      return assocBuildVdevSetParam(w, buf, cap, kAwdlHwdpVdevId, kWmiVdevParamSgi, 1u);
+    case HwdpOp::kSendSetDynBwRts:
+      return assocBuildVdevSetParam(w, buf, cap, kAwdlHwdpVdevId, kWmiVdevParamLdpc, 1u);
+    case HwdpOp::kSendAnchorPeerCreate:
+      return assocBuildPeerCreateTyped(w, buf, cap, kAwdlHwdpVdevId, anchorMac(), kWmiPeerTypeDefault);
+    case HwdpOp::kSendAnchorRouting:
+      return assocBuildPeerSetParam(w, buf, cap, kAwdlHwdpVdevId, anchorMac(), kWmiPeerParamDefaultRouting,
+                                    kDpRxHashEnable | (kDpReoDestRing << 1));
+    case HwdpOp::kSendVdevStart: {
+      VdevStart vs;
+      vs.vdevId = kAwdlHwdpVdevId;
+      vs.freq = activeFreqMhz;
+      vs.centerFreq = activeCenterFreqMhz;
+      vs.mode = (activeBwMhz >= 80u) ? kWmiModeVht80 : kWmiModeHt20;
+      vs.allowHt = true;
+      vs.allowVht = (activeBwMhz >= 80u);
+      vs.allowHe = false;
+      vs.beaconIntervalTu = beaconIntervalTu();
+      vs.dtimPeriod = 1u;
+      vs.txStreams = peerNss;
+      vs.rxStreams = peerNss;
+      return assocBuildVdevStart(w, buf, cap, vs);
+    }
+    case HwdpOp::kSendVdevUp:
+      return assocBuildVdevUp(w, buf, cap, kAwdlHwdpVdevId, 1u, vdevUpBssid());
+    case HwdpOp::kSendPeerCreateTdls:
+      return assocBuildPeerCreateTyped(w, buf, cap, kAwdlHwdpVdevId, peerMac, dataPeerType());
+    case HwdpOp::kSendPeerRouting:
+      return assocBuildPeerSetParam(w, buf, cap, kAwdlHwdpVdevId, peerMac, kWmiPeerParamDefaultRouting,
+                                    kDpRxHashEnable | (kDpReoDestRing << 1));
+    case HwdpOp::kSendSetupReo:
+      // All 17 TIDs MUST start with window=1 (matching WifiSta.h & ath12k_dp_peer_setup); setting win=64, ssn=0
+      // before an ADDBA Request stalls REO for 100 ms (kDpReoAgingBeUs) on every non-zero SN or single drop.
+      // ADDBA Request upgrades the agreed TID to win=64 with the peer's real ev.ssn via ba.drainRxEvents().
+      return reoQueueBus ? assocBuildReorderQueueSetup(w, buf, cap, kAwdlHwdpVdevId, peerMac, reoTid, reoQueueBus, 1u)
+                         : 0u;
+    case HwdpOp::kSendAnchorAssoc:
+    case HwdpOp::kSendPeerAssoc: {
+      const bool isAnchor = (op == HwdpOp::kSendAnchorAssoc);
+      PeerAssoc pa;
+      pa.vdevId = kAwdlHwdpVdevId;
+      pa.aid = isAnchor ? 1u : 2u;
+      piano_awdl_memcpy(pa.peer, isAnchor ? anchorMac() : peerMac, 6u);
+      pa.capability = 0x0421u;
+      pa.listenInterval = 1u;
+      static constexpr uint8_t kRates5g[8] = {12, 18, 24, 36, 48, 72, 96, 108};
+      for (uint32_t i = 0u; i < 8u; ++i) pa.legacyRates[i] = kRates5g[i];
+      pa.legacyRateCount = 8u;
+      pa.qos = true;
+      pa.phyMode = (activeBwMhz >= 80u) ? kWmiModeVht80 : kWmiModeHt20;
+      pa.nss = peerNss;
+      pa.htFlags = kWmiPeerFlagQos | kWmiPeerFlagAuth | kWmiPeerFlagHt | kWmiPeerFlagLdpc | kWmiPeerFlagStbc |
+                   ((peerNss >= 2u) ? kWmiPeerFlagSpatialMux : 0u) |
+                   (activeBwMhz >= 80u ? (kWmiPeerFlag40 | kWmiPeerFlagVht | kWmiPeerFlag80) : 0u);
+      pa.htCaps = NW_AWDL_HT_CAPS_2SS | kDot11HtCapLdpc;
+      pa.maxMpdu = (activeBwMhz >= 80u) ? 1048575u : 65535u;
+      pa.mpduDensity = 0u;
+      pa.rateCaps = kWmiRcHt | kWmiRcSgi | kWmiRcCw40 | kWmiRcTxStbc | (1u << kWmiRcRxStbcShift) |
+                    ((peerNss >= 2u) ? kWmiRcDs : 0u);
+      const uint32_t nHt = (peerNss >= 2u) ? 16u : 8u;
+      for (uint32_t i = 0u; i < nHt; ++i) pa.htRates[i] = uint8_t(i);
+      pa.htRateCount = nHt;
+      if (activeBwMhz >= 80u) {
+        pa.vht = true;
+        pa.vhtCaps = 0x038001b2u;
+        pa.vhtRxMcs = (peerNss >= 2u) ? NW_AWDL_VHT_MCS_MAP_2SS_MCS9 : 0xfffeu;
+        pa.vhtTxMcs = pa.vhtRxMcs;
+        pa.vhtRxMaxRate = (peerNss >= 2u) ? NW_AWDL_VHT_MAX_RATE_867 : 433u;
+        pa.vhtTxMaxRate = pa.vhtRxMaxRate;
+        pa.vhtTxMaxMcsNss = 0u;
+      }
+      pa.needPtk4Way = false;
+      pa.needGtk2Way = false;
+      pa.pmf = false;
+      pa.newAssoc = true;
+      return assocBuildPeerAssoc(w, buf, cap, pa);
+    }
+    case HwdpOp::kSendSetPeerAmpdu:
+      return assocBuildPeerSetParam(w, buf, cap, kAwdlHwdpVdevId, peerMac, kWmiPeerParamAmpdu, 1u);
+    case HwdpOp::kSendSetPeerChwidth:
+      return assocBuildPeerSetParam(w, buf, cap, kAwdlHwdpVdevId, peerMac, kWmiPeerParamChwidth,
+                                    (activeBwMhz >= 80u) ? kWmiPeerChwidth80 : kWmiPeerChwidth20);
+    case HwdpOp::kSendSetPeerNss:
+      return assocBuildPeerSetParam(w, buf, cap, kAwdlHwdpVdevId, peerMac, kWmiPeerParamNss, peerNss);
+    case HwdpOp::kSendSetPeerPhymode:
+      return assocBuildPeerSetParam(w, buf, cap, kAwdlHwdpVdevId, peerMac, kWmiPeerParamPhymode,
+                                    (activeBwMhz >= 80u) ? kWmiModeVht80 : kWmiModeHt20);
+    case HwdpOp::kSendPeerAuthorize:
+      return assocBuildPeerSetParam(w, buf, cap, kAwdlHwdpVdevId, peerMac, kWmiPeerParamAuthorize, 1u);
+    case HwdpOp::kSendPeerDelete:
+      return assocBuildPeerDelete(w, buf, cap, kAwdlHwdpVdevId, peerMac);
+    case HwdpOp::kSendAnchorDelete:
+      return assocBuildPeerDelete(w, buf, cap, kAwdlHwdpVdevId, anchorMac());
+    case HwdpOp::kSendVdevDown:
+      return assocBuildVdevDown(w, buf, cap, kAwdlHwdpVdevId);
+    case HwdpOp::kSendVdevStop:
+      return assocBuildVdevStop(w, buf, cap, kAwdlHwdpVdevId);
+    case HwdpOp::kSendVdevDelete:
+      return buildP2pVdevDelete(w, buf, cap, kAwdlHwdpVdevId);
+    case HwdpOp::kTeardownReoLocal:
+    case HwdpOp::kNone:
+      return 0u;
+    }
+    return 0u;
+  }
+};
+
 // ---- Heap-Allocated Kernel Runtime Container for PianoWifi.cpp ----
+constexpr uint32_t kAwdlRetryRingSlots = 64u;
+constexpr uint8_t kAwdlMaxSwRetries = 5u;
+
+struct AwdlRetrySlot {
+  uint16_t len = 0;
+  uint8_t retries = 0;
+  uint8_t frame[kAwdlFrameMax];
+};
+
 struct AwdlEthSlot {
   uint16_t len = 0;
+  uint8_t ackCoalesced = 0;
+  uint8_t isPureAck = 0;
+  uint8_t isMgmtRoute = 0;
   uint64_t queuedMs = 0;
+  uint64_t queuedUs = 0;
   uint8_t frame[kAwdlEthMax];
 };
 
@@ -2261,6 +3240,64 @@ inline bool ucTcpKeysEqual(const AwdlUcTcpKey &a, const AwdlUcTcpKey &b)
          a.seq == b.seq && a.flags == b.flags && a.payloadLen == b.payloadLen;
 }
 
+// RFC-safe pure cumulative IPv6 TCP ACK key: zero payload, ACK-only (0x10), no SACK/MSS/WScale options.
+struct AwdlPureTcpAckKey {
+  uint8_t da[6] = {};
+  uint8_t sa[6] = {};
+  uint8_t src6[16] = {};
+  uint8_t dst6[16] = {};
+  uint16_t sport = 0;
+  uint16_t dport = 0;
+  uint32_t seq = 0;
+  uint32_t ack = 0;
+};
+
+inline bool extractPureTcpAck(const uint8_t *eth, uint32_t len, AwdlPureTcpAckKey &out)
+{
+  if (!eth || len < 14u + 40u + 20u) return false;
+  if ((eth[0] & 0x01u) != 0u) return false;
+  if (eth[12] != 0x86u || eth[13] != 0xddu) return false;
+  const uint8_t *ip6 = eth + 14u;
+  if ((ip6[0] >> 4u) != 6u || ip6[6] != 6u) return false;
+  const uint16_t ip6Plen = uint16_t((uint16_t(ip6[4]) << 8u) | ip6[5]);
+  const uint8_t *tcp = ip6 + 40u;
+  const uint32_t tcpHlen = uint32_t((tcp[12] >> 4u) & 0x0fu) * 4u;
+  if (tcpHlen < 20u || ip6Plen != tcpHlen || len < 14u + 40u + tcpHlen) return false;
+  // Pure ACK only: never touch SYN, FIN, RST, PSH, URG, ECE, or CWR.
+  if (tcp[13] != 0x10u) return false;
+  // Walk TCP options: allow ONLY EOL(0), NOP(1), and Timestamps(8, len 10); never coalesce SACK(5).
+  uint32_t off = 20u;
+  while (off < tcpHlen) {
+    const uint8_t kind = tcp[off];
+    if (kind == 0u) break;
+    if (kind == 1u) {
+      ++off;
+      continue;
+    }
+    if (kind == 8u && off + 10u <= tcpHlen && tcp[off + 1u] == 10u) {
+      off += 10u;
+      continue;
+    }
+    return false;
+  }
+  piano_awdl_memcpy(out.da, eth, 6u);
+  piano_awdl_memcpy(out.sa, eth + 6u, 6u);
+  piano_awdl_memcpy(out.src6, ip6 + 8u, 16u);
+  piano_awdl_memcpy(out.dst6, ip6 + 24u, 16u);
+  out.sport = uint16_t((uint16_t(tcp[0]) << 8u) | tcp[1]);
+  out.dport = uint16_t((uint16_t(tcp[2]) << 8u) | tcp[3]);
+  out.seq = (uint32_t(tcp[4]) << 24u) | (uint32_t(tcp[5]) << 16u) | (uint32_t(tcp[6]) << 8u) | tcp[7];
+  out.ack = (uint32_t(tcp[8]) << 24u) | (uint32_t(tcp[9]) << 16u) | (uint32_t(tcp[10]) << 8u) | tcp[11];
+  return true;
+}
+
+inline bool pureTcpAckSameFlow(const AwdlPureTcpAckKey &a, const AwdlPureTcpAckKey &b)
+{
+  return a.sport == b.sport && a.dport == b.dport && a.seq == b.seq &&
+         bytesEqual(a.da, b.da, 6u) && bytesEqual(a.sa, b.sa, 6u) &&
+         bytesEqual(a.src6, b.src6, 16u) && bytesEqual(a.dst6, b.dst6, 16u);
+}
+
 struct AwdlHwRuntime {
   bool configuredEnabled = false;
   uint32_t operMode = 0;
@@ -2291,8 +3328,149 @@ struct AwdlHwRuntime {
 
   uint32_t txPsf = 0, txMif = 0, rxPsf = 0, rxMif = 0, txData = 0, rxData = 0, rxDropped = 0;
   uint32_t rxActionDedupDrops = 0, rxRawActions = 0;
-  uint32_t txUcCount = 0, txGroupCount = 0, txUcPeerOnCount = 0, txTcpDedupDrops = 0;
+  uint32_t txUcCount = 0, txGroupCount = 0, txUcPeerOnCount = 0, txTcpDedupDrops = 0, txAckCoalesced = 0;
   uint32_t rxSelfEchoDrops = 0, rxThirdPartyDrops = 0;
+  uint32_t bulkUcCount = 0;
+  uint64_t bulkUcLastMs = 0;
+  uint8_t bulkUcPeer[6] = {};
+  uint32_t hwdpLockedFreqMhz = 0;
+  uint32_t hwdpPendingFreqMhz = 0;
+  uint64_t hwdpPendingFreqAtMs = 0;
+  uint64_t hwdpBaSettledMs = 0;
+  uint32_t hwdpPeerMapSeq = 0;
+  uint32_t hwdpReoRemoved = 0;
+  bool hwdpReoRemoveSent = false;
+  bool hwdpLowLatApplied = false;
+  uint8_t hwdpStaDozeApplied = 0;
+  uint8_t hwdpRateLevel = 0;
+  uint8_t hwdpRateApplied = 0xffu;
+  uint8_t hwdpRateBadStreak = 0;
+  uint8_t hwdpRateGoodStreak = 0;
+  uint64_t hwdpRateCheckMs = 0;
+  uint32_t hwdpRateLastAcked = 0, hwdpRateLastNotAcked = 0;
+  bool hwdpOnlyHeldAck = false;
+  uint32_t hwdpDelbaSent = 0;
+  uint32_t hwdpDelbaComplSeq = 0;
+  uint32_t hwdpTxAddbaEvt = 0, hwdpTxDelbaEvt = 0, hwdpTxAddbaLastSt = 0;
+  uint32_t hwdpFwTxRate = 0, hwdpFwTxFrames = 0, hwdpFwRetries = 0, hwdpFwFailures = 0;
+  uint32_t hwdpMgmtTxOk = 0, hwdpMgmtTxFail = 0, hwdpMgmtLastSt = 0;
+  uint32_t baTxComplOk = 0, baTxComplFail = 0, baTxLastSt = 0;
+  uint32_t hwdpMgmtRxAct = 0, hwdpMgmtRxBa = 0, hwdpDpRxAct = 0, hwdpDpRxBa = 0;
+  uint32_t rxMalformedActions = 0;
+  uint32_t hwdpKickouts = 0, hwdpRoamBmiss = 0;
+  bool hwdpKickoutPending = false;
+  uint16_t hwdpAnchorPeerId = 0xffffu;
+  uint16_t hwdpDataPeerId = 0xffffu;
+
+  struct BulkPeerSlot {
+    uint8_t mac[6] = {};
+    uint32_t frames = 0u;
+    uint32_t bytes = 0u;
+    uint64_t lastMs = 0u;
+    bool used = false;
+    bool qualified = false;
+  };
+  BulkPeerSlot bulkPeers[kAwdlBulkPeersMax];
+
+  void clearBulkPeers()
+  {
+    for (uint32_t i = 0u; i < kAwdlBulkPeersMax; ++i) bulkPeers[i] = BulkPeerSlot{};
+    bulkUcCount = 0u;
+    bulkUcLastMs = 0u;
+    piano_awdl_memset(bulkUcPeer, 0, 6u);
+  }
+
+  bool hasXferPeer(uint64_t nowMs, uint8_t outMac[6]) const
+  {
+    return hasBulkPeer(nowMs, outMac);
+  }
+
+  void noteBulkUc(const uint8_t peer[6], uint32_t len, uint64_t nowMs)
+  {
+    if (!peer || len <= 512u || (peer[0] & 0x01u) != 0u || !wmiMacUsable(peer)) return;
+    if (hwdp.isActive() && bytesEqual(peer, hwdp.peerMac, 6u)) {
+      hwdp.lastActivityMs = nowMs;
+    }
+    int slot = -1;
+    int freeSlot = -1;
+    int oldestSlot = -1;
+    uint64_t oldestMs = ~0ull;
+    for (uint32_t i = 0u; i < kAwdlBulkPeersMax; ++i) {
+      if (bulkPeers[i].used && bytesEqual(bulkPeers[i].mac, peer, 6u)) {
+        slot = int(i);
+        break;
+      }
+      if (!bulkPeers[i].used) {
+        if (freeSlot < 0) freeSlot = int(i);
+        continue;
+      }
+      if (hwdp.isActive() && bytesEqual(bulkPeers[i].mac, hwdp.peerMac, 6u)) continue;
+      if (bulkPeers[i].lastMs < oldestMs) {
+        oldestMs = bulkPeers[i].lastMs;
+        oldestSlot = int(i);
+      }
+    }
+    if (slot < 0) {
+      slot = freeSlot >= 0 ? freeSlot : (oldestSlot >= 0 ? oldestSlot : 0);
+      bulkPeers[slot] = BulkPeerSlot{};
+      piano_awdl_memcpy(bulkPeers[slot].mac, peer, 6u);
+      bulkPeers[slot].used = true;
+    }
+    BulkPeerSlot &s = bulkPeers[slot];
+    if (s.lastMs && nowMs > s.lastMs + kAwdlBulkWindowMs) {
+      s.frames = 0u;
+      s.bytes = 0u;
+      s.qualified = false;
+    }
+    ++s.frames;
+    s.bytes += len;
+    s.lastMs = nowMs;
+    if (s.frames >= kAwdlBulkMinFrames && s.bytes >= kAwdlBulkMinBytes) {
+      s.qualified = true;
+      piano_awdl_memcpy(bulkUcPeer, peer, 6u);
+      bulkUcCount = s.frames;
+      bulkUcLastMs = nowMs;
+    }
+  }
+
+  // Select the qualified bulk peer for HWDP vdev 3:
+  //   1. While HWDP is active, stay sticky on hwdp.peerMac while it has bulk activity within
+  //      kAwdlHwdpPeerStickyMs so background probes from a second Apple device can NEVER trigger peerChanged.
+  //   2. Otherwise, pick the freshest peer that has transferred >= kAwdlBulkMinFrames (>512 B) AND
+  //      >= kAwdlBulkMinBytes within kAwdlBulkWindowMs.
+  bool hasBulkPeer(uint64_t nowMs, uint8_t outMac[6]) const
+  {
+    auto peerLive = [&](const uint8_t mac[6]) -> bool {
+      return wmiMacUsable(mac) && (!protoInited || nw_awdl_proto_find_peer(&proto, mac) != nullptr);
+    };
+    if (hwdp.isActive() && wmiMacUsable(hwdp.peerMac) && peerLive(hwdp.peerMac)) {
+      for (uint32_t i = 0u; i < kAwdlBulkPeersMax; ++i) {
+        const BulkPeerSlot &s = bulkPeers[i];
+        if (s.used && bytesEqual(s.mac, hwdp.peerMac, 6u) && s.lastMs && nowMs <= s.lastMs + kAwdlHwdpPeerStickyMs) {
+          if (outMac) piano_awdl_memcpy(outMac, hwdp.peerMac, 6u);
+          return true;
+        }
+      }
+      if (nowMs < hwdp.lastActivityMs + kAwdlHwdpPeerStickyMs) {
+        if (outMac) piano_awdl_memcpy(outMac, hwdp.peerMac, 6u);
+        return true;
+      }
+    }
+    int best = -1;
+    uint64_t bestMs = 0u;
+    for (uint32_t i = 0u; i < kAwdlBulkPeersMax; ++i) {
+      const BulkPeerSlot &s = bulkPeers[i];
+      if (!s.used || !s.qualified || !s.lastMs || nowMs > s.lastMs + kAwdlBulkWindowMs) continue;
+      if (!peerLive(s.mac)) continue;
+      if (best < 0 || s.lastMs > bestMs) {
+        best = int(i);
+        bestMs = s.lastMs;
+      }
+    }
+    if (best < 0) return false;
+    if (outMac) piano_awdl_memcpy(outMac, bulkPeers[best].mac, 6u);
+    return true;
+  }
   uint64_t tclTxOk = 0, tclTxErr = 0, tclComplOk = 0, tclComplFail = 0;
   uint32_t coexHolds = 0, icmpv6Ignored = 0;
 
@@ -2307,11 +3485,45 @@ struct AwdlHwRuntime {
   AwdlBaManager ba;
   MonitorVdevEngine mon;
   P2pRocEngine roc;
+  AwdlHwdpEngine hwdp;
   ReinjectDedup dedup;
   CeRing sw2wbm;
 
+  uint32_t hwdpTxRequeued = 0, hwdpTxRetryDrop = 0;
+  uint64_t hwdpRetryBackoffUntilMs = 0;
+  AwdlRetrySlot retryRing[kAwdlRetryRingSlots];
+  uint32_t retryHead = 0, retryTail = 0, retryCount = 0;
+
+  void clearRetryRing()
+  {
+    retryHead = 0u;
+    retryTail = 0u;
+    retryCount = 0u;
+    hwdpRetryBackoffUntilMs = 0u;
+  }
+
+  bool enqueueRetryFrame(const uint8_t *dot11, uint32_t len, uint8_t prevRetries, uint64_t nowMs)
+  {
+    if (!dot11 || len < 30u || len > kAwdlFrameMax || prevRetries >= kAwdlMaxSwRetries ||
+        retryCount >= kAwdlRetryRingSlots) {
+      ++hwdpTxRetryDrop;
+      return false;
+    }
+    AwdlRetrySlot &s = retryRing[retryTail];
+    s.len = uint16_t(len);
+    s.retries = uint8_t(prevRetries + 1u);
+    piano_awdl_memcpy(s.frame, dot11, len);
+    s.frame[1] |= 0x08u;  // IEEE 802.11 FC Retry bit so peer RX dedup ignores duplicates if ACK was lost
+    retryTail = (retryTail + 1u) % kAwdlRetryRingSlots;
+    ++retryCount;
+    ++hwdpTxRequeued;
+    const uint64_t until = nowMs + 10u;
+    if (until > hwdpRetryBackoffUntilMs) hwdpRetryBackoffUntilMs = until;
+    return true;
+  }
+
   AwdlEthSlot txRing[kAwdlTxRingSlots];
-  uint32_t txHead = 0, txTail = 0, txCount = 0;
+  uint32_t txHead = 0, txTail = 0, txCount = 0, heldPureAckCount = 0, txMgmtRouteCount = 0;
 
   AwdlEthSlot rxRing[kAwdlRxRingSlots];
   uint32_t rxHead = 0, rxTail = 0, rxCount = 0;
@@ -2326,6 +3538,10 @@ struct AwdlHwRuntime {
   void resetAll(const uint8_t primaryMac[6])
   {
     piano_awdl_memset(this, 0, sizeof(*this));
+    hwdpRateApplied = 0xffu;
+    hwdpAnchorPeerId = 0xffffu;
+    hwdpDataPeerId = 0xffffu;
+    hwdp.bringupCooldownMs = kAwdlHwdpBringupCooldownMs;
     dpMode = kHwdpModeCoex;
     isMaster = 1u;
     selfMetric = 60u;
@@ -2337,6 +3553,7 @@ struct AwdlHwRuntime {
       macValid = wmiMacUsable(selfMac);
       mon.configure(primaryMac);
       roc.setDirectMac(selfMac);
+      piano_awdl_memcpy(hwdp.selfMac, selfMac, 6u);
       if (macValid) {
         protoInited = (nw_awdl_proto_init(&proto, selfMac, 0u) == 0);
       }
@@ -2455,6 +3672,10 @@ struct AwdlHwRuntime {
     nw_awdl_rx_meta rxMeta = {};
     const enum nw_mgmt_rx_class cls =
         nw_awdl_classify_rx_frame(dot11, len, freqMhz, rssiDbm, nowMs * 1000ULL, &rxMeta);
+    if (cls == NW_MGMT_RX_MALFORMED) {
+      if (nw_awdl_is_action_frame(dot11, len)) ++rxMalformedActions;
+      return false;
+    }
     if (cls != NW_MGMT_RX_AWDL_PSF && cls != NW_MGMT_RX_AWDL_MIF && cls != NW_MGMT_RX_AWDL_ACTION) return false;
     if (macValid && bytesEqual(rxMeta.sa, selfMac, 6u)) return false;
     if (isDuplicateAction(rxMeta, nowMs)) return false;
@@ -2508,9 +3729,64 @@ struct AwdlHwRuntime {
     return (rc == 0) ? uint32_t(flen) : 0u;
   }
 
-  PIANO_AWDL_ENG_NOINLINE bool enqueueTxEth(const uint8_t *eth, uint32_t len, uint64_t nowMs)
+  // Lock-free wake hints read by waitForTx() / main loop while piano_wifi_net_awdl_tx_mbuf() updates txCount.
+  bool hasPendingTxAtomic() const { return __atomic_load_n(&txCount, __ATOMIC_ACQUIRE) > 0u; }
+  bool hasPendingRxAtomic() const { return __atomic_load_n(&rxCount, __ATOMIC_ACQUIRE) > 0u; }
+  bool onlyHeldAckAtomic() const { return __atomic_load_n(&hwdpOnlyHeldAck, __ATOMIC_ACQUIRE); }
+  bool hwdpActiveAtomic() const
+  {
+    return __atomic_load_n(reinterpret_cast<const uint8_t *>(&hwdp.state), __ATOMIC_ACQUIRE) ==
+           uint8_t(HwdpState::kActive);
+  }
+  bool hwdpNotIdleAtomic() const
+  {
+    return __atomic_load_n(reinterpret_cast<const uint8_t *>(&hwdp.state), __ATOMIC_ACQUIRE) !=
+           uint8_t(HwdpState::kIdle);
+  }
+
+  // Zero-scratch bulk TX commit: caller already copied len (>128 B, cannot be a pure TCP ACK or
+  // background ICMPv6 NDP/MLD <= 128 B) directly into txRing[txTail].frame while holding gAwdlLock.
+  PIANO_AWDL_ENG_NOINLINE bool commitDirectBulkTx(uint32_t len, uint64_t nowMs, uint64_t nowUs = 0u)
+  {
+    if (len <= 128u || len > kAwdlEthMax || txCount >= kAwdlTxRingSlots) return false;
+    AwdlEthSlot &s = txRing[txTail];
+    const uint8_t *eth = s.frame;
+    noteBulkUc(eth, len, nowMs);
+    if (protoInited) (void)nw_awdl_proto_note_tx_eth(&proto, eth, len, nowMs);
+    armDiscoveryBoost(nowMs);
+    if (AwdlCoexPolicy::isActiveIpv6UnicastSession(eth, len, selfMac, false)) {
+      activePeerBoostUntilMs = nowMs + kActivePeerBoostMs;
+    }
+    if (AwdlCoexPolicy::isXferTriggerEth(eth, len)) {
+      if (hwdpActive || dpMode == kHwdpModeCoex) {
+        hwdpCoexHoldUntilMs = nowMs + kCoexHoldMs;
+        ++coexHolds;
+      }
+    }
+    if (heldPureAckCount > 0u && txCount > 0u) {
+      for (uint32_t i = 0u; i < txCount; ++i) {
+        txRing[(txHead + i) % kAwdlTxRingSlots].isPureAck = 0u;
+      }
+      heldPureAckCount = 0u;
+      __atomic_store_n(&hwdpOnlyHeldAck, false, __ATOMIC_RELEASE);
+    }
+    s.len = uint16_t(len);
+    s.ackCoalesced = 0u;
+    s.isPureAck = 0u;
+    const bool mgmtRoute = ((eth[0] & 0x01u) != 0u) || !hwdp.isPeerReady(eth);
+    s.isMgmtRoute = mgmtRoute ? 1u : 0u;
+    if (mgmtRoute) ++txMgmtRouteCount;
+    s.queuedMs = nowMs;
+    s.queuedUs = nowUs ? nowUs : (nowMs * 1000ULL);
+    txTail = (txTail + 1u) % kAwdlTxRingSlots;
+    __atomic_store_n(&txCount, txCount + 1u, __ATOMIC_RELEASE);
+    return true;
+  }
+
+  PIANO_AWDL_ENG_NOINLINE bool enqueueTxEth(const uint8_t *eth, uint32_t len, uint64_t nowMs, uint64_t nowUs = 0u)
   {
     if (!eth || len < 14u || len > kAwdlEthMax) return false;
+    noteBulkUc(eth, len, nowMs);
     if (protoInited) (void)nw_awdl_proto_note_tx_eth(&proto, eth, len, nowMs);
     if (AwdlCoexPolicy::isBackgroundIcmpv6NdpMld(eth, len)) {
       // Background NDP/MLD (RS/RA/NS/NA/MLD types 130..143): transmit normally when on-channel
@@ -2521,34 +3797,83 @@ struct AwdlHwRuntime {
       if (AwdlCoexPolicy::isActiveIpv6UnicastSession(eth, len, selfMac, false)) {
         activePeerBoostUntilMs = nowMs + kActivePeerBoostMs;
       }
-      if (AwdlCoexPolicy::isXferTriggerEth(eth, len) && (hwdpActive || dpMode == kHwdpModeCoex)) {
-        hwdpCoexHoldUntilMs = nowMs + kCoexHoldMs;
-        ++coexHolds;
+      if (AwdlCoexPolicy::isXferTriggerEth(eth, len)) {
+        if (hwdpActive || dpMode == kHwdpModeCoex) {
+          hwdpCoexHoldUntilMs = nowMs + kCoexHoldMs;
+          ++coexHolds;
+        }
       }
     }
-    // Deduplicate identical unsent unicast IPv6 TCP retransmits in place (UniXNU-Ath12kWifi nw_awdl_bridge.c).
-    AwdlUcTcpKey newKey;
-    if (extractUcTcpKey(eth, len, newKey)) {
-      for (uint32_t i = 0u; i < txCount; ++i) {
-        const uint32_t idx = (txHead + i) % kAwdlTxRingSlots;
-        AwdlEthSlot &existing = txRing[idx];
-        AwdlUcTcpKey oldKey;
-        if (extractUcTcpKey(existing.frame, existing.len, oldKey) && ucTcpKeysEqual(newKey, oldKey)) {
-          existing.len = uint16_t(len);
-          existing.queuedMs = nowMs;
-          piano_awdl_memcpy(existing.frame, eth, len);
-          ++txTcpDedupDrops;
-          return true;
+    // On active HWDP, coalesce strictly-advancing pure cumulative TCP ACKs in-place (preserving the
+    // initial queuedUs so the 250 us hold-off deadline cannot starve) to eliminate half-duplex ACK
+    // queue bufferbloat (never merges DupACKs, SACKs, SYN/FIN/RST, or data frames).
+    bool incomingPureAck = false;
+    if (hwdp.isActive()) {
+      AwdlPureTcpAckKey newAck;
+      incomingPureAck = extractPureTcpAck(eth, len, newAck);
+      bool flushHeld = !incomingPureAck;
+      if (incomingPureAck && heldPureAckCount > 0u && txCount > 0u) {
+        constexpr uint32_t ackCap = 12u;
+        for (uint32_t i = 0u; i < txCount; ++i) {
+          const uint32_t idx = (txHead + i) % kAwdlTxRingSlots;
+          AwdlEthSlot &existing = txRing[idx];
+          if (!existing.isPureAck) continue;
+          AwdlPureTcpAckKey oldAck;
+          if (extractPureTcpAck(existing.frame, existing.len, oldAck) && pureTcpAckSameFlow(newAck, oldAck)) {
+            if (int32_t(newAck.ack - oldAck.ack) > 0) {
+              existing.len = uint16_t(len);
+              if (existing.ackCoalesced < 255u) ++existing.ackCoalesced;
+              if (existing.ackCoalesced >= ackCap) __atomic_store_n(&hwdpOnlyHeldAck, false, __ATOMIC_RELEASE);
+              piano_awdl_memcpy(existing.frame, eth, len);
+              ++txAckCoalesced;
+              return true;
+            }
+            // DupACK or non-advancing ACK on same flow: release held ACKs and transmit immediately (strict FIFO).
+            incomingPureAck = false;
+            flushHeld = true;
+            break;
+          }
+        }
+      }
+      if (flushHeld && heldPureAckCount > 0u && txCount > 0u) {
+        for (uint32_t i = 0u; i < txCount; ++i) {
+          txRing[(txHead + i) % kAwdlTxRingSlots].isPureAck = 0u;
+        }
+        heldPureAckCount = 0u;
+        __atomic_store_n(&hwdpOnlyHeldAck, false, __ATOMIC_RELEASE);
+      }
+    } else {
+      AwdlUcTcpKey newKey;
+      if (extractUcTcpKey(eth, len, newKey)) {
+        for (uint32_t i = 0u; i < txCount; ++i) {
+          const uint32_t idx = (txHead + i) % kAwdlTxRingSlots;
+          AwdlEthSlot &existing = txRing[idx];
+          AwdlUcTcpKey oldKey;
+          if (extractUcTcpKey(existing.frame, existing.len, oldKey) && ucTcpKeysEqual(newKey, oldKey)) {
+            existing.len = uint16_t(len);
+            existing.queuedMs = nowMs;
+            existing.queuedUs = nowUs ? nowUs : (nowMs * 1000ULL);
+            piano_awdl_memcpy(existing.frame, eth, len);
+            ++txTcpDedupDrops;
+            return true;
+          }
         }
       }
     }
     if (txCount >= kAwdlTxRingSlots) return false;
     AwdlEthSlot &s = txRing[txTail];
     s.len = uint16_t(len);
+    s.ackCoalesced = 0u;
+    s.isPureAck = incomingPureAck ? 1u : 0u;
+    if (incomingPureAck) ++heldPureAckCount;
+    const bool mgmtRoute = ((eth[0] & 0x01u) != 0u) || !hwdp.isPeerReady(eth);
+    s.isMgmtRoute = mgmtRoute ? 1u : 0u;
+    if (mgmtRoute) ++txMgmtRouteCount;
     s.queuedMs = nowMs;
+    s.queuedUs = nowUs ? nowUs : (nowMs * 1000ULL);
     piano_awdl_memcpy(s.frame, eth, len);
     txTail = (txTail + 1u) % kAwdlTxRingSlots;
-    ++txCount;
+    __atomic_store_n(&txCount, txCount + 1u, __ATOMIC_RELEASE);
     return true;
   }
 
@@ -2569,6 +3894,9 @@ struct AwdlHwRuntime {
   void removeTxAt(uint32_t pick)
   {
     if (pick >= txCount) return;
+    const AwdlEthSlot &victim = txRing[(txHead + pick) % kAwdlTxRingSlots];
+    if (victim.isPureAck && heldPureAckCount > 0u) --heldPureAckCount;
+    if (victim.isMgmtRoute && txMgmtRouteCount > 0u) --txMgmtRouteCount;
     if (pick == 0u) {
       txHead = (txHead + 1u) % kAwdlTxRingSlots;
     } else {
@@ -2579,7 +3907,7 @@ struct AwdlHwRuntime {
       }
       txTail = (txTail + kAwdlTxRingSlots - 1u) % kAwdlTxRingSlots;
     }
-    --txCount;
+    __atomic_store_n(&txCount, txCount - 1u, __ATOMIC_RELEASE);
   }
 
   bool isTxSlotReadyOnFreq(const AwdlEthSlot &slot, uint32_t targetFreq, uint64_t nowUs) const
@@ -2599,10 +3927,10 @@ struct AwdlHwRuntime {
   // unicast TX (no needInitiatorBaWait deadlock). Returns true if an ADDBA Request was sent.
   template <class TxMgmtFn>
   bool pollUnicastBaInitiator(uint64_t nowMs, bool baChanOk, bool staAssoc, uint32_t staFreqMhz,
-                              uint32_t baFreqMhz, bool txInFlight, TxMgmtFn txMgmt)
+                              uint32_t baFreqMhz, bool txInFlight, TxMgmtFn txMgmt, bool hwdpActive = false)
   {
     if (txCount == 0u) return false;
-    const bool onActionOkChan = !(staAssoc && staFreqMhz >= 5180u && baFreqMhz == staFreqMhz);
+    const bool onActionOkChan = hwdpActive || !(staAssoc && staFreqMhz >= 5180u && baFreqMhz == staFreqMhz);
     const uint32_t scanN = txCount < 4u ? txCount : 4u;
     for (uint32_t i = 0u; i < scanN; ++i) {
       const uint32_t idx = (txHead + i) % kAwdlTxRingSlots;
@@ -2677,15 +4005,18 @@ struct AwdlHwRuntime {
   PIANO_AWDL_ENG_NOINLINE bool enqueueRxEth(const uint8_t *eth, uint32_t len, uint64_t nowMs)
   {
     if (!eth || len < 14u || len > kAwdlEthMax) return false;
+    noteBulkUc(eth + 6u, len, nowMs);
     if (protoInited) (void)nw_awdl_proto_note_rx_eth(&proto, eth, len, nowMs);
     touchPeer(eth + 6u, -50, hwdpFreqMhz, 0xa2u, 60u, nowMs);
     if (AwdlCoexPolicy::isBackgroundIcmpv6NdpMld(eth, len)) {
       ++icmpv6Ignored;
     } else if (AwdlCoexPolicy::isActiveIpv6UnicastSession(eth, len, selfMac, true)) {
       activePeerBoostUntilMs = nowMs + kActivePeerBoostMs;
-      if (AwdlCoexPolicy::isXferTriggerEth(eth, len) && (hwdpActive || dpMode == kHwdpModeCoex)) {
-        hwdpCoexHoldUntilMs = nowMs + kCoexHoldMs;
-        ++coexHolds;
+      if (AwdlCoexPolicy::isXferTriggerEth(eth, len)) {
+        if (hwdpActive || dpMode == kHwdpModeCoex) {
+          hwdpCoexHoldUntilMs = nowMs + kCoexHoldMs;
+          ++coexHolds;
+        }
       }
     }
     if (rxCount >= kAwdlRxRingSlots) {
@@ -2697,7 +4028,7 @@ struct AwdlHwRuntime {
     s.queuedMs = nowMs;
     piano_awdl_memcpy(s.frame, eth, len);
     rxTail = (rxTail + 1u) % kAwdlRxRingSlots;
-    ++rxCount;
+    __atomic_store_n(&rxCount, rxCount + 1u, __ATOMIC_RELEASE);
     return true;
   }
 
@@ -2786,8 +4117,10 @@ struct AwdlHwRuntime {
   }
 
   // Returns true if in STA blind channel > 4.5s without MIF/PSF and pauses xfer_lock for 250ms.
+  // Bypassed under active HWDP so high-throughput transfers do not suffer periodic 250ms stalls.
   bool stepBlindChannelBreath(bool staConnected, uint32_t staFreqMhz, uint32_t drainedRx, uint64_t nowMs)
   {
+    if (hwdp.isActive()) return false;
     const bool inBlindChan = staConnected && staFreqMhz >= 5180u && hwdpActive && hwdpFreqMhz == staFreqMhz;
     bool xferLockedNow = xferLockUntilMs > nowMs;
     if (xferLockedNow && inBlindChan && hwdpXferStartMs > 0u &&

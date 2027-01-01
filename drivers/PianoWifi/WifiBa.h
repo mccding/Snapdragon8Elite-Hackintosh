@@ -193,7 +193,8 @@ struct ReoPool {
 };
 
 constexpr uint32_t kReoPoolStep = kReoQueueQosBytes;   // 512
-constexpr uint32_t kReoPoolBytes = 2u << 20;           // 2 MiB: about 240 joins' 17 queues, or 4096 agreements
+constexpr uint32_t kReoPoolBytes = 2u << 20;           // 2 MiB: en0 STA joins & AP block-ack agreements only
+constexpr uint32_t kAwdlReoPoolBytes = 256u << 10;     // 256 KiB: dedicated AWDL HWDP REO pool (never shares en0 DMA)
 
 inline uint32_t reoPoolRound(uint32_t n) { return (n + kReoPoolStep - 1) / kReoPoolStep * kReoPoolStep; }
 

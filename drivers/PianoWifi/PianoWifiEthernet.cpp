@@ -34,12 +34,26 @@
 #include <IOKit/network/IOBasicOutputQueue.h>
 #pragma clang diagnostic pop
 #include "PianoWifiNet.h"
+#include "WifiAssocSnapshot.h"
 #include "WifiApple80211.h"   // kSheng*: the UniXNU-sheng binding bits, read where the medium is chosen (below; the class
                               // that acts on them is included at the end of this file)
 
 namespace {
-constexpr UInt64 kLinkSpeed = 150 * 1000000ULL;      // what a 2.4 GHz link of this chip reaches; macOS shows it, nothing more
+constexpr UInt64 kDefaultLinkSpeed = 150 * 1000000ULL;  // fallback when assoc PHY snapshot is unavailable
+constexpr UInt64 kMaxLinkSpeed = 2402 * 1000000ULL;     // HE160 2x2 PHY ceiling
 constexpr uint64_t kWaitNs = 2ULL * 1000 * 1000 * 1000;
+
+UInt64 negotiatedLinkSpeedBps()
+{
+  struct piano_wifi_assoc_snapshot snap = {};
+  if (piano_wifi_assoc_snapshot_v3(&snap) == 0 &&
+      snap.version == PIANO_WIFI_ASSOC_SNAPSHOT_VERSION &&
+      snap.associated && snap.rate_mbps > 0u) {
+    const UInt64 bps = UInt64(snap.rate_mbps) * 1000000ULL;
+    return bps > kMaxLinkSpeed ? kMaxLinkSpeed : bps;
+  }
+  return kDefaultLinkSpeed;
+}
 
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void note(const char *fmt, ...)
@@ -104,6 +118,7 @@ class PianoWifiEthernet : public IOEthernetController {
   IONetworkMedium *fMedium = nullptr;
   IONetworkMedium *fMedium11 = nullptr;
   bool fMedium11On = false, fLinkUp = false;
+  UInt64 fLinkSpeed = 0;
 
  protected:   // PianoWifi80211's free() reaches the chain (the medium members above too: applyMedium re-selects them)
   IOOutputQueue *createOutputQueue() override
@@ -233,15 +248,25 @@ void PianoWifiEthernet::netLink(void *ctx, int up, const uint8_t *mac)
                     "keeps its own; docs §13.7)");
   }
   self->runQueueOp(QueueOp::link, now);
-  if (now == self->fLinkUp) { self->syncRunning(now); return; }
+  const UInt64 speed = now ? negotiatedLinkSpeedBps() : 0ULL;
+  if (now == self->fLinkUp) {
+    if (now && speed != self->fLinkSpeed) {
+      self->fLinkSpeed = speed;
+      IONetworkMedium *medium = (self->fMedium11On && self->fMedium11) ? self->fMedium11 : self->fMedium;
+      self->setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, speed);
+    }
+    self->syncRunning(now);
+    return;
+  }
   self->fLinkUp = now;
+  self->fLinkSpeed = speed;
   ++self->fLinkChanges;
   IONetworkMedium *medium = (self->fMedium11On && self->fMedium11) ? self->fMedium11 : self->fMedium;
-  self->setLinkStatus(now ? (kIONetworkLinkValid | kIONetworkLinkActive) : kIONetworkLinkValid, medium,
-                      now ? kLinkSpeed : 0);
+  self->setLinkStatus(now ? (kIONetworkLinkValid | kIONetworkLinkActive) : kIONetworkLinkValid, medium, speed);
   self->syncRunning(now, true);
   self->linkChanged(now);
-  note("the link is %s (PianoWifi's port %s)", now ? "up" : "down", now ? "is authorized" : "closed: the association ended");
+  note("the link is %s (%llu Mbps; PianoWifi's port %s)", now ? "up" : "down",
+       (unsigned long long)(speed / 1000000ULL), now ? "is authorized" : "closed: the association ended");
   self->counters(now ? "at the link's up" : "at the link's down");
 }
 
@@ -488,9 +513,9 @@ bool PianoWifiEthernet::start(IOService *provider)
   PE_parse_boot_argn("piano-wifi-awdl", &awdlOn, sizeof awdlOn);
   OSDictionary *media = OSDictionary::withCapacity(2);
   IONetworkMedium *medium = IONetworkMedium::medium(IOMediumType(kIOMediumEthernetAuto) | IOMediumType(kIOMediumOptionFullDuplex),
-                                                    kLinkSpeed);
+                                                    kDefaultLinkSpeed);
   if (apple80211On) {
-    if (IONetworkMedium *medium11 = IONetworkMedium::medium(IOMediumType(kIOMediumIEEE80211Auto), kLinkSpeed)) {
+    if (IONetworkMedium *medium11 = IONetworkMedium::medium(IOMediumType(kIOMediumIEEE80211Auto), kDefaultLinkSpeed)) {
       if (IONetworkMedium::addMedium(media, medium11)) fMedium11 = medium11;
       else medium11->release();
     }

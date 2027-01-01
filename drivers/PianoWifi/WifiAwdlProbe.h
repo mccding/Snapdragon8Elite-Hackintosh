@@ -34,7 +34,7 @@ constexpr uint32_t kWmiSvcReadyBitsPerWord = 4u;
 constexpr uint32_t kWmiSvcMaxBase = 128u;
 constexpr uint32_t kWmiSvcMaxExt = 256u;
 constexpr uint32_t kWmiSvcSegWords = 4u;
-constexpr uint32_t kWmiSvcPackedWords = 12u;  // 384 bits packed 32 bits/word
+constexpr uint32_t kWmiSvcPackedWords = 24u;  // 768 bits packed 32 bits/word (base + ext1 + up to 16 ext2 words)
 
 constexpr uint32_t kSvcNan = 52u;
 constexpr uint32_t kSvcDbs = 70u;
@@ -169,9 +169,9 @@ inline bool parseServiceAvailable(WmiServiceCaps &caps, const uint8_t *payload,
   if (ext && extSize >= 4u) {
     const uint32_t extCount = extSize / 4u;
     caps.availExt2Words = extCount;
-    const uint32_t keep =
-        extCount < kWmiSvcSegWords ? extCount : kWmiSvcSegWords;
-    uint32_t extWords[kWmiSvcSegWords] = {};
+    constexpr uint32_t kMaxExt2 = kWmiSvcPackedWords - (kWmiSvcMaxExt / 32u);
+    const uint32_t keep = extCount < kMaxExt2 ? extCount : kMaxExt2;
+    uint32_t extWords[kMaxExt2] = {};
     for (uint32_t i = 0; i < keep; ++i) extWords[i] = wmiGet(ext, i);
     mergePackedBits(caps.bits, kWmiSvcPackedWords, kWmiSvcMaxExt, extWords, keep);
   }

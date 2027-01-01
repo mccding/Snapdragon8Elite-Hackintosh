@@ -59,7 +59,7 @@ namespace awdlif {
 
 constexpr uint32_t kAwdlIfefFlags = 0x003e0000u;   // IFEF_LOCALNET_PRIVATE | IPV6_ND6ALT | RESTRICTED_RECV | AWDL | NOACKPRI
 constexpr uint32_t kAwdlDefaultMtu = 1484u;
-constexpr uint64_t kAwdlLinkSpeedBps = 150ULL * 1000ULL * 1000ULL;
+constexpr uint64_t kAwdlLinkSpeedBps = 866700000ULL;  // VHT80 2x2 MCS9 SGI ceiling so high-RTT ifclassq AQM does not throttle awdl0
 constexpr uint32_t kAwdlMaxIoctlBuf = 0x3c00u;
 constexpr uint32_t kAwdlStatsBufBytes = 2048u;
 
@@ -215,7 +215,9 @@ class PianoWifiAwdlIf : public IOService {
   static void corePresenceDone(void *ctx, const uint8_t mac[6]);
   static void corePostEvent(void *ctx, uint32_t code, const void *payload, size_t len);
 
+  mbuf_t buildRxMbuf(const uint8_t *frame, uint32_t length);
   static void hwRxEth(void *ctx, const uint8_t *frame, uint32_t length);
+  static void hwRxEthBatch(void *ctx, const uint8_t *const *frames, const uint32_t *lengths, uint32_t count);
   static void hwStateChanged(void *ctx, const struct piano_awdl_status *status);
   static void hwActionRx(void *ctx, const struct piano_awdl_action_meta *meta, const uint8_t *action_body,
                          uint32_t length);
@@ -842,15 +844,14 @@ inline void __attribute__((noinline)) PianoWifiAwdlIf::drainNodes()
   IOLockUnlock(fRt->drainLock);
 }
 
-inline void __attribute__((noinline)) PianoWifiAwdlIf::hwRxEth(void *ctx, const uint8_t *frame, uint32_t length)
+inline mbuf_t __attribute__((noinline)) PianoWifiAwdlIf::buildRxMbuf(const uint8_t *frame, uint32_t length)
 {
-  auto *self = static_cast<PianoWifiAwdlIf *>(ctx);
-  if (!self || !self->fIfp || !self->fRt || self->isStopping() || !frame || length < 14u || length > 1514u) return;
+  if (!fIfp || !fRt || !frame || length < 14u || length > 1514u) return nullptr;
   constexpr uint32_t kAlign = 2u;
   mbuf_t m = nullptr;
   if (mbuf_allocpacket(MBUF_DONTWAIT, length + kAlign, nullptr, &m) != 0 || !m) {
-    __atomic_fetch_add(&self->fRt->rxDrops, 1u, __ATOMIC_RELAXED);
-    return;
+    __atomic_fetch_add(&fRt->rxDrops, 1u, __ATOMIC_RELAXED);
+    return nullptr;
   }
   uint32_t done = 0u;
   bool first = true;
@@ -879,25 +880,60 @@ inline void __attribute__((noinline)) PianoWifiAwdlIf::hwRxEth(void *ctx, const 
   }
   if (done != length) {
     mbuf_freem(m);
-    __atomic_fetch_add(&self->fRt->rxDrops, 1u, __ATOMIC_RELAXED);
-    return;
+    __atomic_fetch_add(&fRt->rxDrops, 1u, __ATOMIC_RELAXED);
+    return nullptr;
   }
   mbuf_pkthdr_setlen(m, length);
-  (void)mbuf_pkthdr_setrcvif(m, self->fIfp);
-  bpf_tap_in(self->fIfp, DLT_EN10MB, m, nullptr, 0);
+  (void)mbuf_pkthdr_setrcvif(m, fIfp);
+  bpf_tap_in(fIfp, DLT_EN10MB, m, nullptr, 0);
   void *hdr = mbuf_data_safe(m);
   if (!hdr) {
     mbuf_freem(m);
-    __atomic_fetch_add(&self->fRt->rxDrops, 1u, __ATOMIC_RELAXED);
-    return;
+    __atomic_fetch_add(&fRt->rxDrops, 1u, __ATOMIC_RELAXED);
+    return nullptr;
   }
   mbuf_pkthdr_setheader(m, hdr);
   mbuf_adj(m, 14);
+  mbuf_setnextpkt(m, nullptr);
+  return m;
+}
+
+inline void __attribute__((noinline)) PianoWifiAwdlIf::hwRxEth(void *ctx, const uint8_t *frame, uint32_t length)
+{
+  auto *self = static_cast<PianoWifiAwdlIf *>(ctx);
+  if (!self || !self->fIfp || !self->fRt || self->isStopping()) return;
+  mbuf_t m = self->buildRxMbuf(frame, length);
+  if (!m) return;
   if (ifnet_input(self->fIfp, m, nullptr) != 0) {
     __atomic_fetch_add(&self->fRt->rxDrops, 1u, __ATOMIC_RELAXED);
     return;
   }
   __atomic_fetch_add(&self->fRt->rxPackets, 1u, __ATOMIC_RELAXED);
+}
+
+// Submit an entire A-MPDU RX batch to DLIL in a single mbuf_setnextpkt chain + one ifnet_input() wakeup.
+inline void __attribute__((noinline)) PianoWifiAwdlIf::hwRxEthBatch(void *ctx, const uint8_t *const *frames,
+                                                                    const uint32_t *lengths, uint32_t count)
+{
+  auto *self = static_cast<PianoWifiAwdlIf *>(ctx);
+  if (!self || !self->fIfp || !self->fRt || self->isStopping() || !frames || !lengths || count == 0u) return;
+  mbuf_t head = nullptr;
+  mbuf_t tail = nullptr;
+  uint32_t built = 0u;
+  for (uint32_t i = 0u; i < count; ++i) {
+    mbuf_t m = self->buildRxMbuf(frames[i], lengths[i]);
+    if (!m) continue;
+    if (!head) head = m;
+    else mbuf_setnextpkt(tail, m);
+    tail = m;
+    ++built;
+  }
+  if (!head) return;
+  if (ifnet_input(self->fIfp, head, nullptr) != 0) {
+    __atomic_fetch_add(&self->fRt->rxDrops, built, __ATOMIC_RELAXED);
+    return;
+  }
+  __atomic_fetch_add(&self->fRt->rxPackets, built, __ATOMIC_RELAXED);
 }
 
 inline void PianoWifiAwdlIf::hwStateChanged(void *ctx, const struct piano_awdl_status *status)
@@ -951,11 +987,11 @@ inline errno_t __attribute__((noinline)) PianoWifiAwdlIf::awdlIfOutput(ifnet_t i
   if (rc == 0) {
     (void)ifnet_stat_increment_out(ifp, 1u, uint32_t(len), 0u);
     __atomic_fetch_add(&self->fRt->txPackets, 1u, __ATOMIC_RELAXED);
-  } else {
-    (void)ifnet_stat_increment_out(ifp, 0u, 0u, 1u);
-    __atomic_fetch_add(&self->fRt->txDrops, 1u, __ATOMIC_RELAXED);
+    return 0;
   }
-  return 0;
+  (void)ifnet_stat_increment_out(ifp, 0u, 0u, 1u);
+  __atomic_fetch_add(&self->fRt->txDrops, 1u, __ATOMIC_RELAXED);
+  return (rc == ENOBUFS) ? ENOBUFS : 0;
 }
 
 inline int __attribute__((noinline)) PianoWifiAwdlIf::handleRequest(unsigned long cmd, pianowifi::a80211::Req *rq,
@@ -1370,9 +1406,10 @@ inline bool PianoWifiAwdlIf::start(IOService *provider)
 
   piano_wifi_net_awdl_client hwClient;
   bzero(&hwClient, sizeof(hwClient));
-  hwClient.version = PIANO_WIFI_NET_AWDL_VERSION;
+  hwClient.version = PIANO_WIFI_NET_AWDL_VERSION_BATCH;
   hwClient.ctx = this;
   hwClient.rx_eth = &PianoWifiAwdlIf::hwRxEth;
+  hwClient.rx_eth_batch = &PianoWifiAwdlIf::hwRxEthBatch;
   hwClient.state_changed = &PianoWifiAwdlIf::hwStateChanged;
   hwClient.action_rx = &PianoWifiAwdlIf::hwActionRx;
   hwClient.bt_coex = &PianoWifiAwdlIf::hwBtCoex;

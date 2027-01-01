@@ -1271,7 +1271,9 @@ void PianoWifi80211::applyMedium()
   if (!chosen || !fMedium11 || on11 == fMedium11On) return;
   fMedium11On = on11;
   setSelectedMedium(chosen);
-  setLinkStatus(fLinkUp ? (kIONetworkLinkValid | kIONetworkLinkActive) : kIONetworkLinkValid, chosen, fLinkUp ? kLinkSpeed : 0);
+  const UInt64 speed = fLinkUp ? negotiatedLinkSpeedBps() : 0ULL;
+  fLinkSpeed = speed;
+  setLinkStatus(fLinkUp ? (kIONetworkLinkValid | kIONetworkLinkActive) : kIONetworkLinkValid, chosen, speed);
   note80211("%s: the selected medium is %s (the family's SIOCGIFMEDIA answer follows it)", fIfName,
             on11 ? "IEEE 802.11 auto" : "Ethernet auto full duplex");
 }

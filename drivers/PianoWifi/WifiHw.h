@@ -615,8 +615,9 @@ enum WmiCommand : uint32_t {
 enum WmiEvent : uint32_t {
   kWmiEvtServiceReady = 0x00001, kWmiEvtReady = 0x00002, kWmiEvtServiceAvailable = 0x00003, kWmiEvtScan = 0x03001,
   kWmiEvtChanInfo = 0x04002, kWmiEvtServiceReadyExt = 0x04009, kWmiEvtPdevSetHwModeResp = 0x04010,
+  kWmiEvtPdevHwModeTransition = 0x04011, kWmiEvtPdevSetMacConfigResp = 0x04012,
   kWmiEvtServiceReadyExt2 = 0x04022, kWmiEvtVdevDeleteResp = 0x05006, kWmiEvtMgmtRx = 0x07001, kWmiEvtDebugMessage = 0x1d003,
-  kWmiEvtDiag = 0x1d011, kWmiEvtRegChanListCc = 0x3a001, kWmiEvtRegChanListCcExt = 0x3a003,
+  kWmiEvtDiag = 0x1d011, kWmiEvtResmgrQuotaChanged = 0x21000, kWmiEvtRegChanListCc = 0x3a001, kWmiEvtRegChanListCcExt = 0x3a003,
 };
 enum WmiTag : uint32_t {
   kWmiTagArrayUint32 = 0x010, kWmiTagArrayByte = 0x011, kWmiTagArrayStruct = 0x012, kWmiTagArrayFixedStruct = 0x013,
@@ -626,10 +627,12 @@ enum WmiTag : uint32_t {
   kWmiTagPdevSetParamCmd = 0x052, kWmiTagVdevCreateCmd = 0x056, kWmiTagVdevDeleteCmd = 0x057,
   kWmiTagVdevTxrxStreams = 0x19b, kWmiTagServiceReadyExtEvent = 0x1ac, kWmiTagVdevDeleteRespEvent = 0x1c2,
   kWmiTagPdevSetHwModeCmd = 0x203, kWmiTagPdevSetMacConfigCmd = 0x204, kWmiTagPdevSetHwModeResp = 0x206,
+  kWmiTagPdevHwModeTransitionEvent = 0x207, kWmiTagPdevSetMacConfigRespEvent = 0x209,
   kWmiTagMacPhyCapabilities = 0x210, kWmiTagHwModeCapabilities = 0x211, kWmiTagSocMacPhyHwModeCaps = 0x212,
   kWmiTagHalRegCapabilitiesExt = 0x213, kWmiTagSocHalRegCapabilities = 0x214, kWmiTagServiceAvailableEvent = 0x22f,
   kWmiTagPdevBandToMac = 0x24b, kWmiTagHeRateSet = 0x285,
   kWmiTagServiceReadyExt2Event = 0x334, kWmiTagMacPhyCapabilitiesExt = 0x36f,
+  kWmiTagResmgrQuotaChangedEvent = 0x410,
 };
 // WMI_TLV_SERVICE_11AX in wmi_service_ready_event bitmap (4 bits/word, ath12k/wmi.h:2142, wmi.c:679).
 constexpr uint32_t kWmiSvc11ax = 98;
@@ -656,7 +659,10 @@ constexpr uint32_t kWmiCfgFlags2 = (1u << 9) | (1u << 18);
 constexpr uint32_t kWmiMaxMemRequests = 32;       // how many the firmware may ask for in its service-ready event
 constexpr uint32_t kWmiPdevIdSoc = 0;
 // A station virtual device, and the scan this level runs on it.
-constexpr uint32_t kWmiVdevTypeStation = 2, kWmiVdevSubtypeNone = 0;
+constexpr uint32_t kWmiVdevTypeAp = 1, kWmiVdevTypeStation = 2, kWmiVdevTypeIbss = 3, kWmiVdevTypeOcb = 6,
+                   kWmiVdevTypeNdi = 7, kWmiVdevTypePassthru = 9,
+                   kWmiVdevSubtypeNone = 0, kWmiVdevSubtypeP2pDevice = 1, kWmiVdevSubtypeP2pClient = 2,
+                   kWmiVdevSubtypeP2pGo = 3;
 constexpr uint32_t kWmiBandCount = 2;             // the stream entries a virtual device carries: 2.4 GHz and 5 GHz
 constexpr uint32_t kWmiVdevStatsIdInvalid = 0xff;
 constexpr uint32_t kWmiStartScanWords = 39;       // the start-scan structure's words after its TLV header
@@ -713,7 +719,7 @@ constexpr uint32_t kScanWaitMsDefault = 12000;    // how long the scan itself ma
 // hardware mode (WMI_PDEV_SET_HW_MODE, "two bands at once"), four radio parameters, the chain masks, and the channel list its
 // regulatory event allows (WMI_SCAN_CHAN_LIST). Its virtual device is never created with an all-zero address either: a host
 // that has none of its own makes a locally administered one. Facts of the same Ubuntu tree (§3), behaviour only.
-constexpr uint32_t kWmiHwModeDbs = 1;             // the mode a single-radio chip of this family is put in
+constexpr uint32_t kWmiHwModeDbs = 1, kWmiHwModeSbs = 3, kWmiHwModeDbsSbs = 4, kWmiHwModeDbsOrSbs = 5;
 constexpr uint32_t kWmiFwConfigAsyncSbsBit = 1u << 26;   // async SBS bit in WMI_SERVICE_READY_EXT / WMI_PDEV_SET_MAC_CONFIG
 constexpr uint32_t kWmiPdevParamTxChainMask = 0x01, kWmiPdevParamRxChainMask = 0x02, kWmiPdevParamDynamicBw = 0x0a,
                    kWmiPdevParamPmfQos = 0x22, kWmiPdevParamArpAcOverride = 0x23, kWmiPdevParamMeshMcastEnable = 0x8f;
@@ -804,8 +810,12 @@ constexpr uint32_t kWmiStatsEventWords = 11, kWmiPdevStatsWords = 44, kWmiPdevSt
 // code, comment or table of that tree is here.
 enum WmiStaCommand : uint32_t {
   kWmiCmdVdevStart = 0x05003, kWmiCmdVdevUp = 0x05005, kWmiCmdVdevStop = 0x05006, kWmiCmdVdevDown = 0x05007,
-  kWmiCmdVdevSetParam = 0x05008, kWmiCmdVdevInstallKey = 0x05009, kWmiCmdPeerCreate = 0x06001, kWmiCmdPeerDelete = 0x06002,
-  kWmiCmdPeerSetParam = 0x06004, kWmiCmdPeerAssoc = 0x06005, kWmiCmdMgmtTxSend = 0x07008, kWmiCmdStaPowersaveMode = 0x09001,
+  kWmiCmdVdevSetParam = 0x05008, kWmiCmdVdevInstallKey = 0x05009,
+  kWmiCmdPeerCreate = 0x06001, kWmiCmdPeerDelete = 0x06002,
+  kWmiCmdPeerSetParam = 0x06004, kWmiCmdPeerAssoc = 0x06005,
+  kWmiCmdMgmtTxSend = 0x07008,
+  kWmiCmdAddbaSend = 0x08002,
+  kWmiCmdStaPowersaveMode = 0x09001,
 };
 enum WmiStaEvent : uint32_t {
   kWmiEvtVdevStartResp = 0x05001, kWmiEvtVdevStopped = 0x05002, kWmiEvtVdevInstallKeyComplete = 0x05003,
@@ -817,9 +827,12 @@ enum WmiStaTag : uint32_t {
   kWmiTagScanChanListCmd = 0x04f, kWmiTagVdevStartCmd = 0x058, kWmiTagVdevUpCmd = 0x05c, kWmiTagVdevStopCmd = 0x05d,
   kWmiTagVdevInstallKeyCompleteEvent = 0x02a, kWmiTagVdevDownCmd = 0x05e, kWmiTagVdevSetParamCmd = 0x05f,
   kWmiTagVdevInstallKeyCmd = 0x060, kWmiTagPeerCreateCmd = 0x061, kWmiTagPeerDeleteCmd = 0x062,
-  kWmiTagPeerSetParamCmd = 0x064, kWmiTagPeerAssocCmd = 0x065, kWmiTagVhtRateSet = 0x066, kWmiTagStaPowersaveModeCmd = 0x06c,
+  kWmiTagPeerSetParamCmd = 0x064, kWmiTagPeerAssocCmd = 0x065, kWmiTagVhtRateSet = 0x066,
+  kWmiTagStaPowersaveModeCmd = 0x06c,
+  kWmiTagAddbaSendCmd = 0x0a1,
   kWmiTagMgmtTxSendCmd = 0x1a6, kWmiTagMgmtTxComplEvent = 0x1a7, kWmiTagPeerAssocConfEvent = 0x1b2,
-  kWmiTagPeerDeleteRespEvent = 0x1c3, kWmiTagRegRule = 0x260, kWmiTagRegChanListCcEvent = 0x261, kWmiTagRegRuleExt = 0x3a9,
+  kWmiTagPeerDeleteRespEvent = 0x1c3, kWmiTagRegRule = 0x260, kWmiTagRegChanListCcEvent = 0x261,
+  kWmiTagRegRuleExt = 0x3a9,
   kWmiTagRegChanListCcExtEvent = 0x3aa, kWmiTagMloPeerCreateParams = 0x3d5,
 };
 // The regulatory event (both forms begin with the same fourteen words: status, radio, country (two characters in the low half),
@@ -903,14 +916,54 @@ constexpr uint32_t kWmiVdevStartOk = 0;
 // (2: 0 a start, 1 a restart), the status (3: 0 taken), the chain mask (4) and the stream mode (5).
 constexpr uint32_t kWmiVdevUpWords = 8, kWmiVdevStartRespWords = 6;
 // A device parameter (WMI_VDEV_SET_PARAM): device, parameter, value. The one this level sets is the stream count.
-constexpr uint32_t kWmiVdevParamNss = 0x22, kWmiVdevParamSetHeMuMode = 0x8002;
+constexpr uint32_t kWmiVdevParamListenInterval = 0x04, kWmiVdevParamSlotTime = 0x07, kWmiVdevParamBmissCountMax = 0x11,
+                   kWmiVdevParamBmissFirstBcnt = 0x12,
+                   kWmiVdevParamBmissFinalBcnt = 0x13, kWmiVdevParamFeatureWmm = 0x14, kWmiVdevParamChwidth = 0x15,
+                   kWmiVdevParamDisableHtProtection = 0x17, kWmiVdevParamProtectionMode = 0x1a,
+                   kWmiVdevParamFixedRate = 0x1b, kWmiVdevParamSgi = 0x1c, kWmiVdevParamLdpc = 0x1d,
+                   kWmiVdevParamTxStbc = 0x1e, kWmiVdevParamRxStbc = 0x1f, kWmiVdevParamNss = 0x22,
+                   kWmiVdevParamApEnableNawds = 0x2b,
+                   kWmiVdevParamEarlyRxTgtBmissNum = 0x33, kWmiVdevParamRoamFwOffload = 0x3a,
+                   kWmiVdevParamAggrTrigEventEnable = 0x41,
+                   kWmiVdevParamIsPowerCollapseAllowed = 0x43, kWmiVdevParamIsAwakeOnTxRx = 0x44,
+                   kWmiVdevParamDtimPolicy = 0x47, kWmiVdevParamMccRtsctsProt = 0x4e,
+                   kWmiVdevParamRcNumRetries = 0x53,
+                   kWmiVdevParamStaKickout = 0x60, kWmiVdevParamAmpduPerAc = 0x63, kWmiVdevParamRxFilter = 0x64,
+                   kWmiVdevParamNonAggSwRetryTh = 0x66, kWmiVdevParamAggSwRetryTh = 0x67,
+                   kWmiVdevParamDisableDynBwRts = 0x68,
+                   kWmiVdevParamModdtimCnt = 0x7a, kWmiVdevParamMaxLiOfModdtim = 0x7b,
+                   kWmiVdevParamDyndtimCnt = 0x7c, kWmiVdevParamBaMode = 0x7e,
+                   kWmiVdevParamForcedModdtimEnable = 0x7f, kWmiVdevParamAmsduOpt = 0x83,
+                   kWmiVdevParamTrafficConfig = 0xb6,
+                   kWmiVdevParamRejectAddba = 0xd6, kWmiVdevParamStaLowLatencyMode = 0xd9,
+                   kWmiVdevParamSetHeMuMode = 0x8002;
+constexpr uint32_t kWmiFixedRateNone = 0xffffu;
+constexpr uint32_t kWmiRateCodeVht2ssMcs9 = (1u << 28) | (3u << 8) | (1u << 5) | 9u;
+constexpr uint32_t kWmiRateCodeVht2ssMcs7 = (1u << 28) | (3u << 8) | (1u << 5) | 7u;
+constexpr uint32_t kWmiSlotTimeShort = 2, kWmiDtimPolicyIgnore = 1, kWmiDtimPolicyNormal = 2, kWmiDtimPolicyStick = 3,
+                   kWmiBaModeAuto = 0, kWmiBaModeManual = 1,
+                   kWmiBaModeBufSize64 = 2, kWmiBaModeBufSize256 = 3;
+constexpr uint32_t kWmiEvtTxDelbaComplete = 0x08001, kWmiEvtTxAddbaComplete = 0x08002;
+constexpr uint32_t kWmiTagTxDelbaCompleteEvent = 0x02e, kWmiTagTxAddbaCompleteEvent = 0x02f;
+constexpr uint32_t kWmiTdlsDisable = 0, kWmiTdlsEnablePassive = 1, kWmiTdlsEnableActive = 2,
+                   kWmiTdlsEnableActiveExt = 3, kWmiTdlsEnableHostTracker = 4;
+constexpr uint32_t kWmiTdlsPeerStatePeering = 0, kWmiTdlsPeerStateConnected = 1, kWmiTdlsPeerStateTeardown = 2;
+constexpr uint32_t kWmiRcVerShift = 28, kWmiRcPreambleShift = 8, kWmiRcNssShift = 5, kWmiPreambleVht = 3;
+constexpr uint32_t kWmiRateVht2ssMcs8 = (1u << kWmiRcVerShift) | (1u << kWmiRcNssShift) | (kWmiPreambleVht << kWmiRcPreambleShift) | 8u;
+constexpr uint32_t kWmiRateVht2ssMcs5 = (1u << kWmiRcVerShift) | (1u << kWmiRcNssShift) | (kWmiPreambleVht << kWmiRcPreambleShift) | 5u;
+constexpr uint32_t kWmiRateVht2ssMcs4 = (1u << kWmiRcVerShift) | (1u << kWmiRcNssShift) | (kWmiPreambleVht << kWmiRcPreambleShift) | 4u;
+constexpr uint32_t kVhtDisableMcs10_11 = 1u << 24;
 // The station's power save (WMI_STA_POWERSAVE_MODE): device, mode (0 off). Off at this level: the radio stays awake.
 constexpr uint32_t kWmiStaPsOff = 0, kWmiStaPsOn = 1;
 // A peer (WMI_PEER_CREATE): device, the peer's address (two words), its type (0 default); then an array holding one
 // multi-link parameter structure (its header and a flags word, zero: not a multi-link peer), which this firmware's own host
 // always sends. Delete: device and address. A peer parameter (WMI_PEER_SET_PARAM): device, address, parameter, value.
-constexpr uint32_t kWmiPeerTypeDefault = 0;
-constexpr uint32_t kWmiPeerParamAuthorize = 3;
+constexpr uint32_t kWmiPeerTypeDefault = 0, kWmiPeerTypeBss = 1, kWmiPeerTypeTdls = 2, kWmiPeerTypeNanData = 4;
+constexpr uint32_t kWmiPeerParamAmpdu = 2, kWmiPeerParamAuthorize = 3, kWmiPeerParamChwidth = 4,
+                   kWmiPeerParamNss = 5, kWmiPeerParamCritProtoHint = 9,
+                   kWmiPeerParamPhymode = 13, kWmiPeerParamFixedRate = 15,
+                   kWmiPeerParamMaxTxRate = 17, kWmiPeerParamMinTxRate = 18;
+constexpr uint32_t kWmiPeerChwidth20 = 0, kWmiPeerChwidth40 = 1, kWmiPeerChwidth80 = 2;
 // The peer's association (WMI_PEER_ASSOC): the fixed structure is 61 words after its header — the address (0-1), device (2), a
 // new association (3), the association identifier (4), the flags (5), the capability (6), the listen interval (7), HT
 // capability, largest A-MPDU and its density (8-10), the rate capability (11), streams (12), VHT capability (13), the radio
@@ -931,7 +984,7 @@ constexpr uint32_t kWmiKeyPairwise = 0, kWmiKeyGroup = 1;
 constexpr uint32_t kWmiCipherNone = 0, kWmiCipherTkip = 2, kWmiCipherCcmp = 4, kWmiCipherCmac = 7;
 constexpr uint32_t kWmiTkipMicBytes = 8;   // each Michael key of a TKIP key (transmit, then receive)
 constexpr uint32_t kWmiPeerFlagAuth = 0x1, kWmiPeerFlagQos = 0x2, kWmiPeerFlagNeedPtk4Way = 0x4, kWmiPeerFlagNeedGtk2Way = 0x10,
-                   kWmiPeerFlagPmf = 0x08000000;
+                   kWmiPeerFlagPmf = 0x08000000, kWmiPeerFlagP2pCapable = 0x20000000;
 constexpr uint32_t kWmiRateCck = 0x80;            // a legacy rate byte: 500 kb/s units, bit 7 for the CCK rates
 constexpr uint32_t kAssocListenInterval = 5;      // beacons, as this firmware's own host and its 802.11 layer send it
 // A management frame out (WMI_MGMT_TX_SEND): device, a descriptor number of the host's (it comes back in the completion), the
@@ -993,6 +1046,8 @@ constexpr uint32_t kWmiPeerParamDefaultRouting = 19;
 constexpr uint32_t kDpRxHashEnable = 1, kDpReoDestRing = 1;
 constexpr uint32_t kWmiCmdPeerReorderQueueSetup = 0x06013, kWmiTagReorderQueueSetupCmd = 0x225;
 constexpr uint32_t kWmiReorderQueueSetupWords = 9;
+constexpr uint32_t kWmiCmdPeerReorderQueueRemove = 0x06014, kWmiTagReorderQueueRemoveCmd = 0x226;
+constexpr uint32_t kWmiReorderQueueRemoveWords = 4;
 constexpr uint32_t kStaTids = 17, kStaNonQosTid = 16;
 // The receive reorder queue descriptor in host memory (128-byte aligned, the hardware's own): a 32-word queue descriptor and,
 // for a QoS identifier, three 32-word extension descriptors (enough for a window of 256). Word 0 of each is its header: the
@@ -1068,9 +1123,27 @@ constexpr uint32_t kDpReoHashAllSw1 = 0x11111111u;
 // 1 native Wi-Fi, 2 Ethernet), encryption (6:3), index lookup (9), address X search (10), address Y search (11), mesh (13:12),
 // vdev identifier check (14), radio (16:15). A station's bank: Ethernet, index lookup, address Y search, the vdev check.
 constexpr uint32_t kDpTclBankConfig = 0x00a4408c;
-constexpr uint32_t kDpBankEncapEthernet = 2u << 1, kDpBankIndexLookup = 1u << 9, kDpBankAddrY = 1u << 11,
-                   kDpBankVdevCheck = 1u << 14;
+constexpr uint32_t kDpBankEncapRaw = 0u << 1, kDpBankEncapNativeWifi = 1u << 1, kDpBankEncapEthernet = 2u << 1,
+                   kDpBankEncryptOpen = 7u << 3, kDpBankIndexLookup = 1u << 9, kDpBankAddrX = 1u << 10,
+                   kDpBankAddrY = 1u << 11, kDpBankVdevCheck = 1u << 14;
 constexpr uint32_t kDpBankStation = kDpBankEncapEthernet | kDpBankIndexLookup | kDpBankAddrY | kDpBankVdevCheck;
+// AWDL HWDP TCL bank 1 profiles (TX CSUM permanently off — 8B Apple AWDL subheader breaks hardware L4 CSUM):
+//   - NativeAddrX (default): NATIVE_WIFI (24B FC=0x08) | OPEN | ADDRX_EN (DA->TDLS peer AST lookup) | VDEV_CHECK
+//   - NativeIdx:             NATIVE_WIFI (24B FC=0x08) | OPEN | INDEX_LOOKUP_EN | ADDRY_EN | VDEV_CHECK (matches en0)
+//   - RawAddrX:              RAW (26B QoS FC=0x88)     | OPEN | ADDRX_EN | VDEV_CHECK
+//   - RawIdx:                RAW (26B QoS FC=0x88)     | OPEN | INDEX_LOOKUP_EN | ADDRY_EN | VDEV_CHECK
+constexpr uint32_t kDpBankAwdlNativeAddrX = kDpBankEncapNativeWifi | kDpBankEncryptOpen | kDpBankAddrX | kDpBankVdevCheck;
+constexpr uint32_t kDpBankAwdlNativeIdx =
+    kDpBankEncapNativeWifi | kDpBankEncryptOpen | kDpBankIndexLookup | kDpBankAddrY | kDpBankVdevCheck;
+constexpr uint32_t kDpBankAwdlNativeNoEncIdx =
+    kDpBankEncapNativeWifi | kDpBankIndexLookup | kDpBankAddrY | kDpBankVdevCheck;
+constexpr uint32_t kDpBankAwdlNativeNoEncAddrX = kDpBankEncapNativeWifi | kDpBankAddrX | kDpBankVdevCheck;
+constexpr uint32_t kDpBankAwdlEthIdx = kDpBankStation;
+constexpr uint32_t kDpBankAwdlEthAddrX = kDpBankEncapEthernet | kDpBankAddrX | kDpBankVdevCheck;
+constexpr uint32_t kDpBankAwdlRawAddrX = kDpBankEncapRaw | kDpBankEncryptOpen | kDpBankAddrX | kDpBankVdevCheck;
+constexpr uint32_t kDpBankAwdlRawIdx =
+    kDpBankEncapRaw | kDpBankEncryptOpen | kDpBankIndexLookup | kDpBankAddrY | kDpBankVdevCheck;
+constexpr uint32_t kDpBankAwdlRaw = kDpBankAwdlNativeAddrX;
 // A transmit descriptor (TCL data command, 8 words): the buffer (address low; address high 7:0, its manager 11:8 = 5 "software
 // 0", a cookie of ours 31:12); info0 (desc type 1: 0 a buffer, bank 7:2); info1 the TCL metadata in 31:16 (type 1 "vdev
 // based" 1:0, vdev 10:3, radio 12:11); info2 the length (15:0), "to firmware" (21), the packet offset (31:23); info3 "overwrite
@@ -1106,8 +1179,10 @@ constexpr uint32_t kDpReoBufTypeLinkDesc = 1u << 0, kDpReoPushShift = 1, kDpReoE
 // 29, FCS 31),
 // info14 (at 128: the decryption status 12:10, MSDU done 31); mpdu_start's tag at 140, its info2 at 148 (the TID 18:15), info4
 // at 176, the software peer at 186; the 802.11 header's TLV at 264.
-constexpr uint32_t kRxDescBytes = 392, kRxDescInfo5 = 46, kRxDescInfo10 = 76, kRxDescInfo11 = 80, kRxDescInfo13 = 124,
-                   kRxDescInfo14 = 128, kRxDescMpduInfo2 = 148, kRxDescPeerId = 186;
+constexpr uint32_t kRxDescBytes = 392, kRxDescMsduInfo0 = 4, kRxDescInfo5 = 46, kRxDescInfo10 = 76, kRxDescInfo11 = 80,
+                   kRxDescInfo12 = 92, kRxDescInfo13 = 124, kRxDescInfo14 = 128, kRxDescMpduInfo2 = 148,
+                   kRxDescAstIdx = 184, kRxDescPeerId = 186, kRxDescMpduInfo3 = 188, kRxDescMpduInfo5 = 192,
+                   kRxDescMpduInfo6 = 196, kRxDescMpduInfo7 = 236;
 constexpr uint32_t kRxDescMsduEndTag = 0, kRxDescMpduStartTag = 140, kRxDescPktHdr = 264;
 constexpr uint32_t kRxDescL3PadShift = 10, kRxDescL3PadMask = 0x3, kRxDescFirstMsdu = 1u << 12, kRxDescLastMsdu = 1u << 13;
 constexpr uint32_t kRxDescMsduLenMask = 0x3fff, kRxDescDecapShift = 8, kRxDescDecapMask = 0x3;

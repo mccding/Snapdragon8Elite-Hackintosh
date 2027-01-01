@@ -24,9 +24,9 @@ mkdir -p "$O/host-tests"
 # WifiQrtr.c (the copy of PianoPower's QRTR codec) and NwAwdlProto.c (clean-room AWDL protocol engine) are C sources.
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -c "$P/WifiQrtr.c" -o "$O/host-tests/WifiQrtr.o"
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -c "$P/NwAwdlProto.c" -o "$O/host-tests/NwAwdlProto.o"
-for t in user_control_host wifi_host bringup_host qmi_host wmi_host assoc_host profile_host sta_host dp_host net_host phy_host ba_host awdl_host; do
+for t in user_control_host wifi_host bringup_host qmi_host wmi_host assoc_host profile_host sta_host dp_host net_host phy_host ba_host awdl_host awdl_tlv_vht_host awdl_hwdp_datapath_host awdl_hwdp_lifecycle_host; do
   EXTRA=; [ "$t" = qmi_host ] && EXTRA="$O/host-tests/WifiQrtr.o"
-  [ "$t" = awdl_host ] && EXTRA="$O/host-tests/NwAwdlProto.o"
+  case "$t" in awdl_host|awdl_tlv_vht_host|awdl_hwdp_datapath_host|awdl_hwdp_lifecycle_host) EXTRA="$O/host-tests/NwAwdlProto.o" ;; esac
   "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/$t.cpp" $EXTRA -o "$O/host-tests/$t"
   "$O/host-tests/$t" || { echo "Error: PianoWifi host tests failed ($t)" >&2; exit 1; }
 done

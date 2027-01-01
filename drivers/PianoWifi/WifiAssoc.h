@@ -570,15 +570,30 @@ inline uint32_t assocBuildReorderQueueSetup(WmiWriter &w, uint8_t *buffer, uint3
   return wmiEnd(w);
 }
 
+// Detach hardware REO reorder queues for a peer before WMI_PEER_DELETE (tidMask=0x1ffff covers QoS 0..15 + non-QoS 16).
+inline uint32_t assocBuildReorderQueueRemove(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t vdevId,
+                                             const uint8_t *peer, uint32_t tidMask = 0x1ffffu)
+{
+  wmiBegin(w, buffer, capacity, kWmiCmdPeerReorderQueueRemove);
+  uint8_t *cmd = wmiStruct(w, kWmiTagReorderQueueRemoveCmd, kWmiReorderQueueRemoveWords);
+  if (cmd) {
+    wmiPut(cmd, 0, vdevId);
+    for (unsigned i = 0; i < 6; ++i) cmd[1 * 4 + i] = peer ? peer[i] : 0;
+    wmiPut(cmd, 3, tidMask);
+  }
+  return wmiEnd(w);
+}
+
 // ------------------------------------------------------------------------------------------------------- 705: a peer
-inline uint32_t assocBuildPeerCreate(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t vdevId, const uint8_t *peer)
+inline uint32_t assocBuildPeerCreateTyped(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t vdevId,
+                                          const uint8_t *peer, uint32_t peerType)
 {
   wmiBegin(w, buffer, capacity, kWmiCmdPeerCreate);
   uint8_t *cmd = wmiStruct(w, kWmiTagPeerCreateCmd, 4);
   if (cmd) {
     wmiPut(cmd, 0, vdevId);
     for (unsigned i = 0; i < 6; ++i) cmd[1 * 4 + i] = peer ? peer[i] : 0;
-    wmiPut(cmd, 3, kWmiPeerTypeDefault);
+    wmiPut(cmd, 3, peerType);
   }
   // One multi-link parameter structure, its flags zero: not a multi-link peer. This firmware's own host always sends it, and
   // a firmware that reads the array finds the structure it expects.
@@ -589,6 +604,11 @@ inline uint32_t assocBuildPeerCreate(WmiWriter &w, uint8_t *buffer, uint32_t cap
     wmiPut(array + kWmiTlvHeaderBytes, 0, 0);
   }
   return wmiEnd(w);
+}
+
+inline uint32_t assocBuildPeerCreate(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t vdevId, const uint8_t *peer)
+{
+  return assocBuildPeerCreateTyped(w, buffer, capacity, vdevId, peer, kWmiPeerTypeDefault);
 }
 
 inline uint32_t assocBuildPeerDelete(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t vdevId, const uint8_t *peer)
@@ -616,6 +636,21 @@ inline uint32_t assocBuildPeerSetParam(WmiWriter &w, uint8_t *buffer, uint32_t c
   return wmiEnd(w);
 }
 
+// Firmware-originated hardware TX ADDBA Request (WMI_ADDBA_SEND_CMDID 0x08002, tag 0x0a1, 5 words).
+inline uint32_t assocBuildAddbaSend(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t vdevId,
+                                    const uint8_t *peer, uint32_t tid, uint32_t bufSize)
+{
+  wmiBegin(w, buffer, capacity, kWmiCmdAddbaSend);
+  uint8_t *cmd = wmiStruct(w, kWmiTagAddbaSendCmd, 5);
+  if (cmd) {
+    wmiPut(cmd, 0, vdevId);
+    for (unsigned i = 0; i < 6; ++i) cmd[1 * 4 + i] = peer ? peer[i] : 0;
+    wmiPut(cmd, 3, tid);
+    wmiPut(cmd, 4, bufSize);
+  }
+  return wmiEnd(w);
+}
+
 // ------------------------------------------------------------------------------------------ 708: the peer's association
 struct PeerAssoc {
   uint32_t vdevId = 0, aid = 0;
@@ -631,7 +666,7 @@ struct PeerAssoc {
   uint8_t htRates[16] = {};
   uint32_t htRateCount = 0;
   bool vht = false;
-  uint32_t vhtRxMaxRate = 0, vhtRxMcs = 0, vhtTxMaxRate = 0, vhtTxMcs = 0;
+  uint32_t vhtRxMaxRate = 0, vhtRxMcs = 0, vhtTxMaxRate = 0, vhtTxMcs = 0, vhtTxMaxMcsNss = 0;
   bool he = false;
   uint32_t bwRxNssOverride = 0, ppetNssM1 = 0, ppetRuMask = 0, ppet[8] = {};
   uint32_t heCapInfo = 0, heOps = 0, heCapPhy[3] = {}, heMcsCount = 0, heCapInfoExt = 0;
@@ -697,6 +732,7 @@ inline uint32_t assocBuildPeerAssoc(WmiWriter &w, uint8_t *buffer, uint32_t capa
     wmiPut(vht, 1, assoc.vhtRxMcs);
     wmiPut(vht, 2, assoc.vhtTxMaxRate);
     wmiPut(vht, 3, assoc.vhtTxMcs);
+    if (assoc.vhtTxMaxMcsNss) wmiPut(vht, 4, assoc.vhtTxMaxMcsNss);
   }
   const uint32_t heMaps = (assoc.qos && assoc.he) ? (assoc.heMcsCount <= 2 ? assoc.heMcsCount : 2u) : 0u;
   uint8_t *heSets = wmiTlv(w, kWmiTagArrayStruct, 12u * heMaps);

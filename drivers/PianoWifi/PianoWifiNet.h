@@ -217,6 +217,7 @@ struct piano_wifi_8021x_result {
  * All public functions share the piano_wifi_net_ symbol prefix so
  * check-kext-imports.py validates the kext link automatically. */
 #define PIANO_WIFI_NET_AWDL_VERSION 1u
+#define PIANO_WIFI_NET_AWDL_VERSION_BATCH 2u
 #define PIANO_WIFI_AWDL_MAX_PEERS 16u
 #define PIANO_WIFI_AWDL_SERVICE_TLVS_MAX 2048u
 
@@ -293,6 +294,8 @@ struct piano_wifi_net_awdl_client {
   void (*action_rx)(void *ctx, const struct piano_awdl_action_meta *meta,
                     const uint8_t *action_body, uint32_t length);
   void (*bt_coex)(void *ctx, int ch6_active);
+  /* Present when version >= PIANO_WIFI_NET_AWDL_VERSION_BATCH (batched ifnet_input packet chain). */
+  void (*rx_eth_batch)(void *ctx, const uint8_t *const *frames, const uint32_t *lengths, uint32_t count);
 };
 
 int piano_wifi_net_awdl_attach(const struct piano_wifi_net_awdl_client *client);

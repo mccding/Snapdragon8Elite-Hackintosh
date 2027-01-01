@@ -46,6 +46,7 @@ extern "C" {
 #define NW_IEEE80211_FCTL_STYPE_ACTION_NOACK 0x00e0u
 #define NW_IEEE80211_STYPE_QOS_DATA     0x0080u
 #define NW_IEEE80211_FCTL_PROTECTED     0x4000u
+#define NW_IEEE80211_FCTL_ORDER         0x8000u
 
 #define NW_WLAN_CATEGORY_VENDOR_SPEC    0x7fu
 #define NW_AWDL_OUI_0                   0x00u
@@ -117,10 +118,19 @@ extern "C" {
 #define NW_AWDL_TLV_ENH_DATA_RATE_CAPS  0x07u
 #define NW_AWDL_TLV_DATA_PATH_STATE     0x0cu
 #define NW_AWDL_TLV_ARPA                0x10u
+#define NW_AWDL_TLV_VHT_CAPS            0x11u
 #define NW_AWDL_TLV_CHANSEQ             0x12u
 #define NW_AWDL_TLV_SYNCTREE            0x14u
 #define NW_AWDL_TLV_VERSION             0x15u
 #define NW_AWDL_TLV_ELECTION_V2         0x18u
+
+#define NW_AWDL_OPCLASS_80MHZ           128u
+#define NW_AWDL_VHT_CAPS_LEN            14u
+#define NW_AWDL_HT_CAPS_2SS             0x006eu
+#define NW_AWDL_VHT_CAPS_INFO_2SS       0x038001b2u
+#define NW_AWDL_VHT_MCS_MAP_2SS_MCS9    0xfffau
+#define NW_AWDL_VHT_MAX_RATE_867        867u
+#define NW_AWDL_ROC_FAST_MAX_DWELL_MS   260u
 
 /* macOS 27.3 (26C5035r) verified AWDL Version TLV value */
 #define NW_AWDL_TLV_VERSION_VALUE       0xa2u
@@ -213,6 +223,15 @@ struct nw_awdl_peer {
   bool has_chanseq;
   bool has_sync;
   bool has_service_params;
+  bool has_ht_caps;
+  bool has_vht_caps;
+  bool supports_80mhz;
+  uint8_t max_nss;
+  uint16_t ht_caps;
+  uint8_t ht_mcs_mask[2];
+  uint32_t vht_caps;
+  uint16_t vht_rx_mcs;
+  uint16_t vht_tx_mcs;
   uint8_t mac[6];
   uint8_t ipv6_ll[16];
   uint8_t version;
@@ -271,6 +290,12 @@ struct nw_awdl_proto_stats {
   uint8_t last_rx_c4;
   uint8_t last_rx_c1;
   uint8_t last_rx_our_ch;
+  uint32_t unknown_tlv_count;
+  uint8_t last_unknown_tlv_type;
+  uint16_t last_unknown_tlv_len;
+  uint8_t last_unknown_tlv_sample[16];
+  uint16_t last_dp_tlv_len;
+  uint8_t last_dp_tlv[64];
 };
 
 struct nw_awdl_proto {
@@ -279,6 +304,15 @@ struct nw_awdl_proto {
   bool custom_chanseq;
   bool has_master_sync;
   bool omit_arpa;
+  bool advertise_vht80;
+  bool fast_mode;
+  bool suppress_ch6_active;
+  uint8_t hwdp_chan;
+  uint8_t hwdp_chan_mode;
+  bool infra_dp_enabled;
+  uint16_t infra_dp_flags;
+  uint8_t infra_bssid[6];
+  uint16_t infra_chan;
   uint8_t presence_mode;
   uint16_t aw_seq;
   uint16_t aw_base;
@@ -370,6 +404,15 @@ void nw_awdl_proto_set_mac(struct nw_awdl_proto *proto, const uint8_t self_mac[6
 void nw_awdl_proto_set_enabled(struct nw_awdl_proto *proto, bool enabled, uint32_t oper_mode, uint64_t now_ms);
 void nw_awdl_proto_set_country(struct nw_awdl_proto *proto, const char cc[2]);
 void nw_awdl_proto_set_hostname(struct nw_awdl_proto *proto, const char *name);
+void nw_awdl_proto_set_vht80(struct nw_awdl_proto *proto, bool advertise_vht80);
+void nw_awdl_proto_set_hwdp_chan(struct nw_awdl_proto *proto, uint8_t chan);
+void nw_awdl_proto_set_hwdp_chan_mode(struct nw_awdl_proto *proto, uint8_t chan, uint8_t mode);
+void nw_awdl_proto_set_infra_info(struct nw_awdl_proto *proto, bool enabled, const uint8_t bssid[6], uint16_t chan);
+void nw_awdl_proto_set_infra_dp_flags(struct nw_awdl_proto *proto, uint16_t flags);
+void nw_awdl_proto_set_fast_mode(struct nw_awdl_proto *proto, bool fast_mode, bool suppress_ch6_active);
+const struct nw_awdl_peer *nw_awdl_proto_find_peer(const struct nw_awdl_proto *proto, const uint8_t mac[6]);
+uint32_t nw_awdl_proto_peer_best_5g_freq_mhz(const struct nw_awdl_proto *proto, const uint8_t mac[6]);
+int nw_awdl_build_vht_caps_tlv(uint8_t out_val[NW_AWDL_VHT_CAPS_LEN]);
 uint8_t nw_awdl_proto_master_channel(const struct nw_awdl_proto *proto);
 uint8_t nw_awdl_proto_secondary_channel(const struct nw_awdl_proto *proto);
 int nw_awdl_proto_set_chanseq_mhz(struct nw_awdl_proto *proto, const uint16_t *freqs_mhz, size_t count);

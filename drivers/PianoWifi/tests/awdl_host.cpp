@@ -375,14 +375,16 @@ void testEngineProtocolAndMachines()
   }
   CHECK(mon.state == MonState::kActive && mon.ownsErrDst());
 
-  // HTT 0x0c filter bit verification
+  // HTT 0x0c filter bit verification (MO-only default: NEVER set sticky FP_MGMT_ACTION BIT 9)
   uint8_t selHost[kHttRxSelectionWords * 4u] = {};
   uint8_t selMon[kHttRxSelectionWords * 4u] = {};
   CHECK(buildAwdlRxSelectionHostBuf(selHost, sizeof(selHost), 0u, true) == sizeof(selHost));
   CHECK(buildAwdlRxSelectionMonStatus(selMon, sizeof(selMon), 0u, true) == sizeof(selMon));
-  CHECK(readU32(selHost + 4u * 3u) == kHttRxSelFlags1ActionAll);
+  CHECK(readU32(selHost + 4u * 3u) == kHttRxSelFlags1ActionMoOnly);
+  CHECK((readU32(selHost + 4u * 3u) & (1u << 9u)) == 0u);
   CHECK((readU32(selHost + 4u * 5u) & kHttRxSelFlags3MoData) == kHttRxSelFlags3MoData);
-  CHECK(readU32(selMon + 4u * 3u) == kHttRxSelFlags1ActionAll);
+  CHECK(readU32(selMon + 4u * 3u) == kHttRxSelFlags1ActionMoOnly);
+  CHECK((readU32(selMon + 4u * 3u) & (1u << 9u)) == 0u);
   CHECK(readU32(selMon + 4u * 5u) == kHttRxSelFlags3MoData);
 
   // SW2WBM + ReinjectDedup + synthetic drainMonitorErrDst

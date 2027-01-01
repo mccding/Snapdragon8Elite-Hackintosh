@@ -49,11 +49,14 @@ struct HttPeerMap {
   uint8_t mac[6] = {};
   bool unmapped = false, hasSearch = false;
 };
-constexpr unsigned kHttPeerMapsKept = 4;
+constexpr unsigned kHttPeerMapsKept = 8;
+constexpr unsigned kHttActivePeersMax = 16;
 
 struct HttRx {
   HttRing ring[kHttRings];
-  HttPeerMap peer[kHttPeerMapsKept];   // the last four peer maps and unmaps, the newest at (peerEvents - 1) % 4
+  HttPeerMap peer[kHttPeerMapsKept];   // the last eight peer maps and unmaps, the newest at (peerEvents - 1) % 8
+  HttPeerMap activePeers[kHttActivePeersMax];
+  bool activePeerUsed[kHttActivePeersMax] = {};
   uint32_t peerEvents = 0, peerUnmaps = 0;
   // the buffers: the refill ring's, then each status ring's
   uint64_t refillBus[kRxRefillEntries] = {};
@@ -72,7 +75,7 @@ struct HttRx {
   uint32_t t2hMessages = 0, t2hTypes[8] = {}, t2hTypeCount = 0, peerMaps = 0;
   uint32_t refillPosted = 0, refillTaken = 0, statusRecycled = 0, errorsSeen = 0, macBufFilled[kRxRadios] = {};
   uint32_t announced = 0;
-  bool errDstOwned = false;   // when true, PianoWifi AWDL Monitor VDEV owns draining kHttErrDst
+  bool errDstOwned = false;   // when true, PianoWifi AWDL drainMonitorErrDst owns draining kHttErrDst
 };
 
 // Linux ath12k/hal.c SRNG pointer barriers on ARM64: dma_rmb() after reading head/tail, dma_wmb() before writing LMAC
@@ -282,30 +285,105 @@ inline void httReceive(HttRx &rx, const uint8_t *payload, uint32_t length)
     rx.versionMajor = (word0 >> 16) & 0xffu;
   } else if (type == kHttT2hPeerMap || type == kHttT2hPeerMap2 || type == kHttT2hPeerMap3 || type == kHttT2hPeerUnmap ||
              type == kHttT2hPeerUnmap2) {
-    if (length < 12) return;
     const bool unmap = type == kHttT2hPeerUnmap || type == kHttT2hPeerUnmap2;
-    HttPeerMap &p = rx.peer[rx.peerEvents % kHttPeerMapsKept];
-    renew(p);
-    p.type = type;
-    p.unmapped = unmap;
-    p.vdevId = (word0 >> 8) & 0xffu;
-    p.peerId = (word0 >> 16) & 0xffffu;
-    const uint32_t lo = get32(payload + 4), word2 = get32(payload + 8);
-    for (unsigned i = 0; i < 4; ++i) p.mac[i] = uint8_t(lo >> (8 * i));
-    p.mac[4] = uint8_t(word2 & 0xffu);
-    p.mac[5] = uint8_t((word2 >> 8) & 0xffu);
+    // PEER_MAP/2/3 carry vdevId + peerId + 6-byte MAC (>= 12 bytes).
+    // PEER_UNMAP/PEER_UNMAP2 (ath12k HTT_T2H_PEER_UNMAP_INFO_PEER_ID) guarantee only word 0 (>= 4 bytes);
+    // PEER_UNMAP2 word 1..2 carry mac_id/flags (NOT MAC bytes), so peerId is the authoritative lookup key.
+    if (!unmap && length < 12) return;
+    if (unmap && length < 4) return;
+    uint32_t vdevId = (word0 >> 8) & 0xffu;
+    const uint32_t peerId = (word0 >> 16) & 0xffffu;
+    uint8_t mac[6] = {};
     if (!unmap) {
+      const uint32_t lo = get32(payload + 4), word2 = get32(payload + 8);
+      for (unsigned i = 0; i < 4; ++i) mac[i] = uint8_t(lo >> (8 * i));
+      mac[4] = uint8_t(word2 & 0xffu);
+      mac[5] = uint8_t((word2 >> 8) & 0xffu);
       const uint32_t word3 = length >= 16 ? get32(payload + 12) : 0;
+      HttPeerMap entry;
+      entry.type = type;
+      entry.unmapped = false;
+      entry.vdevId = vdevId;
+      entry.peerId = peerId;
+      for (unsigned k = 0; k < 6; ++k) entry.mac[k] = mac[k];
       if (type == kHttT2hPeerMap3) {
-        p.hwPeerId = word3 & 0xffffu;
-        p.astHash = word3 >> 16;
+        entry.hwPeerId = word3 & 0xffffu;
+        entry.astHash = word3 >> 16;
       } else {
-        p.hwPeerId = (word2 >> 16) & 0xffffu;
-        p.astHash = type == kHttT2hPeerMap2 ? (word3 & 0xffffu) : 0;
+        entry.hwPeerId = (word2 >> 16) & 0xffffu;
+        entry.astHash = type == kHttT2hPeerMap2 ? (word3 & 0xffffu) : 0;
       }
-      p.hasSearch = type != kHttT2hPeerMap && length >= 16;
+      entry.hasSearch = type != kHttT2hPeerMap && length >= 16;
+      int slot = -1;
+      for (unsigned i = 0; i < kHttActivePeersMax; ++i) {
+        if (!rx.activePeerUsed[i]) {
+          if (slot < 0) slot = int(i);
+          continue;
+        }
+        bool sameMac = rx.activePeers[i].vdevId == vdevId;
+        for (unsigned k = 0; k < 6 && sameMac; ++k) sameMac = rx.activePeers[i].mac[k] == mac[k];
+        if (rx.activePeers[i].peerId == peerId || sameMac) {
+          // Purge all stale duplicates matching either peerId or (vdevId, mac) across the full table.
+          rx.activePeerUsed[i] = false;
+          renew(rx.activePeers[i]);
+          if (slot < 0) slot = int(i);
+        }
+      }
+      if (slot < 0) {
+        // Table full: never evict en0 (vdevId == 0) if any non-zero vdev slot exists.
+        const unsigned start = rx.peerEvents % kHttActivePeersMax;
+        for (unsigned j = 0; j < kHttActivePeersMax; ++j) {
+          const unsigned idx = (start + j) % kHttActivePeersMax;
+          if (rx.activePeers[idx].vdevId != 0u) {
+            slot = int(idx);
+            break;
+          }
+        }
+        if (slot < 0) slot = int(start);
+      }
+      rx.activePeers[slot] = entry;
+      rx.activePeerUsed[slot] = true;
+      HttPeerMap &p = rx.peer[rx.peerEvents % kHttPeerMapsKept];
+      p = entry;
       ++rx.peerMaps;
     } else {
+      bool matched = false;
+      for (unsigned i = 0; i < kHttActivePeersMax; ++i) {
+        if (rx.activePeerUsed[i] && rx.activePeers[i].peerId == peerId) {
+          if (!matched) {
+            vdevId = rx.activePeers[i].vdevId;
+            for (unsigned k = 0; k < 6; ++k) mac[k] = rx.activePeers[i].mac[k];
+          }
+          rx.activePeerUsed[i] = false;
+          renew(rx.activePeers[i]);
+          matched = true;
+        }
+      }
+      // Legacy PEER_UNMAP (0x04) may carry MAC in words 1..2 if the peer map predates activePeers tracking.
+      if (!matched && type == kHttT2hPeerUnmap && length >= 12) {
+        const uint32_t lo = get32(payload + 4), word2 = get32(payload + 8);
+        for (unsigned i = 0; i < 4; ++i) mac[i] = uint8_t(lo >> (8 * i));
+        mac[4] = uint8_t(word2 & 0xffu);
+        mac[5] = uint8_t((word2 >> 8) & 0xffu);
+        for (unsigned i = 0; i < kHttActivePeersMax; ++i) {
+          if (!rx.activePeerUsed[i]) continue;
+          bool sameMac = true;
+          for (unsigned k = 0; k < 6 && sameMac; ++k) sameMac = rx.activePeers[i].mac[k] == mac[k];
+          if (sameMac && (vdevId == 0u || rx.activePeers[i].vdevId == vdevId)) {
+            vdevId = rx.activePeers[i].vdevId;
+            rx.activePeerUsed[i] = false;
+            renew(rx.activePeers[i]);
+            break;
+          }
+        }
+      }
+      HttPeerMap &p = rx.peer[rx.peerEvents % kHttPeerMapsKept];
+      renew(p);
+      p.type = type;
+      p.unmapped = true;
+      p.vdevId = vdevId;
+      p.peerId = peerId;
+      for (unsigned k = 0; k < 6; ++k) p.mac[k] = mac[k];
       ++rx.peerUnmaps;
     }
     ++rx.peerEvents;
@@ -388,17 +466,27 @@ inline uint32_t httRefillFlush(HttRx &rx, bool *deferred = nullptr)
   return count;
 }
 
-// The newest peer map for an address and a device, or null.
+// The active peer map for an address and a device, or null (never evicted by unrelated vdev churn).
 inline const HttPeerMap *httPeerMapOf(const HttRx &rx, uint32_t vdevId, const uint8_t *mac)
 {
-  const uint32_t kept = rx.peerEvents < kHttPeerMapsKept ? rx.peerEvents : kHttPeerMapsKept;
-  for (uint32_t i = 0; i < kept; ++i) {
-    const HttPeerMap &p = rx.peer[(rx.peerEvents - 1 - i) % kHttPeerMapsKept];
-    bool same = p.vdevId == vdevId || p.unmapped;   // an unmap names no device
+  if (!mac) return nullptr;
+  for (unsigned i = 0; i < kHttActivePeersMax; ++i) {
+    if (!rx.activePeerUsed[i]) continue;
+    const HttPeerMap &p = rx.activePeers[i];
+    if (p.vdevId != vdevId) continue;
+    bool same = true;
     for (unsigned k = 0; k < 6 && same; ++k) same = p.mac[k] == mac[k];
-    if (same) return p.unmapped ? nullptr : &p;
+    if (same) return &p;
   }
   return nullptr;
+}
+
+inline bool httPeerIdMapped(const HttRx &rx, uint32_t peerId)
+{
+  for (unsigned i = 0; i < kHttActivePeersMax; ++i) {
+    if (rx.activePeerUsed[i] && rx.activePeers[i].peerId == peerId) return true;
+  }
+  return false;
 }
 
 // One turn: the refill ring's tail read (what the firmware has taken so far), each status ring's buffers the hardware took

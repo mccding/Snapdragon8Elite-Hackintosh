@@ -1946,9 +1946,9 @@
     },
     {
       "path": "tooling/k27/build-native-piano-wifi.sh",
-      "old_sha256": "ca3091fdedcd349190e8c3fbbe2587984af25920f4fc3a8febda8b57c20c7262",
-      "new_sha256": "407f224916424204031ab253f08d5588001d548ce9dd26d0b8b33f59f1bb1e7a",
-      "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
+      "old_sha256": "407f224916424204031ab253f08d5588001d548ce9dd26d0b8b33f59f1bb1e7a",
+      "new_sha256": "ccad63d69faa45f9da8f572ae5b93837a88053a3a22be4111b80ae6f44ba7d00",
+      "source": "feat/wifi-awdl-hwdp-scc",
       "class": "A",
       "status": "committed"
     },
