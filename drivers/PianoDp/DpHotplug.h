@@ -53,11 +53,15 @@ class DpHotplug {
   DpHotplugStatus status() const { return status_; }
   DpLink link() const { return link_; }
   const DpExternalModes &modes() const { return modes_; }
+  const EdidInfo &edid() const { return edidScratch_; }
+  const uint8_t *rawEdid() const { return edidBytes_; }
+  const DpReceiverCaps &caps() const { return caps_; }
   // The service vector is diagnostic. This model handles topology and link status.
   const DpHpdIrq &lastIrq() const { return lastIrq_; }
 
   template <typename Io>
-  DpHotplugStatus hpd(Io &io, bool high, bool irq, unsigned pinLanes)
+  DpHotplugStatus hpd(Io &io, bool high, bool irq, unsigned pinLanes,
+                      uint32_t maxRateKhz = kPianoDpMaxRateKhz, bool tolerantEdid = false)
   {
     if (!high) {
       disconnect(io);
@@ -81,7 +85,7 @@ class DpHotplug {
     pinLanes_ = pinLanes;
     if (!validDpLaneCount(pinLanes)) return status_ = DpHotplugStatus::InvalidPinLanes;
 
-    status_ = activate(io);
+    status_ = activate(io, maxRateKhz, tolerantEdid);
     if (status_ != DpHotplugStatus::Active) io.teardown();
     return status_;
   }
@@ -93,6 +97,8 @@ class DpHotplug {
   DpExternalModes modes_{};
   DpReceiverCaps caps_{};
   DpHpdIrq lastIrq_{};
+  uint8_t edidBytes_[kEdidMaxBytes]{}; // scratch in object (heap-allocated by PianoDp) to keep kernel stack <= 2048 B
+  EdidInfo edidScratch_{};
 
   static constexpr DpHotplugStatus branchStatus(unsigned sinks)
   {
@@ -122,11 +128,12 @@ class DpHotplug {
   }
 
   template <typename Io>
-  DpHotplugStatus activate(Io &io)
+  __attribute__((noinline)) DpHotplugStatus activate(Io &io, uint32_t maxRateKhz, bool tolerantEdid)
   {
     DpReceiverCaps caps;
     DpAuxStatus aux;
     if (!dp_train_detail::readReceiverCaps(io, caps, aux)) return DpHotplugStatus::TrainFailed;
+    caps_ = caps;
     if (caps.hasSinkCount()) {
       uint8_t count = 0;
       if (io.auxRead(kDpSinkCount, &count, 1) != DpAuxStatus::Ack) return DpHotplugStatus::TrainFailed;
@@ -134,33 +141,38 @@ class DpHotplug {
       if (topology != DpHotplugStatus::Active) return topology;
     }
 
-    uint8_t bytes[kEdidMaxBytes]{};
+    for (size_t i = 0; i < kEdidMaxBytes; ++i) edidBytes_[i] = 0;
     size_t length = kEdidBlockBytes;
     for (size_t offset = 0; offset < length; offset += kDpEdidAuxChunk) {
       for (unsigned attempt = 1;; ++attempt) {
-        const DpAuxStatus reply = io.readEdid(offset, bytes + offset, kDpEdidAuxChunk);
+        const DpAuxStatus reply = io.readEdid(offset, edidBytes_ + offset, kDpEdidAuxChunk);
         if (reply == DpAuxStatus::Ack) break;
         if (attempt == kDpEdidAuxAttempts || (reply != DpAuxStatus::Defer && reply != DpAuxStatus::Timeout))
           return DpHotplugStatus::EdidAuxError;
         io.delayUs(kDpEdidAuxRetryDelayUs);
       }
       if (offset + kDpEdidAuxChunk == kEdidBlockBytes) {
-        if (!edid_detail::edidHeaderOk(bytes) || !edid_detail::edidChecksumOk(bytes) || bytes[126] >= kEdidMaxBlocks)
+        if (!edid_detail::edidHeaderOk(edidBytes_) || !edid_detail::edidChecksumOk(edidBytes_))
           return DpHotplugStatus::BadEdid;
-        length = (size_t(bytes[126]) + 1) * kEdidBlockBytes;
+        const size_t extBlocks = edidBytes_[126] < kEdidMaxBlocks ? size_t(edidBytes_[126]) : (kEdidMaxBlocks - 1);
+        if (!tolerantEdid && edidBytes_[126] >= kEdidMaxBlocks) return DpHotplugStatus::BadEdid;
+        length = (extBlocks + 1) * kEdidBlockBytes;
       }
     }
 
-    EdidInfo edid;
-    if (parseEdid(bytes, length, edid) != EdidStatus::Ok) return DpHotplugStatus::BadEdid;
-    const DpTrainResult training = dp_train_detail::trainWithCaps(io, pinLanes_, caps);
+    const EdidStatus edidSt = tolerantEdid ? parseEdidTolerant(edidBytes_, length, edidScratch_)
+                                           : parseEdid(edidBytes_, length, edidScratch_);
+    if (edidSt != EdidStatus::Ok) return DpHotplugStatus::BadEdid;
+    const DpTrainResult training = dp_train_detail::trainWithCaps(io, pinLanes_, caps, maxRateKhz);
     if (training.status != DpTrainStatus::Trained) return DpHotplugStatus::TrainFailed;
 
-    const DpExternalModes modes = buildDpExternalModes(edid, training.link, DpPixelFormat::Rgb8);
-    if (!modes.count) return DpHotplugStatus::NoMode;
-    if (!io.startStream(training.link, modes.modes[0])) return DpHotplugStatus::StreamFailed;
+    modes_ = buildDpExternalModes(edidScratch_, training.link, DpPixelFormat::Rgb8, maxRateKhz);
+    if (!modes_.count) return DpHotplugStatus::NoMode;
+    if (!io.startStream(training.link, modes_.modes[0])) {
+      modes_ = {};
+      return DpHotplugStatus::StreamFailed;
+    }
     link_ = training.link;
-    modes_ = modes;
     caps_ = caps;
     return DpHotplugStatus::Active;
   }

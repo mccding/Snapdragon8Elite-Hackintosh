@@ -86,6 +86,7 @@
 #include <PianoUsbcContract.h>   // PianoPower's USB-C relay (UCSI)
 #include <PianoAdspContract.h>   // PianoPower's USB-C port events (the port notifications, read only)
 #include <PianoPowerContract.h>  // System sleep power-tree contract (kOff/kOn + cancelSystemSleep)
+#include <PianoUsbComboLease.h>  // Phase B/D QMP USB3/DP combo arbiter (PianoPower sole owner)
 
 SYSCTL_DECL(_kern);
 
@@ -653,28 +654,59 @@ HostPolicy policy()
   return p;
 }
 
+bool gUsb3ComboHeld = false;
+bool gUsb3ComboRev = false;
+
 bool hostSwitchLogged(SwitchResult &sw)
 {
   if (!gHostDeadline || nowMs() >= gHostDeadline) {
     stage(-10, "host switch refused without a live deadline");
     return false;
   }
+  bool forceUtmiForDp4 = false;
   if (!gArgs.utmi && gArgs.qmpOrient && gArgs.qmp) {
     const Clocks cOrient = surveyClocks(load);
     if (cOrient.phyOn && (cOrient.pipe & 1u) && (cOrient.clkrefUsb3 & 1u)) {
       const bool wantReverse = (load(tlmmIo(kGpioOrientation)) & 1u) != 0;
+      const uint32_t comboBefore = piano_qmp_combo_word();
+      const bool dpLive = (comboBefore & PIANO_QMP_LEASE_DP) != 0;
+      const bool pinDLive = (comboBefore & PIANO_QMP_LEASE_PIN_D) != 0;
       captureQmpSnapshotOnce();
-      const QmpOrientResult qr = qmpSwitchOrientation(gHal, wantReverse, gQmpSnap.valid ? &gQmpSnap : nullptr, true);
-      if (qr.switched || !qr.ok) {
-        note("host switch: QMP orientation %s (%s): typec %02x->%02x mode %02x->%02x pcsStatus1 %02x wait %u us serdes0 %02x->%02x snap %u/%u bcr %u stores %u (%s)",
-             wantReverse ? "reverse" : "normal", qr.ok ? "READY" : qr.skippedDp ? "SKIPPED-DP" : "FAILED",
-             qr.beforeTypec, qr.afterTypec, qr.beforeMode, qr.afterMode, qr.pcsStatus1, qr.waitUs,
-             qr.serdesBefore, qr.serdesAfter, unsigned(qr.restoredSnap), gQmpSnap.nonZero, unsigned(qr.usedBcr), qr.stores, qr.why);
+      PianoQmpComboPlan cplan{};
+      if (piano_qmp_combo_acquire_usb3(wantReverse, pinDLive, &cplan) == 0 && cplan.admitted) {
+        gUsb3ComboHeld = true;
+        gUsb3ComboRev = wantReverse;
+        if (cplan.com_action == PIANO_QMP_ACTION_ATTACH_PEER || (dpLive && pinDLive)) {
+          // Pin D concurrent join: never pulse DP_COM_SW_RESET or DP BCR!
+          const QmpPinDJoinResult jr = qmpJoinPinD(gHal, wantReverse, gQmpSnap.valid ? &gQmpSnap : nullptr);
+          note("host switch: QMP Pin D join rev=%u -> %s (mode %#x->%#x pcs %#02x dp2Preserved=%u fallback=%u)",
+               unsigned(wantReverse), jr.why, jr.beforeMode, jr.afterMode, jr.pcsStatus1,
+               unsigned(jr.dp2Preserved), unsigned(jr.fallbackUtmi));
+          if (!jr.ok) {
+            PianoQmpComboExit ex{};
+            (void)piano_qmp_combo_release_usb3(wantReverse, true, &ex);
+            gUsb3ComboHeld = false;
+            forceUtmiForDp4 = true;
+          }
+        } else {
+          const QmpOrientResult qr = qmpSwitchOrientation(gHal, wantReverse, gQmpSnap.valid ? &gQmpSnap : nullptr, true);
+          if (qr.switched || !qr.ok) {
+            note("host switch: QMP orientation %s (%s): typec %02x->%02x mode %02x->%02x pcsStatus1 %02x wait %u us serdes0 %02x->%02x snap %u/%u bcr %u stores %u (%s)",
+                 wantReverse ? "reverse" : "normal", qr.ok ? "READY" : qr.skippedDp ? "SKIPPED-DP" : "FAILED",
+                 qr.beforeTypec, qr.afterTypec, qr.beforeMode, qr.afterMode, qr.pcsStatus1, qr.waitUs,
+                 qr.serdesBefore, qr.serdesAfter, unsigned(qr.restoredSnap), gQmpSnap.nonZero, unsigned(qr.usedBcr), qr.stores, qr.why);
+          }
+          if (qr.ok) piano_qmp_combo_mark_reset_done();
+        }
+      } else {
+        // DP4 owns QMP PHY (or orientation conflict): fall back cleanly to UTMI USB2HOST!
+        note("host switch: QMP USB3 lease refused (word=%#x): falling back to UTMI USB2HOST", comboBefore);
+        forceUtmiForDp4 = true;
       }
     }
   }
   Qmp qBefore;
-  const bool qmpOk = !gArgs.utmi && qmpPipeReady(&qBefore);
+  const bool qmpOk = !gArgs.utmi && !forceUtmiForDp4 && qmpPipeReady(&qBefore);
   HostPolicy hp = policy();
   hp.utmiAsPipe = !qmpOk;
   stage(10, qmpOk ? "host switch: device stopped, glue (override off, QMP USB3 PIPE), soft reset, PRTCAPDIR host"
@@ -888,6 +920,15 @@ bool hostEnd(Probe *pr, const SwitchResult &sw, bool back)
   note("back: GUCTL1 %08x (found %08x), GCTL clock gating %s (found %s)", b.now.guctl1, sw.found.guctl1,
        (b.now.gctl & kGctlDsblClkGtng) ? "off" : "on", (sw.found.gctl & kGctlDsblClkGtng) ? "off" : "on");
   if (!b.ok) stage(-20, b.why);
+  if (gUsb3ComboHeld) {
+    PianoQmpComboExit ex{};
+    if (piano_qmp_combo_release_usb3(gUsb3ComboRev, true, &ex) == 0 &&
+        ex.com_action == PIANO_QMP_TEARDOWN_DEPART_KEEP_COM) {
+      (void)qmpParkUsb3KeepDp(gHal);
+      note("back: parked USB3 PCS cleanly while preserving Pin D DP2 link");
+    }
+    gUsb3ComboHeld = false;
+  }
   return b.ok;
 }
 
@@ -2162,6 +2203,7 @@ void portManager(IOService *self)
       dsi.bootStrict = gArgs.handoff == 6;
       dsi.bootHost = gArgs.handoff == 6;
       dsi.bootDrSwap = !shared && gArgs.uor == 1;
+      dsi.dpLeaseActive = piano_qmp_combo_dp_active();
       (void)drSwap.step(dsi);
       self->setProperty("piano-usbhost-drswap", pianousbc::drSwapStateName(drSwap.state()));
       self->setProperty("piano-usbhost-drswap-why", pianousbc::drSwapReasonName(drSwap.reason()));

@@ -1,32 +1,33 @@
 #!/bin/bash
-# Build package/PianoDp (USB-C DisplayPort Alt Mode, backlog B8; level 1, read only: D1 the survey of the DP controller, the QMP PHY's
-# DP half and the DPU's DP side, each block behind its clock gate; D2 the DSP's USB-C port notifications through PianoPower's client
-# contract, decoded and logged per port; D6's shared configuration and plug schedule, which NativeGopDisplay's second display uses) as a
-# k27 native kext: the host tests first (tests/dp_host.cpp: the gates on a register model, the decoders, the DPU path verdict, the
-# notification decoder, the pin-assignment table and link budget, the HPD state machine, D6's arguments and schedule), a store check of
-# the portable headers, then the objects in out/native-kexts/PianoDp for tooling/k27/kext/PianoDp.json and the import check (PianoPower's
-# client functions come from PianoPower, listed before PianoDp). Inert without the boot argument piano-dp (docs/drivers/displayport.md).
-# The DPU's and the USB side's facts and survey pieces are included, not copied (package/PianoDpu, package/PianoUsbHost, package/PianoDwc3).
-#   environment: PIANO_K27_TREE (the k27 tree, read only: its compile recipes), K27_OBJ (default k27-native-obj), CXX (host compiler
-#                for the tests, default c++), K27_KERNEL (for the import check; skipped when absent)
+# Build drivers/PianoDp (SM8750 USB-C DisplayPort Alt Mode: D1 survey, D2 port events,
+# Phase B QMP/DISPCC/mdss_dp0 AUX+EDID+LinkTrain bringup, Phase C DPU12 external pipe & scanout)
+# as a k27 native kext with full ASan/UBSan host tests, deterministic QMP table check,
+# dual-track store-free audit on all 12 pure model headers, <= 2048 B kext frame guard, and import check.
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 . "$D/tooling/k27/k27-tree.sh"; K=$PIANO_K27_TREE
 P=$D/drivers/PianoDp; O=$D/out/native-kexts/PianoDp
-INC=(-I "$P" -I "$D/drivers/PianoDpu" -I "$D/drivers/PianoUsbHost" -I "$D/drivers/PianoDwc3")
-mkdir -p "$O/host-tests"
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror "${INC[@]}" "$P/tests/dp_host.cpp" -o "$O/host-tests/dp_host"
-"$O/host-tests/dp_host" || { echo "Error: PianoDp host tests failed" >&2; exit 1; }
-# The portable headers hold no store: no str instruction and no assignment through a volatile pointer (the kext's only MMIO access is
-# PianoDp.cpp's ldr; it has no store helper at all).
-if grep -nE '"str|volatile[^;]*\*[^;]*[^=!<>]=[^=]' "$P/DpHw.h" "$P/DpSurvey.h" "$P/DpPort.h" "$P/DpFake.h"; then
+INC=(-I "$P" -I "$D/drivers/PianoDpu" -I "$D/drivers/PianoUsbHost" -I "$D/drivers/PianoDwc3" -I "$D/drivers/include" -I "$O/gen")
+mkdir -p "$O/host-tests" "$O/gen"
+python3 "$D/tooling/dp/dp-phy-tables.py" check "$D/data/dp" >&2
+python3 "$D/tooling/dp/dp-phy-tables.py" header "$D/data/dp" "$O/gen/DpQmpTables.h"
+HOST_FLAGS=(-std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all)
+for t in dp_host dp_d0_host dp_d6_handoff_host dp_edid_aux_stress_host dp_phase_a_models_host dp_mmio_bringup_host; do
+  "${CXX:-c++}" "${HOST_FLAGS[@]}" "${INC[@]}" "$P/tests/$t.cpp" -o "$O/host-tests/$t"
+  "$O/host-tests/$t" || { echo "Error: PianoDp host tests failed ($t)" >&2; exit 1; }
+done
+# Dual-track store-free check (Pitfall 4): ALL 12 portable survey/model headers hold zero stores;
+# runtime hardware writes live solely in DpMmioIo.h + PianoDp.cpp gated by piano-dp >= 2.
+if grep -nE '"str|volatile[^;]*\*[^;]*[^=!<>]=[^=]' \
+  "$P/DpHw.h" "$P/DpSurvey.h" "$P/DpPort.h" "$P/DpFake.h" \
+  "$P/DpEdid.h" "$P/DpLinkTrain.h" "$P/DpExternalModes.h" "$P/DpHotplug.h" "$P/DpQmpPhy.h" \
+  "$P/DpEdidQuirks.h" "$P/DpHdmiBranch.h" "$P/DpAudioSdp.h"; then
   echo "Error: a portable header has a store" >&2; exit 1
 fi
-if grep -nE '"str|wr32|volatile[^;]*\*[^;]*[^=!<>]=[^=]' "$P/PianoDp.cpp"; then
-  echo "Error: PianoDp.cpp has a store helper" >&2; exit 1
-fi
-python3 "$D/tooling/k27/build-native-kext.py" PianoDp "$P/PianoDp.cpp" "$D/tooling/k27/NativeKextGlue.cpp" "${INC[@]}" \
+CCC_OVERRIDE_OPTIONS="${CCC_OVERRIDE_OPTIONS:+$CCC_OVERRIDE_OPTIONS }+-Wframe-larger-than=2048 +-Werror=frame-larger-than" \
+  python3 "$D/tooling/k27/build-native-kext.py" PianoDp "$P/PianoDp.cpp" "$D/tooling/k27/NativeKextGlue.cpp" "${INC[@]}" \
   --obj "${K27_OBJ:-k27-native-obj}"
-KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}
+KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-${K27_TREE_TOP:-0066}-native.macho}
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" \
-  --library-prefix _piano_port_ --library-prefix _piano_adsp_ | cut -c1-200 >&2
+  --library-prefix _piano_port_ --library-prefix _piano_adsp_ \
+  --library-prefix _piano_qmp_combo_ --library-prefix _piano_dio4485_ | cut -c1-200 >&2

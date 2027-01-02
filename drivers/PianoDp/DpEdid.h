@@ -156,11 +156,13 @@ inline EdidStatus appendDtd(EdidInfo &info, const uint8_t *dtd)
   return EdidStatus::Ok;
 }
 
-// CTA-861 1080p60, UHD and the CTA equivalents of the four HDMI VICs.
+// CTA-861 720p60, 1080p50/60, UHD and the CTA equivalents of the four HDMI VICs.
 constexpr DpTiming vicTiming(uint8_t vic)
 {
   switch (vic) {
+    case 4: return {74250, 1280, 370, 110, 40, 720, 30, 5, 5, true, true};
     case 16: return {148500, 1920, 280, 88, 44, 1080, 45, 4, 5, true, true};
+    case 31: return {148500, 1920, 720, 528, 44, 1080, 45, 4, 5, true, true};
     case 93: return {297000, 3840, 1660, 1276, 88, 2160, 90, 8, 10, true, true};
     case 94: return {297000, 3840, 1440, 1056, 88, 2160, 90, 8, 10, true, true};
     case 95: case 105: return {297000, 3840, 560, 176, 88, 2160, 90, 8, 10, true, true};
@@ -336,49 +338,133 @@ inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)
     if (!edidChecksumOk(bytes + offset)) return EdidStatus::BadChecksum;
   if (bytes[18] != 1 || bytes[19] != 4) return EdidStatus::UnsupportedVersion;
 
-  EdidInfo parsed;
+  auto fail = [&](EdidStatus st) {
+    info = {};
+    return st;
+  };
   const unsigned pnp = (unsigned(bytes[8]) << 8) | bytes[9];
-  if (pnp & 0x8000) return EdidStatus::BadManufacturer;
+  if (pnp & 0x8000) return fail(EdidStatus::BadManufacturer);
   for (unsigned i = 0; i < 3; ++i) {
     const unsigned letter = (pnp >> (10 - 5 * i)) & 31;
-    if (!letter || letter > 26) return EdidStatus::BadManufacturer;
-    parsed.manufacturer[i] = char('A' + letter - 1);
+    if (!letter || letter > 26) return fail(EdidStatus::BadManufacturer);
+    info.manufacturer[i] = char('A' + letter - 1);
   }
-  parsed.productCode = le16(bytes + 10);
+  info.productCode = le16(bytes + 10);
   if (bytes[21] && bytes[22]) {
-    parsed.widthMm = uint16_t(bytes[21] * 10);
-    parsed.heightMm = uint16_t(bytes[22] * 10);
+    info.widthMm = uint16_t(bytes[21] * 10);
+    info.heightMm = uint16_t(bytes[22] * 10);
   }
-  parsed.extensionCount = bytes[126];
+  info.extensionCount = bytes[126];
   for (size_t i = 0; i < 4; ++i) {
     const uint8_t *descriptor = bytes + 54 + i * kDescriptorBytes;
     if (i && isDisplayDescriptor(descriptor)) continue;
-    const EdidStatus status = appendDtd(parsed, descriptor);
-    if (status != EdidStatus::Ok) return status;
+    const EdidStatus status = appendDtd(info, descriptor);
+    if (status != EdidStatus::Ok) return fail(status);
   }
   unsigned displayIdVersion = 0, displayIdSectionsLeft = 0;
   for (size_t offset = kEdidBlockBytes; offset < length; offset += kEdidBlockBytes) {
     const uint8_t *block = bytes + offset;
     EdidStatus status = EdidStatus::Ok;
-    if (!block[0]) return EdidStatus::BadExtension;
-    if (block[0] == 2) status = parseCta(parsed, block);
+    if (!block[0]) return fail(EdidStatus::BadExtension);
+    if (block[0] == 2) status = parseCta(info, block);
     if (block[0] == 0x70) {
       if (!displayIdVersion) {
-        if (!block[1] || !block[3]) return EdidStatus::BadExtension;
+        if (!block[1] || !block[3]) return fail(EdidStatus::BadExtension);
         displayIdVersion = block[1];
         displayIdSectionsLeft = block[4];
       } else {
         if (!displayIdSectionsLeft || block[1] != displayIdVersion || block[3] || block[4])
-          return EdidStatus::BadExtension;
+          return fail(EdidStatus::BadExtension);
         --displayIdSectionsLeft;
       }
-      status = parseDisplayId(parsed, block);
+      status = parseDisplayId(info, block);
     }
-    if (status != EdidStatus::Ok) return status;
+    if (status != EdidStatus::Ok) return fail(status);
   }
-  if (displayIdSectionsLeft) return EdidStatus::BadExtension;
-  info = parsed;
+  if (displayIdSectionsLeft) return fail(EdidStatus::BadExtension);
   return EdidStatus::Ok;
+}
+
+// Real-world hardware EDID parser (used at runtime on live monitors/HDMI PCONs):
+// tries strict parseEdid() first; if that rejects EDID 1.3 or non-fatal CTA/descriptor quirks,
+// gracefully accepts EDID 1.3/1.4 and keeps all valid DTDs and CTA-861 VICs while skipping malformed vendor tails.
+inline EdidStatus parseEdidTolerant(const uint8_t *bytes, size_t length, EdidInfo &info)
+{
+  const EdidStatus strict = parseEdid(bytes, length, info);
+  if (strict == EdidStatus::Ok) return strict;
+
+  using namespace edid_detail;
+  info = {};
+  if (!bytes || length < kEdidBlockBytes || length > kEdidMaxBytes || (length % kEdidBlockBytes) != 0)
+    return EdidStatus::InvalidSize;
+  if (!edidHeaderOk(bytes)) return EdidStatus::BadHeader;
+  if (!edidChecksumOk(bytes)) return EdidStatus::BadChecksum;
+  if (bytes[18] != 1 || (bytes[19] != 3 && bytes[19] != 4)) return EdidStatus::UnsupportedVersion;
+
+  const unsigned pnp = (unsigned(bytes[8]) << 8) | bytes[9];
+  bool goodMfg = (pnp & 0x8000u) == 0;
+  for (unsigned i = 0; i < 3 && goodMfg; ++i) {
+    const unsigned letter = (pnp >> (10 - 5 * i)) & 31u;
+    if (!letter || letter > 26u) goodMfg = false;
+    else info.manufacturer[i] = char('A' + letter - 1);
+  }
+  if (!goodMfg) {
+    info.manufacturer[0] = 'U';
+    info.manufacturer[1] = 'N';
+    info.manufacturer[2] = 'K';
+  }
+  info.manufacturer[3] = '\0';
+  info.productCode = le16(bytes + 10);
+  if (bytes[21] && bytes[22]) {
+    info.widthMm = uint16_t(bytes[21] * 10u);
+    info.heightMm = uint16_t(bytes[22] * 10u);
+  }
+  info.extensionCount = bytes[126];
+
+  for (size_t i = 0; i < 4; ++i) {
+    const uint8_t *desc = bytes + 54 + i * kDescriptorBytes;
+    if (!le16(desc)) continue; // display descriptor or unused slot
+    (void)appendDtd(info, desc);
+  }
+
+  for (size_t offset = kEdidBlockBytes; offset < length; offset += kEdidBlockBytes) {
+    const uint8_t *block = bytes + offset;
+    if (!edidChecksumOk(block)) continue;
+    if (block[0] == 2) {
+      const unsigned rev = block[1];
+      const size_t dtdStart = block[2];
+      if (dtdStart >= 4 && dtdStart <= kEdidBlockBytes - 1) {
+        if (rev >= 3) {
+          for (size_t pos = 4; pos < dtdStart;) {
+            const uint8_t hdr = block[pos++];
+            if (!hdr) break;
+            const size_t blen = hdr & 31u;
+            const unsigned tag = hdr >> 5;
+            if (!blen || blen > dtdStart - pos) break;
+            if (tag == 2) {
+              for (size_t k = 0; k < blen; ++k) (void)appendSvd(info, block[pos + k]);
+            } else if (tag == 3) {
+              (void)parseHdmiVsdb(info, block + pos, blen);
+            }
+            pos += blen;
+          }
+        }
+        for (size_t pos = dtdStart; pos + kDescriptorBytes <= kEdidBlockBytes - 1; pos += kDescriptorBytes) {
+          const uint8_t *desc = block + pos;
+          if (!le16(desc)) continue;
+          (void)appendDtd(info, desc);
+        }
+      }
+    } else if (block[0] == 0x70) {
+      (void)parseDisplayId(info, block);
+    }
+  }
+
+  if (!info.modeCount && (bytes[20] & 0x80u)) {
+    // Valid digital EDID without parseable DTD/CTA VIC: synthesize standard 1080p60 CEA fallback.
+    info.modes[info.modeCount++] = {vicTiming(16), 16, true};
+  }
+  return info.modeCount ? EdidStatus::Ok : EdidStatus::BadTiming;
 }
 
 // Prefer detailed timings in EDID order, then VICs in advertisement order.

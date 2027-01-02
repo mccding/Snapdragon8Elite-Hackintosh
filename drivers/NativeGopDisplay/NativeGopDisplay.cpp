@@ -30,6 +30,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOCommandGate.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -53,6 +54,7 @@
 #include "../PianoDpu/PianoDpuFlipClient.h"   // the zero-copy flip's request (native-gop-display-flip=1)
 #include "../PianoDpu/DpuModes.h"
 #include "../PianoDpu/PianoDpuTelemetry.h"
+#include "../include/PianoDpScanout.h"        // Phase C real external DP hotplug & DPU12 external pipe contract
 #include "../PianoDp/DpFake.h"                 // D6: the second, RAM-backed test display (piano-dp-fake)
 #include "GopCompose.h"                        // the composition and the swap pipeline (portable, tests/gop_host.cpp)
 #include "GopFence.h"
@@ -855,14 +857,31 @@ private:
     // NativeGopDisplayRole is "piano-dp-fake". It has no framebuffer: a RAM surface stands in (its copies and thumbnails go there,
     // nothing scans it out), none of the panel's callouts run (backlight, PianoDpu), and it starts disconnected until the plug
     // schedule connects it (connected from the start with piano-dp-fake-boot=1). Its VBL timer stops while it is disconnected.
-    bool fExternal;                   // this instance is D6's second display
+    bool fExternal;                   // this instance is the second display (D6 fake OR Phase C real DP)
+    bool fRealExternal = false;       // true when piano-dp >= 3 drives real external DP scanout via PianoDp + PianoDpu
     bool fPlugged;                    // its hot-plug state as last notified
     pianodp::FakeConfig fFake;
     uint32_t fPlugStep;               // the next step of the schedule
     IOBufferMemoryDescriptor *fRamSurface;
+    uint32_t fRamWidth = 0, fRamHeight = 0;
     IOTimerEventSource *fPlugTimer;
+    IOService *fDpService = nullptr;
+    const OSSymbol *fDpScanoutSym = nullptr;
+    const OSSymbol *fDpuExtSym = nullptr;
+    bool fDpRegistered = false;
+    static constexpr unsigned kDpEventRing = 8;
+    IOSimpleLock *fDpRingLock = nullptr;
+    PianoDpHotplugEvent fDpRing[kDpEventRing]{};
+    unsigned fDpRingHead = 0, fDpRingCount = 0;
+    char fDpMfg[4]{};
+    char fDpProductName[32]{};
+    uint32_t fDpLegacyMfg = 0;
+    uint32_t fDpProductId = 0;
     const char *logTag() const {return fExternal ? "-ext" : "";}
     bool setupRamSurface();
+    bool dpuExternalFlip(IOSurface *surface);
+    void applyRealDpEvent_gated(const PianoDpHotplugEvent &ev);
+    static void dpHotplugCallback(void *ctx, const PianoDpHotplugEvent *ev);
     static void plugFired(OSObject *, IOTimerEventSource *);
 };
 
@@ -1109,18 +1128,36 @@ static pianodp::FakeConfig fakeFromBootArgs()
     return pianodp::fakeConfig(a);
 }
 
+static bool realDpExternalArmed()
+{
+    uint32_t dpLevel = 0;
+    PE_parse_boot_argn("piano-dp", &dpLevel, sizeof(dpLevel));
+    return dpLevel >= 3u && !fakeFromBootArgs().armed;
+}
+
 // Whether this display takes the nub: the ADT node's native-gop-display marker (configs/k27-gop-display.toml, only in the ADT made with
 // make-piano-adt.py --gop-display) says yes, boot-arg native-gop-display overrides it (0: leave the nub to another display driver,
 // 1: take it), and never when an /arm-io/virtio-gpu exists.
 IOService *NativeGopDisplay::probe(IOService *provider, SInt32 *score)
 {
-    // D6's personality (NativeGopDisplayExternal) is probed on every boot: silent and refused without its arguments.
+    // Second display personality (NativeGopDisplayExternal): D6 fake mode OR Phase C real DP (piano-dp >= 3).
     OSString *role = OSDynamicCast(OSString, getProperty("NativeGopDisplayRole"));
     fExternal = role && role->isEqualTo("piano-dp-fake");
     if (fExternal) {
         fFake = fakeFromBootArgs();
-        if (!fFake.armed)
+        fRealExternal = !fFake.armed && realDpExternalArmed();
+        if (!fFake.armed && !fRealExternal)
             return nullptr;
+        if (fRealExternal) {
+            fFake.width = 1920;
+            fFake.height = 1080;
+            fFake.hz = 60;
+            fFake.widthMm = 600;
+            fFake.heightMm = 340;
+            fFake.atBoot = false;
+            fFake.primary = 0;
+            fFake.note = "real DP Alt-Mode external scanout (piano-dp >= 3)";
+        }
     }
     IORegistryEntry *node = adtNode(provider);
     uint64_t marker = 0;
@@ -1735,6 +1772,10 @@ void NativeGopDisplay::stop(IOService *provider)
     OSSafeReleaseNULL(fRamSurface);
     fScanout = nullptr;
     OSSafeReleaseNULL(fPlugTimer);
+    if (fDpRingLock) { IOSimpleLockFree(fDpRingLock); fDpRingLock = nullptr; }
+    OSSafeReleaseNULL(fDpService);
+    OSSafeReleaseNULL(fDpScanoutSym);
+    OSSafeReleaseNULL(fDpuExtSym);
     OSSafeReleaseNULL(fGpu);
     OSSafeReleaseNULL(fGpuFenceSymbol);
     OSSafeReleaseNULL(fGpuHoldSymbol);
@@ -1828,8 +1869,19 @@ bool NativeGopDisplay::start_hardware()
     PMinit();
     getPlatform()->PMRegisterDevice(getProvider(), this);   // the provider is no power-managed AppleARMIODevice here
     registerPowerDriver(this, gPowerStates, 2);
-    if (fExternal) {   // D6: disconnected (or connected with piano-dp-fake-boot=1) until the schedule's first step
-        fPlugged = fFake.atBoot;
+    if (fExternal) {
+        fPlugged = fRealExternal ? false : fFake.atBoot;
+        if (fRealExternal) {
+            if (!fDpRingLock) fDpRingLock = IOSimpleLockAlloc();
+            if (!fDpScanoutSym) fDpScanoutSym = OSSymbol::withCStringNoCopy(kPianoDpScanoutFunction);
+            if (!fDpuExtSym) fDpuExtSym = OSSymbol::withCStringNoCopy(kPianoDpuExternalFunction);
+            hotPlug_notify(0);
+            setProperty("piano-gop-stage", "hw-started-ext");
+            setProperty("piano-dp-ext-state", "waiting-pianodp");
+            if (fPlugTimer) fPlugTimer->setTimeoutMS(500);
+            GOPLOG("hardware started (real external DP mode: awaiting PianoDp hotplug on port 0)\n");
+            return true;
+        }
         hotPlug_notify(fPlugged ? 1 : 0);
         const pianodp::PlugStep first = pianodp::plugStep(fFake, 0);
         if (fPlugTimer && first.valid)
@@ -1902,6 +1954,14 @@ IOReturn NativeGopDisplay::stop_hardware_gated()
         }
         getWorkLoop()->removeEventSource(fVsyncEvent);
     }
+    if (fDpRegistered && fDpService && fDpScanoutSym) {
+        PianoDpScanoutRequest req{};
+        req.size = sizeof(req);
+        req.version = kPianoDpScanoutVersion;
+        req.op = kPianoDpScanoutUnregister;
+        fDpService->callPlatformFunction(fDpScanoutSym, false, &req, nullptr, nullptr, nullptr);
+        fDpRegistered = false;
+    }
     if (fPlugTimer) {   // released in stop()
         fPlugTimer->cancelTimeout();
         getWorkLoop()->removeEventSource(fPlugTimer);
@@ -1932,15 +1992,152 @@ bool NativeGopDisplay::setupRamSurface()
         GOPLOG("no RAM surface of %llu bytes\n", bytes);
         return false;
     }
+    fRamWidth = static_cast<uint32_t>(fVideo.v_width);
+    fRamHeight = static_cast<uint32_t>(fVideo.v_height);
     GOPLOG("RAM surface %lux%lu row %lu (%llu bytes): frames are copied there and never scanned out\n", fVideo.v_width,
            fVideo.v_height, fVideo.v_rowBytes, bytes);
     return true;
 }
 
-// D6, on the work loop: the plug schedule's next step (hot plug 1 or 0), then the timer for the one after it.
+// Callback invoked by PianoDp thread on real DP hotplug/unplug: enqueue in FIFO ring (never coalescing
+// away a disconnect before reconnect) and kick the workloop timer.
+void NativeGopDisplay::dpHotplugCallback(void *ctx, const PianoDpHotplugEvent *ev)
+{
+    auto *display = static_cast<NativeGopDisplay *>(ctx);
+    if (!display || !ev) return;
+    if (display->fDpRingLock) {
+        IOSimpleLockLock(display->fDpRingLock);
+        if (display->fDpRingCount == kDpEventRing) {
+            display->fDpRingHead = (display->fDpRingHead + 1u) % kDpEventRing;
+            display->fDpRingCount--;
+        }
+        const unsigned tail = (display->fDpRingHead + display->fDpRingCount) % kDpEventRing;
+        display->fDpRing[tail] = *ev;
+        display->fDpRingCount++;
+        IOSimpleLockUnlock(display->fDpRingLock);
+    }
+    if (display->fPlugTimer) display->fPlugTimer->setTimeoutMS(1);
+}
+
+void NativeGopDisplay::applyRealDpEvent_gated(const PianoDpHotplugEvent &ev)
+{
+    const bool conn = ev.connected != 0;
+    if (conn && ev.width && ev.height) {
+        fVideo.v_width = ev.width;
+        fVideo.v_height = ev.height;
+        fVideo.v_rowBytes = ev.width * 4u;
+        fRefreshHz = ev.hz ? ev.hz : 60u;
+        if (ev.widthMm) fWidthMM = ev.widthMm;
+        if (ev.heightMm) fHeightMM = ev.heightMm;
+        if (ev.manufacturer[0]) {
+            fDpMfg[0] = ev.manufacturer[0];
+            fDpMfg[1] = ev.manufacturer[1];
+            fDpMfg[2] = ev.manufacturer[2];
+            fDpMfg[3] = 0;
+        } else {
+            fDpMfg[0] = 0;
+        }
+        fDpLegacyMfg = ev.legacyManufacturerId;
+        fDpProductId = ev.productCode;
+        if (ev.productName[0]) {
+            snprintf(fDpProductName, sizeof fDpProductName, "%s", ev.productName);
+        } else {
+            fDpProductName[0] = 0;
+        }
+        // Republish TimingElements / DisplayWidth / DisplayHeight / EDID identity before notifying WindowServer!
+        (void)createDisplayAttributes();
+    }
+    fPlugged = conn;
+    hotPlug_notify(conn ? 1 : 0);
+    char prop[160];
+    snprintf(prop, sizeof prop, "connected=%u %ux%u@%u link=%uMHz/%uL widebus=%u name=%s",
+             unsigned(conn), ev.width, ev.height, ev.hz, ev.linkRateKhz / 1000u, ev.lanes, ev.widebus,
+             fDpProductName[0] ? fDpProductName : "External Display");
+    setProperty("piano-dp-ext-state", prop);
+    IOLog("NativeGopDisplay-ext: real DP hotplug %s (%s)\n", conn ? "CONNECTED" : "DISCONNECTED", prop);
+    if (conn) swap_begin_gated();
+}
+
+bool NativeGopDisplay::dpuExternalFlip(IOSurface *surface)
+{
+    if (!fRealExternal || !fPlugged || !surface || !fDpuExtSym) return false;
+    IOService *dpu = ensureDpu();
+    if (!dpu) return false;
+    const uint32_t fmt = ioSurfacePixelFormat(surface);
+    const uint32_t planes = ioSurfacePlaneCount(surface);
+    const uint64_t width = ioSurfaceWidth(surface);
+    const uint64_t height = ioSurfaceHeight(surface);
+    uint64_t offset = ioSurfaceBaseOffset(surface);
+    uint64_t rowBytes = ioSurfaceBytesPerRow(surface);
+    uint32_t normFmt = fmt;
+    uint32_t normPlanes = planes;
+    if (fmt == gopcompose::kFormatBGRALossless) {
+        if (planes >= 1) {
+            offset = ioSurfacePlaneOffset(surface, 0);
+            rowBytes = ioSurfacePlaneBytesPerRow(surface, 0);
+        }
+        normFmt = gopcompose::kFormatBGRA;
+        normPlanes = 1;
+    }
+    PianoDpuExternalRequest req{};
+    req.size = sizeof(req);
+    req.version = kPianoDpuExternalVersion;
+    req.op = kPianoDpuExtFlip;
+    req.surface = surface;
+    req.memory = ioSurfaceMemory(surface);
+    req.offset = offset;
+    req.rowBytes = rowBytes;
+    req.width = uint32_t(width);
+    req.height = uint32_t(height);
+    req.format = normFmt;
+    req.planes = normPlanes;
+    if (!req.memory) return false;
+    const IOReturn ret = dpu->callPlatformFunction(fDpuExtSym, false, &req, nullptr, nullptr, nullptr);
+    return ret == kIOReturnSuccess && req.result == kPianoDpuExtOk;
+}
+
+// D6 / Phase C real external DP, on the work loop.
 void NativeGopDisplay::plugFired(OSObject *owner, IOTimerEventSource *timer)
 {
     auto *display = static_cast<NativeGopDisplay *>(owner);
+    if (display->fRealExternal) {
+        if (!display->fDpRegistered && display->fDpScanoutSym) {
+            if (!display->fDpService) display->fDpService = findPlatformChild(kPianoDpServiceClass);
+            if (display->fDpService) {
+                PianoDpScanoutRequest req{};
+                req.size = sizeof(req);
+                req.version = kPianoDpScanoutVersion;
+                req.op = kPianoDpScanoutRegister;
+                req.callback = &NativeGopDisplay::dpHotplugCallback;
+                req.context = display;
+                if (display->fDpService->callPlatformFunction(display->fDpScanoutSym, false, &req, nullptr, nullptr, nullptr) == kIOReturnSuccess) {
+                    display->fDpRegistered = true;
+                    display->setProperty("piano-dp-ext-state", "registered-idle");
+                    IOLog("NativeGopDisplay-ext: registered with PianoDp (connected=%u %ux%u@%u)\n",
+                          req.current.connected, req.current.width, req.current.height, req.current.hz);
+                    if (req.current.connected) display->applyRealDpEvent_gated(req.current);
+                }
+            }
+            if (!display->fDpRegistered) timer->setTimeoutMS(1000);
+        }
+        if (display->fDpRingLock) {
+            for (;;) {
+                PianoDpHotplugEvent ev{};
+                bool have = false;
+                IOSimpleLockLock(display->fDpRingLock);
+                if (display->fDpRingCount) {
+                    ev = display->fDpRing[display->fDpRingHead];
+                    display->fDpRingHead = (display->fDpRingHead + 1u) % kDpEventRing;
+                    display->fDpRingCount--;
+                    have = true;
+                }
+                IOSimpleLockUnlock(display->fDpRingLock);
+                if (!have) break;
+                display->applyRealDpEvent_gated(ev);
+            }
+        }
+        return;
+    }
     const pianodp::PlugStep step = pianodp::plugStep(display->fFake, display->fPlugStep);
     if (!step.valid)
         return;
@@ -3802,6 +3999,17 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
                                            hwCursorOk);
     PianoDpuFlipRequest request{};
     bool copied = false, latched = false;
+    if (fRealExternal) {
+        if (fPlugged && base && dpuExternalFlip(base)) {
+            *flipped = true;
+            if (latchedOut) *latchedOut = true;
+            fFlips++;
+            return;
+        }
+        // Guard against overflowing the initial 1080p fallback RAM surface when a 1440p/4K external monitor is plugged.
+        if (fVideo.v_width > fRamWidth || fVideo.v_height > fRamHeight)
+            return;
+    }
     if (plan.onlyHwCursor) {
         if (dpuCursor(cursor, o, onPanel, job.overlayChanged, false)) {
             *flipped = true;
@@ -5243,14 +5451,22 @@ bool NativeGopDisplay::createDisplayAttributes()
         // (native-gop-display-apple-id=1, the default) wins the strings; the panel's own product id
         // (native-gop-display-builtin=1) applies when it is off, and an external display keeps the fake product either way.
         constexpr uint64_t kPianoBuiltinProductId = 0x0000303436343341ULL; // "A34640" -> 34640 (0x8750)
-        const uint64_t productID = fExternal ? pianodp::kFakeProductId
+        const char *mfgId = (fExternal && fRealExternal) ? (fDpMfg[0] ? fDpMfg : "EXT")
+                          : (fAppleDisplayId ? "APP" : "XMI");
+        const uint32_t legacyMfg = (fExternal && fRealExternal) ? (fDpLegacyMfg ? fDpLegacyMfg : 0x16f4u)
+                                 : (fAppleDisplayId ? 0x0610u : 0x61a9u);
+        const uint64_t productID = (fExternal && fRealExternal) ? (fDpProductId ? fDpProductId : 0x0001u)
+                                 : fExternal ? pianodp::kFakeProductId
                                  : fAppleDisplayId ? 0xa068u
                                  : fBuiltin ? kPianoBuiltinProductId : 0x8750ULL;
-        if (!(appendString(product, "ManufacturerID", fAppleDisplayId ? "APP" : "XMI") &&
-              appendNumber(product, "LegacyManufacturerID", fAppleDisplayId ? 0x0610u : 0x61a9u) &&
+        const char *prodName = (fExternal && fRealExternal) ? (fDpProductName[0] ? fDpProductName : "External Display")
+                             : fExternal ? pianodp::kFakeProductName
+                             : (fAppleDisplayId ? "Built-in Retina Display" : "Xiaomi Pad 8 Pro");
+        if (!(appendString(product, "ManufacturerID", mfgId) &&
+              appendNumber(product, "LegacyManufacturerID", legacyMfg) &&
               appendNumber(product, "ProductID", productID, !fExternal && fBuiltin && !fAppleDisplayId ? 64 : 32) &&
               appendNumber(product, "SerialNumber", width << 16 | height) &&
-              appendString(product, "ProductName", fExternal ? pianodp::kFakeProductName : (fAppleDisplayId ? "Built-in Retina Display" : "Xiaomi Pad 8 Pro")) &&
+              appendString(product, "ProductName", prodName) &&
               appendNumber(product, "WeekOfManufacture", 1) && appendNumber(product, "YearOfManufacture", 2025)))
             break;
         if (!(appendDictionary(chromaticity, "Red", point(41943, 21627)) && appendDictionary(chromaticity, "Green", point(19661, 39322)) &&
@@ -5834,9 +6050,12 @@ bool AppleParavirtGPU::start(IOService *provider)
         return false;
     // D6 (piano-dp-fake, DpFake.h): a second display port for NativeGopDisplay's second instance, so WindowServer waits for both.
     const bool fake = fakeFromBootArgs().armed;
-    setProperty("DisplayPortCount", fake ? 2ULL : 1ULL, 32);
+    const bool realDp = realDpExternalArmed();
+    setProperty("DisplayPortCount", (fake || realDp) ? 2ULL : 1ULL, 32);
     registerService();
     IOLog("NativeGopDisplay: AppleParavirtGPU nub on %s, %s\n", provider->getName(),
-          fake ? "2 display ports (piano-dp-fake: the second is D6's RAM-backed test display)" : "1 display port");
+          fake ? "2 display ports (piano-dp-fake: D6 RAM-backed test display)"
+               : realDp ? "2 display ports (piano-dp>=3: real external DP scanout)"
+                        : "1 display port");
     return true;
 }

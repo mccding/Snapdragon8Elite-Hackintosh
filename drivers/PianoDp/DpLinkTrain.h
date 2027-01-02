@@ -238,17 +238,19 @@ struct TrainAttempt {
 };
 
 template <typename Io>
-DpTrainResult trainWithCaps(Io &io, unsigned pinLanes, const DpReceiverCaps &caps)
+DpTrainResult trainWithCaps(Io &io, unsigned pinLanes, const DpReceiverCaps &caps,
+                            uint32_t maxRateKhz = kPianoDpMaxRateKhz)
 {
   DpTrainResult result{.status = DpTrainStatus::InvalidCaps, .link = {},
                        .enhancedFraming = caps.enhancedFraming, .downspread = caps.downspread};
-  constexpr uint32_t rates[] = {kDpHbr2Khz, kDpHbrKhz, kDpRbrKhz};
-  static_assert(rates[0] == kPianoDpMaxRateKhz);
+  constexpr uint32_t rates[] = {kDpHbr3Khz, kDpHbr2Khz, kDpHbrKhz, kDpRbrKhz};
+  if (maxRateKhz > kDpHbr3Khz) maxRateKhz = kDpHbr3Khz;
+  const uint32_t rateCap = caps.maxRateKhz < maxRateKhz ? caps.maxRateKhz : maxRateKhz;
   const unsigned maxLanes = pinLanes < caps.maxLanes ? pinLanes : caps.maxLanes;
-  // Check lower rates before dropping lanes, including when CR passes but EQ fails.
+  // Check lower rates before dropping lanes, including when CR passes but EQ fails (auto-downgrades HBR3 -> HBR2 on TPS4 loss).
   for (unsigned lanes = maxLanes; lanes; lanes /= 2) {
     for (const uint32_t rate : rates) {
-      if (rate > caps.maxRateKhz) continue;
+      if (rate > rateCap) continue;
       result.link = {rate, lanes};
       ++result.attempts;
       result.status = TrainAttempt<Io>{io, result, caps}.run();
@@ -264,9 +266,10 @@ DpTrainResult trainWithCaps(Io &io, unsigned pinLanes, const DpReceiverCaps &cap
 // Io supplies auxRead/auxWrite(addr, buf, len) returning DpAuxStatus (Ack means
 // the full length), setPhy(rateKhz, lanes, swing, preemphasis) returning bool,
 // setPattern(DpTrainingPattern) and delayUs(us). The adapter owns power and timing
-// prerequisites. The model trains one upstream link within piano's HBR2 cap.
+// prerequisites. Default cap is piano's board HBR2 (540000 kHz); opt-in HBR3 (810000 kHz)
+// falls back cleanly to HBR2 if TPS4 fails.
 template <typename Io>
-DpTrainResult trainDpLink(Io &io, unsigned pinLanes)
+DpTrainResult trainDpLink(Io &io, unsigned pinLanes, uint32_t maxRateKhz = kPianoDpMaxRateKhz)
 {
   DpTrainResult result{.status = DpTrainStatus::InvalidPinLanes, .link = {}};
   if (!validDpLaneCount(pinLanes)) return result;
@@ -275,7 +278,7 @@ DpTrainResult trainDpLink(Io &io, unsigned pinLanes)
     result.status = result.auxStatus == DpAuxStatus::Ack ? DpTrainStatus::InvalidCaps : DpTrainStatus::AuxError;
     return result;
   }
-  return dp_train_detail::trainWithCaps(io, pinLanes, caps);
+  return dp_train_detail::trainWithCaps(io, pinLanes, caps, maxRateKhz);
 }
 
 struct DpMsaTu {

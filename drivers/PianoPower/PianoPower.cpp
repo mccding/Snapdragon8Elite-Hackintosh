@@ -86,7 +86,9 @@
 #include <PianoPowerContract.h>
 #include <PianoBoardTemps.h>
 #include <PianoDio4485Mux.h>
+#include <PianoUsbComboLease.h>
 #include "Dio4485Switch.h"
+#include "QmpComboArbiter.h"
 #include "OtgPolicy.h"
 extern "C" {
 #include "PianoAdsp.h"
@@ -513,7 +515,183 @@ GaugeReading readBus(GaugeBus &b, bool readTimes = false)
   return g;
 }
 
+// QMP USB3/DP combo PHY sole runtime arbiter (serialized by IOLock, never IOSimpleLock).
+IOLock *volatile gQmpLock = nullptr;
+pianousbc::QmpComboArbiter gQmpArbiter;
+
+IOLock *ensureQmpLock()
+{
+  IOLock *l = __atomic_load_n(&gQmpLock, __ATOMIC_ACQUIRE);
+  if (l) return l;
+  IOLock *fresh = IOLockAlloc();
+  if (!fresh) return nullptr;
+  IOLock *expected = nullptr;
+  if (__atomic_compare_exchange_n(&gQmpLock, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return fresh;
+  IOLockFree(fresh);
+  return expected;
+}
+
+void fillComboPlan(const pianousbc::QmpEntryPlan &src, PianoQmpComboPlan *dst)
+{
+  if (!dst) return;
+  bzero(dst, sizeof(*dst));
+  dst->admitted = src.admitted ? 1u : 0u;
+  dst->com_action = uint8_t(src.comAction);
+  dst->pulse_sw_reset = src.pulseSwReset ? 1u : 0u;
+  dst->pulse_bcr = src.pulseBcr ? 1u : 0u;
+  dst->write_power_down = src.writePowerDown ? 1u : 0u;
+  dst->write_typec = src.writeTypec ? 1u : 0u;
+  dst->write_mode = src.writeMode ? 1u : 0u;
+  dst->clear_dp_reset = src.clearDpReset ? 1u : 0u;
+  dst->clear_usb3_reset = src.clearUsb3Reset ? 1u : 0u;
+  dst->keep_dp_reset = src.keepDpReset ? 1u : 0u;
+  dst->keep_usb3_reset = src.keepUsb3Reset ? 1u : 0u;
+  dst->dio_enable = src.dioEnable;
+  dst->dio_select = src.dioSelect;
+  dst->refcount = uint8_t(src.refcount);
+  dst->phy_mode = src.phyMode;
+  dst->typec_ctrl = src.typecCtrl;
+  dst->word_after = src.wordAfter;
+}
+
+void fillComboExit(const pianousbc::QmpExitPlan &src, PianoQmpComboExit *dst)
+{
+  if (!dst) return;
+  bzero(dst, sizeof(*dst));
+  dst->ok = src.ok ? 1u : 0u;
+  dst->com_action = uint8_t(src.comAction);
+  dst->held = src.held ? 1u : 0u;
+  dst->peer_active = src.peerActive ? 1u : 0u;
+  dst->dio_enable = src.dioEnable;
+  dst->dio_select = src.dioSelect;
+  dst->refcount = uint8_t(src.refcount);
+  dst->word_after = src.wordAfter;
+}
+
 }  // namespace
+
+extern "C" int piano_qmp_combo_acquire_dp4(bool reversed, bool keep_usb2, PianoQmpComboPlan *out)
+{
+  IOLock *l = ensureQmpLock();
+  if (!l) return pianopower::dio4485::kErrNoMem;
+  IOLockLock(l);
+  const pianousbc::QmpEntryPlan p = gQmpArbiter.enterDp4(reversed, keep_usb2);
+  fillComboPlan(p, out);
+  IOLockUnlock(l);
+  note("qmp-combo: acquire dp4 rev=%u keepUsb2=%u -> %s (act=%u mode=%#x ref=%u word=%#x%s%s)",
+       unsigned(reversed), unsigned(keep_usb2), p.admitted ? "ok" : "refused",
+       unsigned(p.comAction), p.phyMode, p.refcount, p.wordAfter,
+       p.admitted ? "" : ": ", p.admitted ? "" : p.why);
+  return p.admitted ? 0 : pianopower::dio4485::kErrBusy;
+}
+
+extern "C" int piano_qmp_combo_acquire_dp2(bool reversed, bool keep_usb2, PianoQmpComboPlan *out)
+{
+  IOLock *l = ensureQmpLock();
+  if (!l) return pianopower::dio4485::kErrNoMem;
+  IOLockLock(l);
+  const pianousbc::QmpEntryPlan p = gQmpArbiter.enterDp2(reversed, keep_usb2);
+  fillComboPlan(p, out);
+  IOLockUnlock(l);
+  note("qmp-combo: acquire dp2 rev=%u -> %s (act=%u mode=%#x ref=%u word=%#x%s%s)",
+       unsigned(reversed), p.admitted ? "ok" : "refused",
+       unsigned(p.comAction), p.phyMode, p.refcount, p.wordAfter,
+       p.admitted ? "" : ": ", p.admitted ? "" : p.why);
+  return p.admitted ? 0 : pianopower::dio4485::kErrBusy;
+}
+
+extern "C" int piano_qmp_combo_acquire_usb3(bool reversed, bool pin_d_route, PianoQmpComboPlan *out)
+{
+  IOLock *l = ensureQmpLock();
+  if (!l) return pianopower::dio4485::kErrNoMem;
+  IOLockLock(l);
+  const pianousbc::QmpEntryPlan p = gQmpArbiter.enterUsb3(reversed, pin_d_route);
+  fillComboPlan(p, out);
+  IOLockUnlock(l);
+  note("qmp-combo: acquire usb3 rev=%u pinD=%u -> %s (act=%u mode=%#x ref=%u word=%#x%s%s)",
+       unsigned(reversed), unsigned(pin_d_route), p.admitted ? "ok" : "refused",
+       unsigned(p.comAction), p.phyMode, p.refcount, p.wordAfter,
+       p.admitted ? "" : ": ", p.admitted ? "" : p.why);
+  return p.admitted ? 0 : pianopower::dio4485::kErrBusy;
+}
+
+extern "C" int piano_qmp_combo_acquire_usb2host(void)
+{
+  IOLock *l = ensureQmpLock();
+  if (!l) return pianopower::dio4485::kErrNoMem;
+  IOLockLock(l);
+  const bool ok = gQmpArbiter.enterUsb2Host();
+  IOLockUnlock(l);
+  return ok ? 0 : pianopower::dio4485::kErrBusy;
+}
+
+extern "C" int piano_qmp_combo_release_dp4(bool verified, PianoQmpComboExit *out)
+{
+  IOLock *l = ensureQmpLock();
+  if (!l) return pianopower::dio4485::kErrNoMem;
+  IOLockLock(l);
+  const pianousbc::QmpExitPlan p = gQmpArbiter.leaveDp4(verified);
+  fillComboExit(p, out);
+  IOLockUnlock(l);
+  note("qmp-combo: release dp4 verified=%u -> %s (act=%u ref=%u word=%#x)",
+       unsigned(verified), p.ok ? "ok" : "err", unsigned(p.comAction), p.refcount, p.wordAfter);
+  return p.ok ? 0 : pianopower::dio4485::kErrInval;
+}
+
+extern "C" int piano_qmp_combo_release_dp2(bool verified, PianoQmpComboExit *out)
+{
+  IOLock *l = ensureQmpLock();
+  if (!l) return pianopower::dio4485::kErrNoMem;
+  IOLockLock(l);
+  const pianousbc::QmpExitPlan p = gQmpArbiter.leaveDp2(verified);
+  fillComboExit(p, out);
+  IOLockUnlock(l);
+  note("qmp-combo: release dp2 verified=%u -> %s (act=%u peer=%u ref=%u word=%#x)",
+       unsigned(verified), p.ok ? "ok" : "err", unsigned(p.comAction), unsigned(p.peerActive), p.refcount, p.wordAfter);
+  return p.ok ? 0 : pianopower::dio4485::kErrInval;
+}
+
+extern "C" int piano_qmp_combo_release_usb3(bool reversed, bool verified, PianoQmpComboExit *out)
+{
+  IOLock *l = ensureQmpLock();
+  if (!l) return pianopower::dio4485::kErrNoMem;
+  IOLockLock(l);
+  const pianousbc::QmpExitPlan p = gQmpArbiter.leaveUsb3(reversed, verified);
+  fillComboExit(p, out);
+  IOLockUnlock(l);
+  note("qmp-combo: release usb3 rev=%u verified=%u -> %s (act=%u peer=%u ref=%u word=%#x)",
+       unsigned(reversed), unsigned(verified), p.ok ? "ok" : "err",
+       unsigned(p.comAction), unsigned(p.peerActive), p.refcount, p.wordAfter);
+  return p.ok ? 0 : pianopower::dio4485::kErrInval;
+}
+
+extern "C" void piano_qmp_combo_release_usb2host(void)
+{
+  IOLock *l = ensureQmpLock();
+  if (!l) return;
+  IOLockLock(l);
+  gQmpArbiter.leaveUsb2Host();
+  IOLockUnlock(l);
+}
+
+extern "C" void piano_qmp_combo_mark_reset_done(void)
+{
+  IOLock *l = ensureQmpLock();
+  if (!l) return;
+  IOLockLock(l);
+  gQmpArbiter.markComResetDone();
+  IOLockUnlock(l);
+}
+
+extern "C" uint32_t piano_qmp_combo_word(void)
+{
+  return gQmpArbiter.word();
+}
+
+extern "C" bool piano_qmp_combo_dp_active(void)
+{
+  return gQmpArbiter.dpActive();
+}
 
 extern "C" int piano_dio4485_set_dp_mode(bool dp, bool usb, uint8_t orientation)
 {

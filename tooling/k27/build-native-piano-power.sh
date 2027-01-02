@@ -91,6 +91,10 @@ bash "$P/tests/run-battery-health-host.sh"
   -Wframe-larger-than=2048 -I "$P" -I "$D/drivers/include" "$P/tests/usbc_wake_otg_mux_host.cpp" \
   -o "$T/usbc_wake_otg_mux_host"
 "$T/usbc_wake_otg_mux_host" || { echo "Error: PianoPower UCSI wake / OTG / DIO4485 mux host tests failed" >&2; exit 1; }
+"${CXX:-c++}" -std=c++20 -O1 -Wall -Wextra -Werror -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -Wframe-larger-than=2048 -I "$P" -I "$D/drivers/include" "$P/tests/qmp_combo_arbiter_host.cpp" \
+  -o "$T/qmp_combo_arbiter_host"
+"$T/qmp_combo_arbiter_host" || { echo "Error: PianoPower QMP combo arbiter host tests failed" >&2; exit 1; }
 # The kernel's calendar uses the same arithmetic: k27 0060 adds PmicRtc.h unchanged as osfmk/arm64/piano_rtc.h.
 for p in "$D"/k27/patches/k27/0060-*.patch; do
   [ -f "$p" ] || continue

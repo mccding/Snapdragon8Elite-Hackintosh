@@ -662,6 +662,7 @@ IOReturn PianoDpu::callPlatformFunction(const OSSymbol *name, bool wait, void *p
   if (flipFunction(name, p1, p2, &result)) return result;
   if (cursorFunction(name, p1, &result)) return result;
   if (vsyncFunction(name, p1, &result)) return result;
+  if (externalFunction(name, p1, &result)) return result;
   if (name && name->isEqualTo(kPianoDpuScanoutFunction))
     return scanoutRead(static_cast<PianoDpuScanoutRequest *>(p1), static_cast<PianoDpuScanoutDiagnostics *>(p2));
   if (name && name->isEqualTo("IOPlatformSleepAction")) {

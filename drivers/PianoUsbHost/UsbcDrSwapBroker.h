@@ -111,6 +111,7 @@ enum class DrSwapReason : uint8_t {
     StrictOff,
     SourceConflict,
     ReverseVbusActive,
+    DpActive,
     HostOff,
     NotConnected,
     NotSink,
@@ -149,6 +150,7 @@ inline const char *drSwapReasonName(DrSwapReason r)
         case DrSwapReason::StrictOff: return "strict-off";
         case DrSwapReason::SourceConflict: return "source-conflict";
         case DrSwapReason::ReverseVbusActive: return "reverse-vbus-active";
+        case DrSwapReason::DpActive: return "dp-lease-active";
         case DrSwapReason::HostOff: return "host-off";
         case DrSwapReason::NotConnected: return "not-connected";
         case DrSwapReason::NotSink: return "not-sink";
@@ -188,6 +190,7 @@ struct DrSwapInputs {
     PianoUsbcPolicy policy{};
     bool ucsiReady = false;
     bool reverseVbusActive = false; /* true when SC8541 reverse VBUS owns/blocks sink */
+    bool dpLeaseActive = false;     /* Gate #7: refuse DR-Swap while DP Alt-Mode holds QMP combo lease */
     bool bootStrict = false;
     bool bootSource = false;
     bool bootHost = false;
@@ -319,6 +322,9 @@ class UsbcDrSwapBroker {
         }
         if (in.reverseVbusActive) {
             return cancelToIdle(out, DrSwapReason::ReverseVbusActive, false);
+        }
+        if (in.dpLeaseActive) {
+            return cancelToIdle(out, DrSwapReason::DpActive, false);
         }
         if (hostSw == 0) {
             return cancelToIdle(out, DrSwapReason::HostOff, false);

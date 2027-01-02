@@ -13,14 +13,16 @@ struct DpQmpPhySettings {
   uint8_t swing = 0, preemphasis = 0;
 };
 
-constexpr bool lookupDpQmpPhy(uint32_t rateKhz, DpDrive drive, DpQmpPhySettings &out)
+constexpr bool lookupDpQmpPhy(uint32_t rateKhz, DpDrive drive, DpQmpPhySettings &out,
+                              uint32_t maxRateKhz = kPianoDpMaxRateKhz)
 {
   out = {};
-  if (!validDpLink({rateKhz, 1}) || rateKhz > kPianoDpMaxRateKhz ||
+  if (maxRateKhz > kDpHbr3Khz) maxRateKhz = kDpHbr3Khz;
+  if (!validDpLink({rateKhz, 1}) || rateKhz > maxRateKhz ||
       drive.swing > 3 || drive.preemphasis > 3 - drive.swing)
     return false;
 
-  const bool highRate = rateKhz == kDpHbr2Khz;
+  const bool highRate = rateKhz >= kDpHbr2Khz;
   const auto &swingTable = highRate ? piano_dp_qmp_swing_hbr3_hbr2 : piano_dp_qmp_swing_hbr_rbr;
   const auto &preTable = highRate ? piano_dp_qmp_pre_emphasis_hbr3_hbr2 : piano_dp_qmp_pre_emphasis_hbr_rbr;
   const uint8_t swing = swingTable[drive.swing][drive.preemphasis];

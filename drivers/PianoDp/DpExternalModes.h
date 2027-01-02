@@ -33,10 +33,12 @@ constexpr uint32_t kDpExternalMaxPixelKhz = 594000;  // CTA UHD at 60 Hz
 
 // Keep detailed timings (including the base preferred timing) before VICs, in EDID
 // order within each group. Identical rasters, clocks and syncs share an ID.
-inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, DpPixelFormat format)
+inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, DpPixelFormat format,
+                                            uint32_t maxRateKhz = kPianoDpMaxRateKhz)
 {
   DpExternalModes table;
-  if (format != DpPixelFormat::Rgb8 || !validDpLink(link) || link.rateKhz > kPianoDpMaxRateKhz ||
+  if (maxRateKhz > kDpHbr3Khz) maxRateKhz = kDpHbr3Khz;
+  if (format != DpPixelFormat::Rgb8 || !validDpLink(link) || link.rateKhz > maxRateKhz ||
       edid.modeCount > EdidInfo::kMaxModes || edid.tile.multiTile()) return table;
 
   for (unsigned source = 0; source < 2; ++source) {

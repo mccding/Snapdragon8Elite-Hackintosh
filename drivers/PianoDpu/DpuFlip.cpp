@@ -41,6 +41,7 @@
 #include "DpuFlip.h"
 #include "DpuFlipKernel.h"
 #include "DpuCursorYield.h"
+#include "DpuExternalPipe.h"
 #include "../common/PianoIrq.h"
 
 extern "C" task_t kernel_task;
@@ -634,11 +635,159 @@ IOLock *volatile gLock;
 const OSSymbol *volatile gSymbol;
 const OSSymbol *volatile gCursorSymbol;
 const OSSymbol *volatile gVsyncSymbol;
+const OSSymbol *volatile gExtSymbol;
 volatile bool gServing;            // step 4 ready: requests go to the engine (else refused without the lock)
 volatile bool gPanelPaused;        // under gLock: no flips or watch while timing is stopped
 pianoirq::Waiter gWatch;           // the watch thread's wake-up: a surface came on the panel
 IOService *gOwner;
 cursor_yield::CursorYieldCoordinator gCursorYield;
+
+// Orthogonal external DP pipe state (CTL1 / DMA2+DMA3 / LM2+LM3 / MERGE_3D_1 / INTF0), serialized by gLock.
+struct ExtHwAdapter {
+  uint32_t rd(uint64_t pa) { return gHw.rd(pa); }
+  void wr(uint64_t pa, uint32_t v) { gHw.wr(pa, v); }
+  void delayUs(unsigned us) { gHw.delayUs(us); }
+  void requestBandwidthFloor(uint64_t kbps)
+  {
+    gHw.note("ext-dp: dual-display peak ~%llu KB/s (>2560px): QoS watermarks armed on DMA2/DMA3",
+             static_cast<unsigned long long>(kbps));
+  }
+  void releaseBandwidthFloor() {}
+};
+
+struct ExtSlotCache {
+  void *surface = nullptr;
+  IOMemoryDescriptor *memory = nullptr;
+  IOMemoryMap *alias = nullptr;
+  bool prepared = false;
+  uint64_t offset = 0;
+  uint32_t pageCount = 0;
+};
+
+struct ExtManager {
+  ExtHwAdapter hw{};
+  extpipe::ExternalPipe<ExtHwAdapter> pipe{hw};
+  IOBufferMemoryDescriptor *l3Mem = nullptr;
+  uint64_t *l3Cpu = nullptr;
+  uint64_t l3Pa = 0;
+  IOBufferMemoryDescriptor *blankMem = nullptr;
+  ExtSlotCache slots[extpipe::kExtSlots]{};
+  unsigned nextSlot = 0;
+  bool l2Installed = false;
+
+  void publish() const
+  {
+    if (!gOwner) return;
+    const auto &st = pipe.state();
+    const uint64_t intf0 = kMdp + kIntfBase + kIntfStride * extpipe::kExtIntf;
+    const uint32_t fsr = gHw.bank ? gHw.smmuRd(gHw.bankOff + smmu::kFsr) : 0u;
+    const uint32_t intfSt = gHw.rd(intf0 + kIntfStatus);
+    const uint32_t frames = gHw.rd(intf0 + kIntfFrameCount);
+    const uint32_t dpSel = gHw.rd(kMdp + kTopDpPhyIntfSel);
+    const uint32_t topSel = gHw.rd(kMdp + kTopIntfSel);
+    char buf[240];
+    snprintf(buf, sizeof buf,
+             "cfg=%u %ux%u@%u dualLm=%u widebus=%u flips=%u underruns=%u latchUs=%u fsr=%#x intfSt=%#x frames=%u dpSel=%#x topSel=%#x",
+             unsigned(st.configured), st.width, st.height, st.hz, unsigned(st.dualLm),
+             unsigned(st.widebus), st.flips, st.underruns, st.lastLatchUs, fsr, intfSt, frames, dpSel, topSel);
+    gOwner->setProperty("piano-dpu-ext", buf);
+  }
+
+  bool ensureL3Pool()
+  {
+    if (l3Cpu && l3Pa) return true;
+    const size_t pages = extpipe::kExtSlots * extpipe::kExtL3PerSlot; // 64 pages = 256 KiB
+    const size_t bytes = pages * 4096u;
+    l3Mem = IOBufferMemoryDescriptor::inTaskWithOptions(
+        kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous), bytes, 4096);
+    if (!l3Mem || l3Mem->prepare() != kIOReturnSuccess) {
+      if (l3Mem) { l3Mem->release(); l3Mem = nullptr; }
+      return false;
+    }
+    IOByteCount segLen = 0;
+    const uint64_t pa = l3Mem->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+    if (!pa || (pa & 0xfffu) || segLen < bytes || !managedPage(pa)) {
+      l3Mem->complete();
+      l3Mem->release();
+      l3Mem = nullptr;
+      return false;
+    }
+    l3Cpu = static_cast<uint64_t *>(l3Mem->getBytesNoCopy());
+    bzero(l3Cpu, bytes);
+    cleanRange(l3Cpu, bytes);
+    l3Pa = pa;
+    return true;
+  }
+
+  void installL2()
+  {
+    if (l2Installed || !gFlipper.tables.cpu || !l3Pa) return;
+    uint64_t *l2 = gFlipper.tables.page(smmu::kL2Page);
+    const unsigned baseIdx = extpipe::kExtIovaBase >> 21;
+    const unsigned totalL3 = extpipe::kExtSlots * extpipe::kExtL3PerSlot;
+    for (unsigned k = 0; k < totalL3; ++k)
+      l2[baseIdx + k] = smmu::tableDesc(l3Pa + 4096ull * k);
+    cleanRange(&l2[baseIdx], totalL3 * sizeof(uint64_t));
+    l2Installed = true;
+  }
+
+  void uninstallL2()
+  {
+    if (!l2Installed || !gFlipper.tables.cpu) return;
+    uint64_t *l2 = gFlipper.tables.page(smmu::kL2Page);
+    const unsigned baseIdx = extpipe::kExtIovaBase >> 21;
+    const unsigned totalL3 = extpipe::kExtSlots * extpipe::kExtL3PerSlot;
+    for (unsigned k = 0; k < totalL3; ++k) l2[baseIdx + k] = 0;
+    cleanRange(&l2[baseIdx], totalL3 * sizeof(uint64_t));
+    l2Installed = false;
+  }
+
+  void releaseSlot(unsigned idx)
+  {
+    ExtSlotCache &s = slots[idx];
+    if (s.alias) { s.alias->release(); s.alias = nullptr; }
+    if (s.memory) {
+      if (s.prepared) s.memory->complete();
+      s.memory->release();
+      s.memory = nullptr;
+    }
+    if (s.surface) {
+      static_cast<OSObject *>(s.surface)->release();
+      s.surface = nullptr;
+    }
+    s.prepared = false;
+    s.offset = 0;
+    s.pageCount = 0;
+  }
+
+  bool mapPagesIntoSlot(unsigned slot, const uint64_t *pages, unsigned count)
+  {
+    if (slot >= extpipe::kExtSlots || !l3Cpu || !count || count > smmu::kSlotPages - smmu::kGuardPages)
+      return false;
+    if (!gFlipper.guardPa || !managedPage(gFlipper.guardPa)) return false;
+    for (unsigned i = 0; i < count; ++i)
+      if ((pages[i] & 0xfffu) || !managedPage(pages[i])) return false;
+
+    uint64_t *l3 = l3Cpu + size_t(slot) * smmu::kSlotPages;
+    const smmu::Stage st = gFlipper.tables.stage;
+    for (unsigned i = 0; i < smmu::kSlotPages; ++i) {
+      if (i < count) l3[i] = smmu::pageDesc(st, pages[i], false);
+      else if (i < count + smmu::kGuardPages) l3[i] = smmu::pageDesc(st, gFlipper.guardPa + 4096ull * (i - count), false);
+      else l3[i] = 0;
+    }
+    cleanRange(l3, size_t(smmu::kSlotPages) * sizeof(uint64_t));
+    // Flush DPU SMMU context bank TLB using existing bank page.
+    gHw.smmuWr(gHw.bankOff + smmu::kTlbiAll, 0u);
+    gHw.smmuWr(gHw.bankOff + smmu::kTlbSync, 0u);
+    for (unsigned us = 0; us < 1000; us += 10) {
+      if (!(gHw.smmuRd(gHw.bankOff + smmu::kTlbStatus) & 1u)) break;
+      gHw.delayUs(10);
+    }
+    return true;
+  }
+};
+
+ExtManager gExt;
 
 bool dpHoldsCursorPipe(unsigned pipe)
 {
@@ -1009,6 +1158,197 @@ bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result)
   return true;
 }
 
+bool externalFunction(const OSSymbol *name, void *request, IOReturn *result)
+{
+  if (!name) return false;
+  const OSSymbol *ours = __atomic_load_n(&gExtSymbol, __ATOMIC_ACQUIRE);
+  if (ours ? !name->isEqualTo(ours) : !name->isEqualTo(kPianoDpuExternalFunction)) return false;
+  auto *r = static_cast<PianoDpuExternalRequest *>(request);
+  *result = kIOReturnSuccess;
+  if (!r || r->size < sizeof(PianoDpuExternalRequest) || r->version != kPianoDpuExternalVersion) {
+    if (r && r->size >= offsetof(PianoDpuExternalRequest, result) + sizeof(uint32_t))
+      r->result = kPianoDpuExtVersion;
+    *result = kIOReturnBadArgument;
+    return true;
+  }
+  if (!__atomic_load_n(&gServing, __ATOMIC_ACQUIRE) || !gFlipper.pages) {
+    r->result = kPianoDpuExtOff;
+    return true;
+  }
+  IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
+  IOLockLock(lock);
+
+  switch (r->op) {
+    case kPianoDpuExtQuery: {
+      const auto &st = gExt.pipe.state();
+      r->result = kPianoDpuExtOk;
+      r->configured = st.configured ? 1u : 0u;
+      r->dualLm = st.dualLm ? 1u : 0u;
+      r->widebus = st.widebus ? 1u : 0u;
+      r->flips = st.flips;
+      r->underruns = st.underruns;
+      r->latchUs = st.lastLatchUs;
+      break;
+    }
+
+    case kPianoDpuExtConfigure: {
+      const PianoDpHotplugEvent &ev = r->timing;
+      if (!ev.connected || !ev.width || !ev.height || ev.width > extpipe::kDualLmMaxWidth) {
+        r->result = kPianoDpuExtInvalid;
+        break;
+      }
+      if (!gExt.ensureL3Pool()) {
+        r->result = kPianoDpuExtMemory;
+        break;
+      }
+      gExt.installL2();
+      const uint32_t stride = (ev.width * 4u + 63u) & ~63u;
+      const uint64_t bytes = (uint64_t(stride) * ev.height + 4095ull) & ~4095ull;
+      if (gExt.blankMem) { gExt.blankMem->complete(); gExt.blankMem->release(); gExt.blankMem = nullptr; }
+      gExt.blankMem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, bytes, 4096);
+      if (!gExt.blankMem || gExt.blankMem->prepare() != kIOReturnSuccess) {
+        if (gExt.blankMem) { gExt.blankMem->release(); gExt.blankMem = nullptr; }
+        r->result = kPianoDpuExtMemory;
+        break;
+      }
+      // Default to clean black scanout until WindowServer's first swap (no diagnostic test pattern during
+      // display sleep or hotplug transitions). Pass piano-dp-bars=1 to opt into SMPTE color bars.
+      uint32_t dpBars = 0;
+      if (PE_parse_boot_argn("piano-dp-bars", &dpBars, sizeof dpBars) && dpBars) {
+        static constexpr uint32_t kBars[8] = {
+            0xffffffffu, 0xffffff00u, 0xff00ffffu, 0xff00ff00u,
+            0xffff00ffu, 0xffff0000u, 0xff0000ffu, 0xff182840u};
+        auto *px = static_cast<uint32_t *>(gExt.blankMem->getBytesNoCopy());
+        const uint32_t rowPixels = stride / 4u;
+        for (uint32_t y = 0; y < ev.height; ++y) {
+          uint32_t *row = px + size_t(y) * rowPixels;
+          for (uint32_t x = 0; x < ev.width; ++x) row[x] = kBars[(x * 8u) / ev.width];
+        }
+      } else {
+        bzero(gExt.blankMem->getBytesNoCopy(), size_t(bytes));
+      }
+      cleanRange(gExt.blankMem->getBytesNoCopy(), size_t(bytes));
+      unsigned count = 0;
+      const char *why = nullptr;
+      if (!listPages(gExt.blankMem, gFlipper.pages, smmu::kSlotPages - smmu::kGuardPages, &count, &why) ||
+          !gExt.mapPagesIntoSlot(0, gFlipper.pages, count)) {
+        gHw.note("ext-dp: initial blank map failed: %s", why ? why : "?");
+        r->result = kPianoDpuExtMemory;
+        break;
+      }
+      const uint32_t pipeMask = (1u << kPipes[extpipe::kExtPipeL].activeBit) |
+                                (ev.width > extpipe::kSingleLmMaxWidth ? (1u << kPipes[extpipe::kExtPipeR].activeBit) : 0u);
+      flipCommitDpSsppMask(pipeMask);
+      if (!gExt.pipe.configure(ev, extpipe::extSlotIova(0), stride)) {
+        flipReleaseDpSsppMask();
+        r->result = kPianoDpuExtInvalid;
+        break;
+      }
+      const auto &st = gExt.pipe.state();
+      r->result = kPianoDpuExtOk;
+      r->configured = 1u;
+      r->dualLm = st.dualLm ? 1u : 0u;
+      r->widebus = st.widebus ? 1u : 0u;
+      gExt.publish();
+      gHw.note("ext-dp: configured CTL1/%s/%s/INTF0 %ux%u@%u widebus=%u",
+               st.dualLm ? "DMA2+DMA3" : "DMA2",
+               st.dualLm ? "LM4+LM5+MERGE3D2" : "LM4",
+               st.width, st.height, st.hz, unsigned(st.widebus));
+      break;
+    }
+
+    case kPianoDpuExtFlip: {
+      if (!gExt.pipe.state().configured || !r->surface || !r->memory) {
+        r->result = !gExt.pipe.state().configured ? kPianoDpuExtOff : kPianoDpuExtInvalid;
+        break;
+      }
+      constexpr uint32_t kFmtBgra = 0x42475241u; // 'BGRA'
+      if (r->format != kFmtBgra || r->planes > 1u || (r->offset & 63u) || (r->rowBytes & 63u) ||
+          r->rowBytes < uint64_t(r->width) * 4u) {
+        r->result = kPianoDpuExtInvalid;
+        break;
+      }
+      int slotIdx = -1;
+      for (unsigned i = 0; i < extpipe::kExtSlots; ++i) {
+        if (gExt.slots[i].surface == r->surface && gExt.slots[i].offset == r->offset) {
+          slotIdx = int(i);
+          break;
+        }
+      }
+      if (slotIdx < 0) {
+        slotIdx = int(gExt.nextSlot);
+        gExt.nextSlot = (gExt.nextSlot + 1u) % extpipe::kExtSlots;
+        gExt.releaseSlot(unsigned(slotIdx));
+        auto *surf = static_cast<OSObject *>(r->surface);
+        auto *mem = static_cast<IOMemoryDescriptor *>(r->memory);
+        surf->retain();
+        mem->retain();
+        const PianoPrepared prep = pianoPrepareSurface([mem](bool ro) {
+          return mem->prepare(ro ? kIODirectionOut : kIODirectionNone) == kIOReturnSuccess;
+        });
+        unsigned count = 0;
+        const char *why = nullptr;
+        if (prep == pianoPrepareNone ||
+            !listPages(mem, gFlipper.pages, smmu::kSlotPages - smmu::kGuardPages, &count, &why) ||
+            !gExt.mapPagesIntoSlot(unsigned(slotIdx), gFlipper.pages, count)) {
+          if (prep != pianoPrepareNone) mem->complete();
+          mem->release();
+          surf->release();
+          r->result = kPianoDpuExtMemory;
+          break;
+        }
+        ExtSlotCache &sc = gExt.slots[slotIdx];
+        sc.surface = surf;
+        sc.memory = mem;
+        sc.prepared = true;
+        sc.offset = r->offset;
+        sc.pageCount = count;
+        sc.alias = mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapDefaultCache);
+      }
+      ExtSlotCache &sc = gExt.slots[slotIdx];
+      const uint64_t frameBytes = r->rowBytes * r->height;
+      if (sc.alias && sc.alias->getLength() >= r->offset + frameBytes) {
+        cleanRange(reinterpret_cast<const uint8_t *>(sc.alias->getVirtualAddress()) + r->offset, size_t(frameBytes));
+      }
+      const uint32_t iova = extpipe::extSlotIova(unsigned(slotIdx)) + uint32_t(r->offset);
+      uint32_t latchUs = 0;
+      if (!gExt.pipe.flip(iova, uint32_t(r->rowBytes), &latchUs)) {
+        r->result = kPianoDpuExtLatch;
+        r->latchUs = latchUs;
+        break;
+      }
+      r->result = kPianoDpuExtOk;
+      r->latchUs = latchUs;
+      r->flips = gExt.pipe.state().flips;
+      r->underruns = gExt.pipe.state().underruns;
+      if (r->flips <= 4 || (r->flips % 300) == 0) gExt.publish();
+      break;
+    }
+
+    case kPianoDpuExtTeardown: {
+      gExt.pipe.teardown();
+      for (unsigned i = 0; i < extpipe::kExtSlots; ++i) gExt.releaseSlot(i);
+      if (gExt.blankMem) { gExt.blankMem->complete(); gExt.blankMem->release(); gExt.blankMem = nullptr; }
+      gExt.uninstallL2();
+      gHw.smmuWr(gHw.bankOff + smmu::kTlbiAll, 0u);
+      gHw.smmuWr(gHw.bankOff + smmu::kTlbSync, 0u);
+      flipReleaseDpSsppMask();
+      gExt.publish();
+      r->result = kPianoDpuExtOk;
+      r->configured = 0u;
+      gHw.note("ext-dp: torn down CTL1/INTF0 cleanly (panel CTL0 untouched)");
+      break;
+    }
+
+    default:
+      *result = kIOReturnBadArgument;
+      break;
+  }
+
+  IOLockUnlock(lock);
+  return true;
+}
+
 bool flipStatsSnapshot(flip::Stats &stats, flip::CleanQualification &clean)
 {
   IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
@@ -1185,7 +1525,8 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   const OSSymbol *symbol = OSSymbol::withCStringNoCopy(kPianoDpuFlipFunction);
   const OSSymbol *cursorSym = OSSymbol::withCStringNoCopy(kPianoDpuCursorFunction);
   const OSSymbol *vsyncSym = OSSymbol::withCStringNoCopy(kPianoDpuVsyncFunction);
-  if (!lock || !ensureIntrLock() || !symbol || !cursorSym || !vsyncSym) {
+  const OSSymbol *extSym = OSSymbol::withCStringNoCopy(kPianoDpuExternalFunction);
+  if (!lock || !ensureIntrLock() || !symbol || !cursorSym || !vsyncSym || !extSym) {
     stage(-6, "B1b: no lock");
     publish("failed: no lock");
     return;
@@ -1193,6 +1534,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   __atomic_store_n(&gSymbol, symbol, __ATOMIC_RELEASE);
   __atomic_store_n(&gCursorSymbol, cursorSym, __ATOMIC_RELEASE);
   __atomic_store_n(&gVsyncSymbol, vsyncSym, __ATOMIC_RELEASE);
+  __atomic_store_n(&gExtSymbol, extSym, __ATOMIC_RELEASE);
   if (cfg.cleanSkip) {
     registerCleanSkipSysctl();
     note("piano-dpu-clean-skip=%u: %s policy; machdep.piano_dpu_clean_skip selects 0=full, 1=strict-wc, 2=pmap-wc",

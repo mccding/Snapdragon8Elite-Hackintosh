@@ -1827,7 +1827,7 @@
     {
       "path": "tooling/k27/build-native-piano-dp.sh",
       "old_sha256": "9465da41894939eb1042d728029f2dcf03d1053ebb88ed20e1c0c84213264ccd",
-      "new_sha256": "9465da41894939eb1042d728029f2dcf03d1053ebb88ed20e1c0c84213264ccd",
+      "new_sha256": "b1703042dafcf090daf190239cbfb1fb48b8f2c20f0ef2b737b9221bb1d7b476",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"
@@ -1835,7 +1835,7 @@
     {
       "path": "tooling/k27/build-native-piano-dpu.sh",
       "old_sha256": "b837e94e82de6824c567cb9ddc0d0c3dfb90c561e52492d369ab29fb8b7b5491",
-      "new_sha256": "7f7f06390e246802765ca1bbddace5c0d78ec71078ab6b0976979c6a915c8e09",
+      "new_sha256": "e9bd80928c8ea9f7634a131f1792a97d474e30711a8ec969341b316b290f9d1b",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"
@@ -1883,7 +1883,7 @@
     {
       "path": "tooling/k27/build-native-piano-power.sh",
       "old_sha256": "e4955dc82e762a06941729a90a3d46010d77ad515f898676906944395e326dc9",
-      "new_sha256": "fb36417c64e1faee5b7cbda07cc8c6782e778fb47ca6bfd3247a2820bf260637",
+      "new_sha256": "50d5152928c2c6be697bbe53d0164da7c687e708a754968c8756008c30ccb4d2",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"
@@ -1923,7 +1923,7 @@
     {
       "path": "tooling/k27/build-native-piano-usbhost.sh",
       "old_sha256": "6b5655555cd7398922fc60f84db1505c031bb0bd6769a8adc35eb3484bc28505",
-      "new_sha256": "d483489c34a78b078297fb8847f819b58a5c87964998ac7be5e09b7e34685dce",
+      "new_sha256": "33f3aba875b91e62c922c160bdf9aaf0a3ea99c93241a0aaae052fa228f76d88",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"
@@ -3243,7 +3243,7 @@
     {
       "path": "drivers/NativeGopDisplay/NativeGopDisplay.cpp",
       "old_sha256": "92b6001032682b6a16e3029c6b5cc825f85a90411df1e94a6869bcd9c9c49087",
-      "new_sha256": "5054a9c15a36eb2bcae16a23172be27860b712cacc061d5a1bc13a84e2d6c6d8",
+      "new_sha256": "9b0b88db0bf35b557534173fadfce7b359221155462b74df09ac625ea1b31254",
       "source": "feat/v075-silk-multiboot",
       "class": "A",
       "status": "committed"
@@ -3467,7 +3467,7 @@
     {
       "path": "drivers/PianoPower/PianoPower.cpp",
       "old_sha256": "326c6078017dc377f68b40356b7f333772592d2ea8e2fccea60ce419343080f8",
-      "new_sha256": "1bf2ab0027f3d48a267ed363f3e698d7ff1a82cfab758898e49f53268b6c213a",
+      "new_sha256": "331bf6a33f3a0744d07c7f4bbd07ef6b212eb52b27cfd197aab563c1cea3a3b1",
       "source": "release/pr-16-20-31",
       "class": "A",
       "status": "committed"

@@ -29,6 +29,8 @@ for t in refresh pcc panel modes mode_switch snapshot clean clock_read; do
 done
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -pthread -Wframe-larger-than=2048 -DTEST_PATCHED_DPU=1 -I "$P" "$P/tests/dpu_cursor_yield_host.cpp" -o "$O/host-tests/dpu_cursor_yield_host"
 "$O/host-tests/dpu_cursor_yield_host" || { echo "Error: PianoDpu cursor_yield host tests failed" >&2; exit 1; }
+"${CXX:-c++}" -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Wframe-larger-than=2048 -I "$P" -I "$D/drivers/include" "$P/tests/dpu_external_pipe_host.cpp" -o "$O/host-tests/dpu_external_pipe_host"
+"$O/host-tests/dpu_external_pipe_host" || { echo "Error: PianoDpu external_pipe host tests failed" >&2; exit 1; }
 # Resolve base kernelcache and fail loudly unless PIANO_DPU_ALLOW_NO_CACHE_MODE=1.
 KC_CANDIDATE=${KC_BASE:-}
 if [ -z "$KC_CANDIDATE" ]; then

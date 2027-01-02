@@ -23,6 +23,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
 bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *result);
 bool cursorFunction(const OSSymbol *name, void *request, IOReturn *result);
 bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result);
+bool externalFunction(const OSSymbol *name, void *request, IOReturn *result);
 bool flipStatsSnapshot(flip::Stats &stats, flip::CleanQualification &clean);
 IOReturn scanoutRead(PianoDpuScanoutRequest *request, PianoDpuScanoutDiagnostics *diagnostics);
 

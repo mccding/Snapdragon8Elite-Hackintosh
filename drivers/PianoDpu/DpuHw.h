@@ -91,12 +91,13 @@ constexpr Pipe kPipes[] = {
 };
 constexpr unsigned kPipeCount = sizeof kPipes / sizeof kPipes[0];
 // Registers (msm dpu_hw_sspp.c). Sizes and positions are height << 16 | width, y << 16 | x. Rect 1 (multirect) has its own copies.
-constexpr uint32_t kSrcSize = 0x00, kSrcXy = 0x08, kOutSize = 0x0c, kOutXy = 0x10, kSrc0Addr = 0x14, kSrc1Addr = 0x18,
-                   kSrc2Addr = 0x1c, kSrc3Addr = 0x20, kYStride0 = 0x24, kYStride1 = 0x28, kSrcFormat = 0x30, kUnpack = 0x34,
-                   kOpMode = 0x38, kConstColor = 0x3c, kUbwcStatic = 0x44, kFetchConfig = 0x48, kDangerLut = 0x60,
+constexpr uint32_t kSrcSize = 0x00, kSrcImgSize = 0x04, kSrcXy = 0x08, kOutSize = 0x0c, kOutXy = 0x10, kSrc0Addr = 0x14,
+                   kSrc1Addr = 0x18, kSrc2Addr = 0x1c, kSrc3Addr = 0x20, kYStride0 = 0x24, kYStride1 = 0x28, kSrcFormat = 0x30,
+                   kUnpack = 0x34, kOpMode = 0x38, kConstColor = 0x3c, kUbwcStatic = 0x44, kFetchConfig = 0x48, kDangerLut = 0x60,
                    kSafeLut = 0x64, kQosCtrl = 0x6c, kAddrSwStatus = 0x70, kCreqLut0 = 0x74, kCreqLut1 = 0x78,
-                   kCdpCntl = 0x134, kUbwcError = 0x138, kOutSizeRec1 = 0x160, kOutXyRec1 = 0x164, kSrcXyRec1 = 0x168,
-                   kSrcSizeRec1 = 0x16c, kMultirect = 0x170, kSrcFormatRec1 = 0x174, kUnpackRec1 = 0x178, kOpModeRec1 = 0x17c;
+                   kSwPixExtC0 = 0x100, kSwPixExtC1 = 0x110, kSwPixExtC3 = 0x120, kCdpCntl = 0x134, kUbwcError = 0x138,
+                   kOutSizeRec1 = 0x160, kOutXyRec1 = 0x164, kSrcXyRec1 = 0x168, kSrcSizeRec1 = 0x16c, kMultirect = 0x170,
+                   kSrcFormatRec1 = 0x174, kUnpackRec1 = 0x178, kOpModeRec1 = 0x17c, kSsppClkCtrl = 0x330;
 // Multirect (MULTIRECT_OPMODE): bit 0 rect 1 enabled (as written by msm: the rect index ORed in), bit 2 time-multiplexed (else
 // parallel). Rect 0 fetches from SRC0 (plane 0) / SRC2, rect 1 from SRC1 / SRC3; YSTRIDE0 = rect 1 pitch << 16 | rect 0 pitch.
 

@@ -403,6 +403,126 @@ QmpPowerDownResult qmpPowerDown(Hal &h)
   return r;
 }
 
+struct QmpPinDJoinResult {
+  bool ok = false;
+  bool fallbackUtmi = false;
+  bool dp2Preserved = false;
+  bool orientationConflict = false;
+  uint32_t beforeMode = 0, afterMode = 0;
+  uint32_t pcsStatus1 = 0;
+  uint32_t waitUs = 0;
+  unsigned stores = 0;
+  const char *why = "";
+};
+
+// Phase D Pin D: attach USB3 SuperSpeed alongside an already-live 2-lane DP link (DP_COM_PHY_MODE = 0x2 or 0x3).
+// Strictly NEVER pulses DP_COM_SW_RESET, NEVER pulses GCC_USB3_DP_PHY_PRIM_BCR, NEVER modifies DP_COM_TYPEC_CTRL,
+// and NEVER writes DP_PHY (+0x3c00). On PCS timeout, parks USB3 PCS and restores mode 0x2 so DP2 stays live.
+template <class Hal>
+QmpPinDJoinResult qmpJoinPinD(Hal &h, bool reverse, const QmpUsb3Snapshot *snap = nullptr, uint32_t timeoutUs = 5000)
+{
+  using namespace pianohw;
+  QmpPinDJoinResult r;
+  auto qrd = [&](uint32_t off) { return h.rd(kQmp + off); };
+  auto qwr = [&](uint32_t off, uint32_t v) {
+    h.wr(kQmp + off, v);
+    ++r.stores;
+  };
+  constexpr uint32_t kTypecMask = kTypecPortSelectMux | kTypecPortSelectVal;
+  constexpr uint32_t kOvrdUsb3 = 0x0cu; // USB3 reset + mux (bits 3:2); NEVER touch DP bits 1:0!
+
+  r.beforeMode = qrd(kDpComPhyMode) & 0x7u;
+  const uint32_t typec = qrd(kDpComTypec) & kTypecMask;
+  const uint32_t wantTypec = kTypecPortSelectMux | (reverse ? kTypecPortSelectVal : 0u);
+  if (!(r.beforeMode & kPhyModeDp)) {
+    r.why = "DP not active";
+    return r;
+  }
+  if (typec != wantTypec) {
+    r.orientationConflict = true;
+    r.dp2Preserved = true;
+    r.afterMode = r.beforeMode;
+    r.why = "orientation mismatch with live DP2";
+    return r;
+  }
+
+  // Park DWC3 on UTMI-as-PIPE while starting USB3 PCS.
+  if (!utmiAsPipeBits(h.rd(kQscratch + kQsGeneralCfg))) {
+    unsigned gStores = 0;
+    if (!selectUtmiAsPipe(h, r.stores, gStores)) {
+      r.dp2Preserved = true;
+      r.why = "glue not clocked for UTMI park";
+      return r;
+    }
+  }
+
+  // Promote DP_COM mode to 0x3 (DP2+USB3) and release ONLY USB3 reset override (zero SW_RESET / BCR writes!).
+  qwr(kDpComPhyMode, kPhyModeUsb3 | kPhyModeDp);
+  qwr(kDpComResetOvrd, (qrd(kDpComResetOvrd) & 0xffu) & ~kOvrdUsb3);
+  h.delayUs(20);
+
+  // Power up USB3 PCS, restore UEFI-calibrated SerDes/TX/RX/PCS tables, start USB3 PCS.
+  qwr(kPcs + kPcsSwReset, (qrd(kPcs + kPcsSwReset) & 0xffu) | 1u);
+  qwr(kPcs + kPcsPowerDown, (qrd(kPcs + kPcsPowerDown) & 0xffu) | 1u);
+  h.delayUs(20);
+  if (snap && snap->valid) snap->restore(h, r.stores);
+  qwr(kPcs + kPcsSwReset, (qrd(kPcs + kPcsSwReset) & 0xffu) & ~1u);
+  qwr(kPcs + kPcsStart, (qrd(kPcs + kPcsStart) & 0xffu) | 3u);
+
+  bool locked = false;
+  for (uint32_t us = 0; us <= timeoutUs; us += 50) {
+    r.pcsStatus1 = qrd(kPcs + kPcsStatus1) & 0xffu;
+    r.waitUs = us;
+    if (!(r.pcsStatus1 & kPcsPhyStatus)) {
+      locked = true;
+      break;
+    }
+    h.delayUs(50);
+  }
+
+  if (!locked) {
+    // SS training timed out: park ONLY USB3 PCS & revert mode to 0x2 while keeping DP2 completely alive!
+    qwr(kPcs + kPcsSwReset, (qrd(kPcs + kPcsSwReset) & 0xffu) | 1u);
+    qwr(kPcs + kPcsStart, (qrd(kPcs + kPcsStart) & 0xffu) & ~3u);
+    qwr(kPcs + kPcsPowerDown, (qrd(kPcs + kPcsPowerDown) & 0xffu) & ~1u);
+    qwr(kDpComResetOvrd, (qrd(kDpComResetOvrd) & 0xffu) | kOvrdUsb3);
+    qwr(kDpComPhyMode, kPhyModeDp);
+    r.fallbackUtmi = true;
+    r.dp2Preserved = true;
+    r.afterMode = qrd(kDpComPhyMode) & 0x7u;
+    r.why = "usb3 pcs timeout: fallback UTMI preserving DP2";
+    return r;
+  }
+
+  r.ok = true;
+  r.dp2Preserved = true;
+  r.afterMode = qrd(kDpComPhyMode) & 0x7u;
+  r.why = "ok (Pin D DP2+USB3)";
+  return r;
+}
+
+// Phase D Pin D partial teardown: park ONLY USB3 PCS while keeping DP_COM powered & DP2 active.
+template <class Hal>
+bool qmpParkUsb3KeepDp(Hal &h)
+{
+  using namespace pianohw;
+  if (!h.glueClocked()) return false;
+  unsigned stores = 0, gStores = 0;
+  if (!utmiAsPipeBits(h.rd(kQscratch + kQsGeneralCfg))) {
+    if (!selectUtmiAsPipe(h, stores, gStores)) return false;
+  }
+  constexpr uint32_t kOvrdUsb3 = 0x0cu;
+  auto qrd = [&](uint32_t off) { return h.rd(kQmp + off); };
+  auto qwr = [&](uint32_t off, uint32_t v) { h.wr(kQmp + off, v); };
+  qwr(kPcs + kPcsSwReset, (qrd(kPcs + kPcsSwReset) & 0xffu) | 1u);
+  qwr(kPcs + kPcsStart, (qrd(kPcs + kPcsStart) & 0xffu) & ~3u);
+  qwr(kPcs + kPcsPowerDown, (qrd(kPcs + kPcsPowerDown) & 0xffu) & ~1u);
+  qwr(kDpComResetOvrd, (qrd(kDpComResetOvrd) & 0xffu) | kOvrdUsb3);
+  if ((qrd(kDpComPhyMode) & 0x7u) == (kPhyModeUsb3 | kPhyModeDp)) qwr(kDpComPhyMode, kPhyModeDp);
+  h.delayUs(20);
+  return true;
+}
+
 // Device (the firmware's, or PianoDwc3's before a timed hand-off) -> host. Order: the device controller stopped and its event
 // interrupt masked; the glue (VBUS/session override off: the host role; the UTMI clock as PIPE clock, before the soft reset so the
 // PIPE domain has a clock); the device-side soft reset (DCTL.CSFTRST, as Linux's core init from a non-host role); GCTL.CORESOFTRESET
