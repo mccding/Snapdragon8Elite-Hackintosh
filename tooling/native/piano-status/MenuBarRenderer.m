@@ -1,16 +1,44 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Retina offscreen CGImage renderer for the PianoStatus menu bar item
-// (single-line SF Symbol metrics plus optional dual-row network throughput mode).
+// Retina offscreen CGImage renderer for PianoStatus menu bar item
+// (OnePlus PianoStatus single-line SF Symbol metrics + merged live thermometer slot).
 #import "MenuBarRenderer.h"
 #import "StatusFormat.h"
 #include <math.h>
 #include <string.h>
 
 static const CGFloat kBarHeight       = 22.0;
-static const CGFloat kOuterMarginX    = 4.0;
-static const CGFloat kItemGapX        = 11.0;
-static const CGFloat kIconTextGapX    = 4.0;
+static const CGFloat kOuterMarginX    = 3.0;
+static const CGFloat kItemGapX        = 7.0;
+static const CGFloat kIconTextGapX    = 2.5;
 static const CGFloat kNetDualColWidth = 64.0;
+
+static uint64_t effectiveBarPowerMw(PianoPowerSample power) {
+    if (power.online) {
+        if (power.systemPowerInMw > 0) return power.systemPowerInMw;
+        if (power.batteryPowerMw > 0) return (uint64_t)power.batteryPowerMw;
+        if (power.adapterWatts > 0) return (uint64_t)power.adapterWatts * 1000ULL;
+        return 0;
+    }
+    if (power.systemLoadMw > 0) return power.systemLoadMw;
+    if (power.batteryPowerMw != 0) {
+        return (uint64_t)(power.batteryPowerMw < 0 ? -power.batteryPowerMw : power.batteryPowerMw);
+    }
+    if (power.voltageMv > 0 && power.amperageMa != 0) {
+        int64_t ma = power.amperageMa < 0 ? -(int64_t)power.amperageMa : (int64_t)power.amperageMa;
+        return (uint64_t)((int64_t)power.voltageMv * ma / 1000);
+    }
+    return 0;
+}
+
+static NSString *formatBarPowerString(PianoPowerSample power) {
+    if (!power.valid) return @"--";
+    uint64_t mw = effectiveBarPowerMw(power);
+    int deciwatts = (int)llround((double)mw / 100.0);
+    if (deciwatts < 100) {
+        return [NSString stringWithFormat:@"%.1f W", (double)deciwatts / 10.0];
+    }
+    return [NSString stringWithFormat:@"%d W", (deciwatts + 5) / 10];
+}
 
 typedef NS_ENUM(NSInteger, PianoChargeTier) {
     PianoChargeTierNone = 0,
@@ -22,7 +50,7 @@ typedef NS_ENUM(NSInteger, PianoChargeTier) {
 static PianoChargeTier chargeTierForPower(PianoPowerSample power) {
     if (!power.online || power.healthHold) return PianoChargeTierNone;
     // Pure protocol-based tiering (never switch lightning icon on wattage or voltage fluctuations):
-    // 1. PPS / MiPPS / SC8541 super fast charge (double solid lightning)
+    // 1. PPS / MiPPS super fast charge (double lightning)
     if (power.cpSwitching ||
         power.pdProtocol == 2 ||
         power.hvPps ||
@@ -32,7 +60,7 @@ static PianoChargeTier chargeTierForPower(PianoPowerSample power) {
         (power.adapterDescription[0] != '\0' && strcasestr(power.adapterDescription, "PPS") != NULL)) {
         return PianoChargeTierPpsSuper;
     }
-    // 2. USB PD Fixed / QC fast charge (single green solid lightning)
+    // 2. USB PD / QC fast charge (single green solid lightning)
     if (power.pdProtocol == 1 ||
         power.pdActive ||
         power.hvQc ||
@@ -50,35 +78,33 @@ static PianoChargeTier chargeTierForPower(PianoPowerSample power) {
     return PianoChargeTierSlow;
 }
 
-static uint64_t effectiveBarPowerMw(PianoPowerSample power) {
-    if (power.online) {
-        if (power.inputMw > 0) return power.inputMw;
-        if (power.vbusMv >= 4000 && power.ibusMa > 0) {
-            return (uint64_t)power.vbusMv * (uint64_t)power.ibusMa / 1000ULL;
-        }
-    }
-    if (power.batteryMw != 0) {
-        int64_t mw = power.batteryMw < 0 ? -(int64_t)power.batteryMw : (int64_t)power.batteryMw;
-        return (uint64_t)mw;
-    }
-    if (power.voltageMv > 0 && power.amperageMa != 0) {
-        int64_t ma = power.amperageMa < 0 ? -(int64_t)power.amperageMa : (int64_t)power.amperageMa;
-        return (uint64_t)((int64_t)power.voltageMv * ma / 1000);
-    }
-    return 0;
+static BOOL isFastPowerSample(PianoPowerSample power) {
+    return chargeTierForPower(power) >= PianoChargeTierPdFast;
 }
 
-static NSString *formatBarPowerString(PianoPowerSample power) {
-    if (!power.valid) return @"--";
-    uint64_t mw = effectiveBarPowerMw(power);
-    if (mw > 0) {
-        int deciwatts = (int)llround((double)mw / 100.0);
-        if (deciwatts < 100) {
-            return [NSString stringWithFormat:@"%.1f W", (double)deciwatts / 10.0];
-        }
-        return [NSString stringWithFormat:@"%d W", (deciwatts + 5) / 10];
+static int thermalHeatLevel(PianoThermalSample thermal) {
+    if (!thermal.valid) return 0;
+    if (thermal.socPeakC >= 82.0 || (thermal.skinValid && thermal.skinC >= 41.0) ||
+        strcmp(thermal.thermalState, "normal") != 0) {
+        return 2; // hot
     }
-    return [NSString stringWithFormat:@"%d%%", power.percent];
+    if (thermal.socPeakC >= 68.0 || (thermal.skinValid && thermal.skinC >= 37.5)) {
+        return 1; // warm
+    }
+    return 0; // normal
+}
+
+static NSString *formatBarTempString(PianoThermalSample thermal, NSInteger mode) {
+    if (!thermal.valid) return @"--°";
+    if (mode == 1) {
+        return thermal.skinValid ? [NSString stringWithFormat:@"%.0f°", thermal.skinC]
+                                 : [NSString stringWithFormat:@"%.0f°", thermal.socPeakC];
+    }
+    if (mode == 2) {
+        double skin = thermal.skinValid ? thermal.skinC : thermal.battC;
+        return [NSString stringWithFormat:@"%.0f°·%.0f°", thermal.socPeakC, skin];
+    }
+    return [NSString stringWithFormat:@"%.0f°", thermal.socPeakC];
 }
 
 static NSImage *makeBarSymbol(NSString *name, CGFloat ptSize, NSFontWeight weight, NSImageSymbolScale scale) {
@@ -95,10 +121,13 @@ static NSImage *makeBarSymbol(NSString *name, CGFloat ptSize, NSFontWeight weigh
     NSFont *_netDualFont;
     NSImage *_cpuIcon;
     NSImage *_memIcon;
+    NSImage *_tempLowIcon;
+    NSImage *_tempMedIcon;
+    NSImage *_tempHighIcon;
     NSImage *_netDownIcon;
     NSImage *_netUpIcon;
     NSImage *_boltIcon;
-    NSImage *_boltFillIcon;
+    NSImage *_boltFastIcon;
     NSImage *_fallbackGaugeIcon;
 }
 
@@ -113,10 +142,13 @@ static NSImage *makeBarSymbol(NSString *name, CGFloat ptSize, NSFontWeight weigh
 
     _cpuIcon = makeBarSymbol(@"cpu", barSize, NSFontWeightRegular, NSImageSymbolScaleMedium);
     _memIcon = makeBarSymbol(@"square.stack.3d.up", barSize, NSFontWeightRegular, NSImageSymbolScaleMedium);
+    _tempLowIcon  = makeBarSymbol(@"thermometer.low", barSize, NSFontWeightRegular, NSImageSymbolScaleMedium);
+    _tempMedIcon  = makeBarSymbol(@"thermometer.medium", barSize, NSFontWeightRegular, NSImageSymbolScaleMedium);
+    _tempHighIcon = makeBarSymbol(@"thermometer.high", barSize, NSFontWeightRegular, NSImageSymbolScaleMedium);
     _netDownIcon = makeBarSymbol(@"arrow.down", barSize - 1.5, NSFontWeightSemibold, NSImageSymbolScaleSmall);
     _netUpIcon = makeBarSymbol(@"arrow.up", barSize - 1.5, NSFontWeightSemibold, NSImageSymbolScaleSmall);
     _boltIcon = makeBarSymbol(@"bolt", barSize, NSFontWeightRegular, NSImageSymbolScaleMedium);
-    _boltFillIcon = makeBarSymbol(@"bolt.fill", barSize, NSFontWeightMedium, NSImageSymbolScaleMedium);
+    _boltFastIcon = makeBarSymbol(@"bolt.fill", barSize, NSFontWeightRegular, NSImageSymbolScaleMedium);
     _fallbackGaugeIcon = makeBarSymbol(@"gauge.with.dots.needle.33percent",
                                        barSize, NSFontWeightRegular, NSImageSymbolScaleMedium);
     return self;
@@ -129,6 +161,7 @@ static NSImage *makeBarSymbol(NSString *name, CGFloat ptSize, NSFontWeight weigh
 - (NSString *)signatureForPrefs:(PianoStatusPrefs)prefs
                             cpu:(PianoCpuSample)cpu
                          memory:(PianoMemSample)mem
+                        thermal:(PianoThermalSample)thermal
                         network:(PianoNetSample)net
                           power:(PianoPowerSample)power {
     char rxBuf[24] = "0 KB/s";
@@ -141,17 +174,20 @@ static NSImage *makeBarSymbol(NSString *name, CGFloat ptSize, NSFontWeight weigh
     }
     int cpuPct = (prefs.showCpu && cpu.valid) ? (int)llround(piano_clamp_percent(cpu.totalPercent)) : -1;
     int memPct = (prefs.showMemory && mem.valid) ? (int)llround(piano_clamp_percent(mem.usedPercent)) : -1;
+    int heatLvl = prefs.showBarTemp ? thermalHeatLevel(thermal) : -1;
+    NSString *tempVal = prefs.showBarTemp ? formatBarTempString(thermal, prefs.barTempMode) : @"";
     BOOL showPwr = [self shouldShowPowerForPrefs:prefs power:power];
+    PianoChargeTier pwrTier = showPwr ? chargeTierForPower(power) : PianoChargeTierNone;
     NSString *pwrVal = showPwr ? formatBarPowerString(power) : @"";
-    PianoChargeTier tier = showPwr ? chargeTierForPower(power) : PianoChargeTierNone;
 
-    return [NSString stringWithFormat:@"ND%d|C%d:%d|M%d:%d|N%d:%d:%s:%s|P%d:%d:%ld:%d:%@",
+    return [NSString stringWithFormat:@"ND%d|C%d:%d|M%d:%d|T%d:%ld:%d:%@|N%d:%d:%s:%s|P%d:%ld:%d:%d:%d:%@",
             prefs.barNetDualStacked ? 1 : 0,
             prefs.showCpu ? 1 : 0, cpuPct,
             prefs.showMemory ? 1 : 0, memPct,
+            prefs.showBarTemp ? 1 : 0, (long)prefs.barTempMode, heatLvl, tempVal,
             prefs.showBarNetwork ? 1 : 0, txDominant ? 1 : 0, rxBuf, txBuf,
-            showPwr ? 1 : 0, showPwr && power.valid ? power.percent : -1,
-            (long)tier, (showPwr && power.healthHold) ? 1 : 0, pwrVal];
+            showPwr ? 1 : 0, (long)pwrTier, power.percent, power.charging ? 1 : 0,
+            power.healthHold ? 1 : 0, pwrVal];
 }
 
 static void drawTintedIcon(CGContextRef cgCtx, NSImage *icon, CGRect rect, CGColorRef fgColor) {
@@ -187,7 +223,6 @@ static CGImageRef _Nullable createOffscreenBarImage(
     CGColorSpaceRelease(cs);
     if (!cgCtx) return NULL;
 
-    // Match AppKit flipped:YES coordinates (origin at top-left in points).
     CGContextTranslateCTM(cgCtx, 0.0, (CGFloat)pxH);
     CGContextScaleCTM(cgCtx, scale, -scale);
 
@@ -208,13 +243,14 @@ static CGImageRef _Nullable createOffscreenBarImage(
 - (nullable CGImageRef)createBarCGImageForPrefs:(PianoStatusPrefs)prefs
                                             cpu:(PianoCpuSample)cpu
                                          memory:(PianoMemSample)mem
+                                        thermal:(PianoThermalSample)thermal
                                         network:(PianoNetSample)net
                                           power:(PianoPowerSample)power
                                      appearance:(nullable NSAppearance *)appearance
                                           scale:(CGFloat)scale
                                        outWidth:(CGFloat *)outWidth {
     BOOL showPowerNow = [self shouldShowPowerForPrefs:prefs power:power];
-    BOOL anyItem = prefs.showCpu || prefs.showMemory || prefs.showBarNetwork || showPowerNow;
+    BOOL anyItem = prefs.showCpu || prefs.showMemory || prefs.showBarTemp || prefs.showBarNetwork || showPowerNow;
     if (!anyItem) {
         if (_fallbackGaugeIcon) {
             NSSize isz = _fallbackGaugeIcon.size;
@@ -258,16 +294,17 @@ static CGImageRef _Nullable createOffscreenBarImage(
     NSString *memStr = mem.valid
         ? [NSString stringWithFormat:@"%d%%", (int)llround(piano_clamp_percent(mem.usedPercent))]
         : @"--";
+    int heatLvl = thermalHeatLevel(thermal);
+    NSImage *tempImg = (heatLvl >= 2) ? (_tempHighIcon ?: _tempLowIcon)
+                     : ((heatLvl == 1) ? (_tempMedIcon ?: _tempLowIcon) : _tempLowIcon);
+    NSString *tempStr = formatBarTempString(thermal, prefs.barTempMode);
     NSString *pwrStr = formatBarPowerString(power);
-    NSImage *pwrIcon = _boltIcon;
+    NSImage *pwrIcon = isFastPowerSample(power) ? (_boltFastIcon ?: _boltIcon) : _boltIcon;
 
-    NSDictionary<NSAttributedStringKey, id> *valAttrs = @{
-        NSFontAttributeName: _barFont,
-    };
+    NSDictionary<NSAttributedStringKey, id> *valAttrs = @{ NSFontAttributeName: _barFont };
     BOOL rxIdle = (strcmp(rxBuf, "0 KB/s") == 0);
     BOOL txIdle = (strcmp(txBuf, "0 KB/s") == 0);
 
-    // Measure item slots cleanly so widths stay balanced without jumpy jitter.
     CGFloat cpuIconW = _cpuIcon ? ceil(_cpuIcon.size.width) : 0.0;
     CGFloat cpuValW = MAX(ceil([cpuStr sizeWithAttributes:valAttrs].width),
                           ceil([@"99%" sizeWithAttributes:valAttrs].width));
@@ -278,10 +315,16 @@ static CGImageRef _Nullable createOffscreenBarImage(
                           ceil([@"99%" sizeWithAttributes:valAttrs].width));
     CGFloat memSlotW = memIconW + (memIconW > 0.0 ? kIconTextGapX : 0.0) + memValW;
 
+    CGFloat tempIconW = tempImg ? ceil(tempImg.size.width) : 0.0;
+    NSString *tempRef = (prefs.barTempMode == 2) ? @"88°·44°" : @"88°";
+    CGFloat tempValW = MAX(ceil([tempStr sizeWithAttributes:valAttrs].width),
+                           ceil([tempRef sizeWithAttributes:valAttrs].width));
+    CGFloat tempSlotW = tempIconW + (tempIconW > 0.0 ? kIconTextGapX : 0.0) + tempValW;
+
     CGFloat netIconW = netIcon ? ceil(netIcon.size.width) : 0.0;
-    CGFloat netSingleW = netIconW + (netIconW > 0.0 ? 3.0 : 0.0) +
+    CGFloat netSingleW = netIconW + (netIconW > 0.0 ? 2.5 : 0.0) +
                          MAX(ceil([singleNetText sizeWithAttributes:valAttrs].width),
-                             ceil([@"0.0 MB/s" sizeWithAttributes:valAttrs].width));
+                             ceil([@"999 KB/s" sizeWithAttributes:valAttrs].width));
     CGFloat netSlotW = prefs.barNetDualStacked ? kNetDualColWidth : netSingleW;
 
     BOOL showBatteryPill = showPowerNow && power.valid;
@@ -297,6 +340,7 @@ static CGImageRef _Nullable createOffscreenBarImage(
     unsigned cols = 0;
     if (prefs.showCpu)        { totalX += cpuSlotW; ++cols; }
     if (prefs.showMemory)     { if (cols++) totalX += kItemGapX; totalX += memSlotW; }
+    if (prefs.showBarTemp)    { if (cols++) totalX += kItemGapX; totalX += tempSlotW; }
     if (prefs.showBarNetwork) { if (cols++) totalX += kItemGapX; totalX += netSlotW; }
     if (showPowerNow)         { if (cols++) totalX += kItemGapX; totalX += pwrSlotW; }
     CGFloat totalWidth = ceil(totalX + kOuterMarginX);
@@ -313,8 +357,6 @@ static CGImageRef _Nullable createOffscreenBarImage(
     return createOffscreenBarImage(totalWidth, kBarHeight, scale, appearance,
                                    ^(CGContextRef cgCtx, NSColor *fgColor) {
         CGColorRef fgCG = fgColor.CGColor;
-        NSDictionary<NSAttributedStringKey, id> *drawAttrs =
-            @{ NSFontAttributeName: barFont, NSForegroundColorAttributeName: fgColor };
         NSDictionary<NSAttributedStringKey, id> *netDualAttrs =
             @{ NSFontAttributeName: netDualFont, NSForegroundColorAttributeName: fgColor };
         NSDictionary<NSAttributedStringKey, id> *netDualIdleAttrs = @{
@@ -325,28 +367,38 @@ static CGImageRef _Nullable createOffscreenBarImage(
         CGFloat x = kOuterMarginX;
         unsigned drawn = 0;
 
-        void (^drawIconText)(CGFloat, NSImage *, CGFloat, CGFloat, NSString *, CGFloat) =
-            ^(CGFloat slotX, NSImage *icon, CGFloat iconW, CGFloat gap, NSString *val, CGFloat slotRight) {
+        void (^drawIconText)(CGFloat, NSImage *, CGFloat, CGFloat, NSString *, CGFloat, NSColor *) =
+            ^(CGFloat slotX, NSImage *icon, CGFloat iconW, CGFloat gap, NSString *val, CGFloat slotRight, NSColor *tintColor) {
+                NSColor *c = tintColor ?: fgColor;
+                NSDictionary<NSAttributedStringKey, id> *attrs =
+                    @{ NSFontAttributeName: barFont, NSForegroundColorAttributeName: c };
                 if (icon) {
                     NSSize isz = icon.size;
                     CGFloat iy = (kBarHeight - isz.height) * 0.5;
-                    drawTintedIcon(cgCtx, icon, CGRectMake(slotX, iy, isz.width, isz.height), fgCG);
+                    drawTintedIcon(cgCtx, icon, CGRectMake(slotX, iy, isz.width, isz.height), c.CGColor);
                 }
                 CGFloat vx = slotX + iconW + (icon ? gap : 0.0);
-                NSSize vsz = [val sizeWithAttributes:drawAttrs];
+                NSSize vsz = [val sizeWithAttributes:attrs];
                 CGFloat rightEdge = MAX(vx + vsz.width, slotRight);
-                [val drawAtPoint:NSMakePoint(rightEdge - vsz.width, textY) withAttributes:drawAttrs];
+                [val drawAtPoint:NSMakePoint(rightEdge - vsz.width, textY) withAttributes:attrs];
             };
 
         if (prefs.showCpu) {
-            drawIconText(x, cpuImg, cpuIconW, kIconTextGapX, cpuStr, x + cpuSlotW);
+            drawIconText(x, cpuImg, cpuIconW, kIconTextGapX, cpuStr, x + cpuSlotW, fgColor);
             x += cpuSlotW;
             ++drawn;
         }
         if (prefs.showMemory) {
             if (drawn++) x += kItemGapX;
-            drawIconText(x, memImg, memIconW, kIconTextGapX, memStr, x + memSlotW);
+            drawIconText(x, memImg, memIconW, kIconTextGapX, memStr, x + memSlotW, fgColor);
             x += memSlotW;
+        }
+        if (prefs.showBarTemp) {
+            if (drawn++) x += kItemGapX;
+            NSColor *tColor = (heatLvl >= 2) ? [NSColor systemRedColor]
+                            : ((heatLvl == 1) ? [NSColor systemOrangeColor] : fgColor);
+            drawIconText(x, tempImg, tempIconW, kIconTextGapX, tempStr, x + tempSlotW, tColor);
+            x += tempSlotW;
         }
         if (prefs.showBarNetwork) {
             if (drawn++) x += kItemGapX;
@@ -361,13 +413,14 @@ static CGImageRef _Nullable createOffscreenBarImage(
                 [upLine drawAtPoint:NSMakePoint(rightEdge - upSz.width, 1.0) withAttributes:upAttr];
                 [dnLine drawAtPoint:NSMakePoint(rightEdge - dnSz.width, 11.0) withAttributes:dnAttr];
             } else {
-                drawIconText(x, netIcon, netIconW, 3.0, singleNetText, x + netSlotW);
+                drawIconText(x, netIcon, netIconW, 3.0, singleNetText, x + netSlotW, fgColor);
             }
             x += netSlotW;
         }
         if (showPowerNow) {
             if (drawn++) x += kItemGapX;
             if (showBatteryPill) {
+                // iOS/iPadOS-style battery capsule pill with percentage inside (dual-layer clipped text)
                 int soc = MAX(0, MIN(100, power.percent));
                 CGFloat bodyW = 22.5;
                 CGFloat bodyH = 12.0;
@@ -400,8 +453,7 @@ static CGImageRef _Nullable createOffscreenBarImage(
 
                 NSString *socText = [NSString stringWithFormat:@"%d", soc];
                 NSFont *socFont = [NSFont systemFontOfSize:(soc == 100 ? 7.6 : 8.5) weight:NSFontWeightHeavy];
-                NSDictionary<NSAttributedStringKey, id> *baseAttrs =
-                    @{ NSFontAttributeName: socFont, NSForegroundColorAttributeName: fgColor };
+                NSDictionary *baseAttrs = @{ NSFontAttributeName: socFont, NSForegroundColorAttributeName: fgColor };
                 NSSize tsz = [socText sizeWithAttributes:baseAttrs];
                 NSPoint tp = NSMakePoint(NSMidX(bodyRect) - tsz.width * 0.5,
                                          NSMidY(bodyRect) - tsz.height * 0.5);
@@ -413,24 +465,23 @@ static CGImageRef _Nullable createOffscreenBarImage(
                 NSColor *fillTxtCol = (pwrCharging || power.healthHold || soc <= 20)
                     ? [NSColor whiteColor]
                     : (isDarkBar ? [NSColor blackColor] : [NSColor whiteColor]);
-                NSDictionary<NSAttributedStringKey, id> *fillAttrs =
-                    @{ NSFontAttributeName: socFont, NSForegroundColorAttributeName: fillTxtCol };
+                NSDictionary *fillAttrs = @{ NSFontAttributeName: socFont, NSForegroundColorAttributeName: fillTxtCol };
                 CGContextSaveGState(cgCtx);
                 CGContextClipToRect(cgCtx, NSRectToCGRect(fillRect));
                 [socText drawAtPoint:tp withAttributes:fillAttrs];
                 CGContextRestoreGState(cgCtx);
 
-                if (pwrCharging && (pwrIcon || _boltFillIcon || _boltIcon)) {
+                if (pwrCharging && (pwrIcon || _boltFastIcon || _boltIcon)) {
                     CGFloat boltY = (kBarHeight - 10.0) * 0.5;
                     if (chargeTier == PianoChargeTierPpsSuper) {
-                        NSImage *fastImg = _boltFillIcon ?: pwrIcon;
+                        NSImage *fastImg = _boltFastIcon ?: pwrIcon;
                         NSColor *superCol = [NSColor systemMintColor];
                         CGRect b1 = CGRectMake(bodyX + bodyW + 3.2, boltY, 6.2, 10.0);
                         CGRect b2 = CGRectMake(bodyX + bodyW + 8.4, boltY, 6.2, 10.0);
                         drawTintedIcon(cgCtx, fastImg, b1, superCol.CGColor);
                         drawTintedIcon(cgCtx, fastImg, b2, superCol.CGColor);
                     } else if (chargeTier == PianoChargeTierPdFast) {
-                        NSImage *fastImg = _boltFillIcon ?: pwrIcon;
+                        NSImage *fastImg = _boltFastIcon ?: pwrIcon;
                         CGRect boltRect = CGRectMake(bodyX + bodyW + 3.5, boltY, 6.8, 10.0);
                         drawTintedIcon(cgCtx, fastImg, boltRect, [NSColor systemGreenColor].CGColor);
                     } else {
@@ -440,12 +491,11 @@ static CGImageRef _Nullable createOffscreenBarImage(
                     }
                 }
 
-                CGFloat vx = x + pwrIconW + kIconTextGapX;
-                NSSize vsz = [pwrStr sizeWithAttributes:drawAttrs];
-                CGFloat rightEdge = MAX(vx + vsz.width, x + pwrSlotW);
-                [pwrStr drawAtPoint:NSMakePoint(rightEdge - vsz.width, textY) withAttributes:drawAttrs];
+                NSDictionary *pAttrs = @{ NSFontAttributeName: barFont, NSForegroundColorAttributeName: fgColor };
+                NSSize vsz = [pwrStr sizeWithAttributes:pAttrs];
+                [pwrStr drawAtPoint:NSMakePoint(x + pwrSlotW - vsz.width, textY) withAttributes:pAttrs];
             } else {
-                drawIconText(x, pwrIcon, pwrIconW, kIconTextGapX, pwrStr, x + pwrSlotW);
+                drawIconText(x, pwrIcon, pwrIconW, kIconTextGapX, pwrStr, x + pwrSlotW, fgColor);
             }
         }
     });

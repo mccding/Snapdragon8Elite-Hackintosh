@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// System metrics reader for PianoStatus: lightweight Mach CPU/VM counters,
-// 64-bit NET_RT_IFLIST2 live network throughput + packet/IPv4 telemetry,
-// GPU/display/storage/uptime state,
-// and AppleSmartBattery power telemetry.
+// System & thermal metrics reader for PianoStatus (Xiaomi Pad 8 Pro / SM8750).
 #import <Foundation/Foundation.h>
-#import "StatusFormat.h"
 
 typedef struct {
     BOOL valid;
@@ -58,12 +54,38 @@ typedef struct {
 enum { kPianoMaxClusters = 4 };
 
 typedef struct {
+    BOOL valid;
+    double cpu0C;
+    double cpu1C;
+    double gpuC;
+    double socPeakC;
+    double skinC;
+    double battC;
+    double xoC;
+    int cpu0Mhz;
+    int cpu1Mhz;
+    int cpu0Ceil;
+    int cpu1Ceil;
+    int cpu0Limit;
+    int cpu1Limit;
+    int gpuMaxAvailMhz;
+    int gpuCapMhz;
+    int gpuInputFloorMhz;
+    int profileNum;
+    BOOL gpuIrqActive;
+    BOOL gpuDeadlineBoost;
+    BOOL schedutilActive;
+    BOOL fastChannelActive;
+    BOOL skinValid;
+    char thermalState[32];
+    char activeProfile[16]; // "cool", "balanced", "performance"
+} PianoThermalSample;
+
+typedef struct {
     unsigned clusterCount;
     PianoClusterInfo clusters[kPianoMaxClusters];
-    BOOL cpuModeValid;
-    int cpuMode;          // kern.piano_cpu.mode: 0 boot, 1 fixed, 2 load governor
     BOOL cpuTempValid;
-    double cpuTempC;      // PianoThermal TemperaturesDeciC hottest(cpu0/cpu1) / 10.0
+    double cpuTempC;
     BOOL speedLimitValid;
     uint32_t cpuSpeedLimitPct;
     BOOL loadValid;
@@ -74,7 +96,7 @@ typedef struct {
     uint64_t swapUsedBytes;
     uint64_t swapTotalBytes;
     BOOL pressureValid;
-    int pressureLevel;    // kern.memorystatus_vm_pressure_level: 1 normal, 2 warn, 4 critical
+    int pressureLevel;
 
     char primaryIpv4[24];
     char activeIfList[64];
@@ -83,9 +105,6 @@ typedef struct {
     uint32_t gpuMaxMhz;
     uint32_t gpuCeilingMhz;
     BOOL gpuIrqActive;
-    BOOL metalV2Valid;
-    BOOL metalV2Enabled;
-    BOOL metalV2BundlePresent;
 
     BOOL displayValid;
     uint32_t displayWidthPx;
@@ -101,14 +120,13 @@ typedef struct {
 
     BOOL uptimeValid;
     uint64_t uptimeSeconds;
-    uint32_t lastResetUsbStep;   // PianoUsbHost piano-usbhost-last-step: the previous boot reset during a USB host loan (0: none; not currently published, row stays hidden)
     char kernelRelease[32];
 } PianoMenuDetails;
 
 typedef struct {
     BOOL valid;
-    BOOL sourceKnown;
     BOOL online;
+    BOOL externalConnected;
     BOOL charging;
     BOOL fullyCharged;
     int percent;
@@ -118,17 +136,16 @@ typedef struct {
     BOOL temperatureValid;
     unsigned timeToFullMin;
     unsigned timeToEmptyMin;
+    uint32_t adapterWatts;
     char adapterDescription[64];
+    BOOL telemetryValid;
+    uint32_t systemVoltageInMv;
+    uint32_t systemCurrentInMa;
+    uint64_t systemPowerInMw;
+    int64_t batteryPowerMw;
+    uint64_t systemLoadMw;
 
-    // Charge-limit status: AppleSmartBattery per-key surface (PianoBattery.cpp:64-69);
-    // charger row from PianoPower's PianoChargerText (PianoPower.cpp:1544).
-    BOOL chargeLimitKnown;
-    BOOL chargeLimitEnabled;
-    unsigned chargeLimitStop;
-    unsigned chargeLimitResume;
-    char chargerText[64];
-
-    // PianoPower ChargeMeter / protocol / SC8541 / MiPPS / dual-pack telemetry (PianoCharge dict).
+    // PianoPower ChargeMeter / MiPPS / SC8541 / Bypass fields
     BOOL pianoPowerPresent;
     uint32_t vbusMv;
     uint32_t ibusMa;
@@ -138,10 +155,13 @@ typedef struct {
     uint32_t contractMv;
     uint32_t contractMa;
     uint32_t appliedIclMa;
+    uint32_t aiclMa;
     uint32_t appliedFccMa;
+    uint32_t floatVoltageMv;
     BOOL cpPresent;
     BOOL cpArmed;
     BOOL cpSwitching;
+    uint32_t cpFaults;
     uint32_t cpVbusMv;
     uint32_t cpIbusMa;
     double cpDieTempC;
@@ -151,10 +171,22 @@ typedef struct {
     BOOL pdActive;
     BOOL hvPps;
     BOOL hvQc;
+    BOOL healthEnabled;
     BOOL healthHold;
+    uint32_t healthStopPct;
+    uint32_t healthResumePct;
+    uint32_t healthInhibitSec;
     BOOL mippsKeyReady;
     BOOL mippsVerified;
     BOOL mippsActive;
+    uint32_t mippsRuns;
+    uint32_t mippsLastCmd;
+    uint32_t mippsAdapterId;
+    int32_t mippsError;
+    char mippsText[160];
+    char pdosText[256];
+    char adapterModelHint[96];
+    BOOL isExactAdapterId;
     BOOL pack0Valid;
     BOOL pack1Valid;
     int pack0Soc;
@@ -175,9 +207,18 @@ NS_ASSUME_NONNULL_BEGIN
 - (PianoCpuSample)sampleCpu;
 - (PianoMemSample)sampleMemory;
 - (PianoNetSample)sampleNetwork;
-- (PianoMenuDetails)sampleMenuDetailsForPrimaryInterface:(nullable const char *)primaryIf;
+- (PianoThermalSample)sampleThermal;
+- (PianoMenuDetails)sampleMenuDetailsForPrimaryInterface:(nullable const char *)primaryIf
+                                                 thermal:(PianoThermalSample)thermal;
 - (PianoPowerSample)readPowerFull:(BOOL)full;
-- (BOOL)applyChargeLimit:(unsigned)limitPct;
++ (BOOL)writeThermalProfile:(NSString *)profile;
++ (BOOL)applyChargeConfigEnabled:(BOOL)enabled
+                            stop:(uint32_t)stop
+                          resume:(uint32_t)resume
+                            mode:(uint32_t)mode
+                  inhibitSeconds:(uint32_t)inhibitSec
+                            save:(BOOL)save
+                           error:(NSString *_Nullable *_Nullable)errorOut;
 
 @end
 

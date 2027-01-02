@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// System metrics collector for PianoStatus.
-// Closed-popover sampling uses Mach host counters, 64-bit NET_RT_IFLIST2 byte
-// counters, and lightweight IORegistry power telemetry. Thermal, swap, pressure,
-// IPv4 addresses, GPU/display/backlight,
-// UFS storage, and uptime are sampled only while the popover is open.
+// System & thermal metrics collector for PianoStatus (Xiaomi Pad 8 Pro / SM8750).
 #import "SystemMetrics.h"
+#import "StatusFormat.h"
 #include <CoreGraphics/CoreGraphics.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/pwr_mgt/IOPM.h>
@@ -25,6 +22,8 @@
 #include <sys/sysctl.h>
 #include <sys/time.h>
 #include <time.h>
+
+static NSString *const kProfilePath = @"/private/var/db/piano-userland/perf-tune/profile";
 
 enum { kPianoMaxTrackedIfs = 24 };
 
@@ -47,10 +46,47 @@ static BOOL readSysctlInt(const char *name, int *out) {
 
 static BOOL readSysctlStr(const char *name, char *buf, size_t cap) {
     if (!buf || cap == 0) return NO;
-    size_t sz = cap;
-    if (sysctlbyname(name, buf, &sz, NULL, 0) != 0) return NO;
-    buf[cap - 1] = '\0';
+    size_t sz = cap - 1;
+    if (sysctlbyname(name, buf, &sz, NULL, 0) != 0) {
+        buf[0] = '\0';
+        return NO;
+    }
+    buf[sz < cap ? sz : cap - 1] = '\0';
     return buf[0] != '\0';
+}
+
+static BOOL parseIntAfter(const char *s, const char *key, int *out) {
+    const char *p = strstr(s, key);
+    if (!p) return NO;
+    p += strlen(key);
+    char *end = NULL;
+    long v = strtol(p, &end, 10);
+    if (end == p) return NO;
+    *out = (int)v;
+    return YES;
+}
+
+static BOOL cfReadInt64(CFDictionaryRef dict, CFStringRef key, int64_t *out) {
+    if (!dict) return NO;
+    CFTypeRef v = CFDictionaryGetValue(dict, key);
+    if (!v || CFGetTypeID(v) != CFNumberGetTypeID()) return NO;
+    return CFNumberGetValue((CFNumberRef)v, kCFNumberSInt64Type, out) ? YES : NO;
+}
+
+static BOOL cfReadBool(CFTypeRef v, BOOL *out) {
+    if (!v) return NO;
+    if (CFGetTypeID(v) == CFBooleanGetTypeID()) {
+        *out = CFBooleanGetValue((CFBooleanRef)v) ? YES : NO;
+        return YES;
+    }
+    if (CFGetTypeID(v) == CFNumberGetTypeID()) {
+        int64_t n = 0;
+        if (CFNumberGetValue((CFNumberRef)v, kCFNumberSInt64Type, &n)) {
+            *out = n != 0;
+            return YES;
+        }
+    }
+    return NO;
 }
 
 static BOOL regReadInt64(io_service_t svc, CFStringRef key, int64_t *out) {
@@ -64,35 +100,28 @@ static BOOL regReadInt64(io_service_t svc, CFStringRef key, int64_t *out) {
     return ok;
 }
 
-static BOOL cfReadInt64(CFDictionaryRef dict, CFStringRef key, int64_t *out) {
-    if (!dict) return NO;
-    CFTypeRef v = CFDictionaryGetValue(dict, key);
-    if (!v || CFGetTypeID(v) != CFNumberGetTypeID()) return NO;
-    return CFNumberGetValue((CFNumberRef)v, kCFNumberSInt64Type, out) ? YES : NO;
-}
-
 static BOOL regReadBool(io_service_t svc, CFStringRef key, BOOL *out) {
     CFTypeRef v = IORegistryEntryCreateCFProperty(svc, key, kCFAllocatorDefault, 0);
     if (!v) return NO;
-    BOOL ok = NO;
-    if (CFGetTypeID(v) == CFBooleanGetTypeID()) {
-        *out = CFBooleanGetValue((CFBooleanRef)v) ? YES : NO;
-        ok = YES;
-    }
+    BOOL ok = cfReadBool(v, out);
     CFRelease(v);
     return ok;
 }
 
 static int64_t signExtend32IfNeeded(int64_t v) {
-    // 32-bit OSNumber signed values may arrive zero-extended in [2^31, 2^32 - 1].
     if (v > (int64_t)INT32_MAX && v <= (int64_t)UINT32_MAX) {
         return (int64_t)(int32_t)(uint32_t)v;
     }
     return v;
 }
 
-static uint32_t clusterSortKey(const PianoClusterInfo *c) {
-    return c->maxKhz > 0 ? c->maxKhz : c->currentKhz;
+static NSDictionary *copyServiceProps(io_service_t svc) {
+    if (!svc) return nil;
+    CFMutableDictionaryRef props = NULL;
+    if (IORegistryEntryCreateCFProperties(svc, &props, kCFAllocatorDefault, 0) != KERN_SUCCESS || !props) {
+        return nil;
+    }
+    return CFBridgingRelease(props);
 }
 
 @implementation PianoMetricsCollector {
@@ -118,13 +147,8 @@ static uint32_t clusterSortKey(const PianoClusterInfo *c) {
     PianoNetSample _lastNetSample;
     char _wifiBsdName[16];
 
-    unsigned _perfLevelCount;
-    unsigned _perfLevelCores[kPianoMaxClusters];
-    unsigned _totalPhysicalCores;
-
-    // Looked up lazily: services may finish matching after LaunchAgent startup.
     io_service_t _battery;
-    io_service_t _power;
+    io_service_t _pianoPower;
     io_service_t _thermal;
     io_service_t _dpu;
     io_service_t _backlight;
@@ -138,34 +162,17 @@ static uint32_t clusterSortKey(const PianoClusterInfo *c) {
     (void)host_page_size(_host, &_pageSize);
     (void)readSysctlU64("hw.memsize", &_totalMemBytes);
     _battery = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
-    _power = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoPower"));
+    _pianoPower = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoPower"));
     _thermal = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoThermal"));
     _dpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoDpu"));
-    _backlight = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoBacklight"));
+    _backlight = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleARMBacklight"));
     [self resolveWifiInterfaceName];
-
-    int total = 0;
-    if (readSysctlInt("hw.physicalcpu", &total) && total > 0) {
-        _totalPhysicalCores = (unsigned)total;
-    }
-    int levels = 0;
-    if (readSysctlInt("hw.nperflevels", &levels) && levels > 0) {
-        if (levels > kPianoMaxClusters) levels = kPianoMaxClusters;
-        for (int i = 0; i < levels; ++i) {
-            char key[64];
-            snprintf(key, sizeof(key), "hw.perflevel%d.physicalcpu", i);
-            int cores = 0;
-            if (readSysctlInt(key, &cores) && cores > 0) {
-                _perfLevelCores[_perfLevelCount++] = (unsigned)cores;
-            }
-        }
-    }
     return self;
 }
 
 - (void)dealloc {
     if (_battery) IOObjectRelease(_battery);
-    if (_power) IOObjectRelease(_power);
+    if (_pianoPower) IOObjectRelease(_pianoPower);
     if (_thermal) IOObjectRelease(_thermal);
     if (_dpu) IOObjectRelease(_dpu);
     if (_backlight) IOObjectRelease(_backlight);
@@ -173,9 +180,117 @@ static uint32_t clusterSortKey(const PianoClusterInfo *c) {
     free(_netBuf);
 }
 
++ (BOOL)applyChargeConfigEnabled:(BOOL)enabled
+                            stop:(uint32_t)stop
+                          resume:(uint32_t)resume
+                            mode:(uint32_t)mode
+                  inhibitSeconds:(uint32_t)inhibitSec
+                            save:(BOOL)save
+                           error:(NSString **)errorOut {
+    // Primary path: write the 6-key ConfigRevision handshake directly to PianoPower
+    // via IORegistryEntrySetCFProperties (works out of the box with no sudo helper).
+    BOOL directOk = NO;
+    io_service_t pwr = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoPower"));
+    if (pwr) {
+        int64_t revision = -1;
+        int64_t currentMode = (int64_t)mode;
+        CFTypeRef stRef = IORegistryEntryCreateCFProperty(pwr, CFSTR("PianoCharge"), kCFAllocatorDefault, 0);
+        if (stRef) {
+            if (CFGetTypeID(stRef) == CFDictionaryGetTypeID()) {
+                cfReadInt64((CFDictionaryRef)stRef, CFSTR("ConfigRevision"), &revision);
+                if (mode > 2u) {
+                    int64_t m = -1;
+                    if (cfReadInt64((CFDictionaryRef)stRef, CFSTR("Mode"), &m) && m >= 0 && m <= 2) {
+                        currentMode = m;
+                    } else {
+                        currentMode = 2;
+                    }
+                }
+            }
+            CFRelease(stRef);
+        }
+        if (revision >= 0) {
+            NSDictionary *props = @{
+                @"ChargeLimitEnabled": @(enabled ? 1 : 0),
+                @"ChargeLimitStop": @(stop),
+                @"ChargeLimitResume": @(resume),
+                @"ChargeMode": @((unsigned)currentMode),
+                @"ChargeTestInhibitSeconds": @(inhibitSec),
+                @"ChargeConfigRevision": @(revision),
+            };
+            kern_return_t kr = IORegistryEntrySetCFProperties(pwr, (__bridge CFDictionaryRef)props);
+            directOk = (kr == KERN_SUCCESS);
+        }
+        IOObjectRelease(pwr);
+    }
+
+    // Optional persistence / fallback via piano-charge-config when installed.
+    static const char *const kChargeHelper = "/usr/local/bin/piano-charge-config";
+    if (access(kChargeHelper, X_OK) != 0) {
+        if (!directOk && errorOut) {
+            *errorOut = @"PianoPower service unavailable or rejected ChargeConfig update";
+        }
+        return directOk;
+    }
+    if (directOk && !save) {
+        return YES;
+    }
+
+    NSMutableArray<NSString *> *args = [NSMutableArray arrayWithObjects:
+        @"-n", @"/usr/local/bin/piano-charge-config", nil];
+    if (save) [args addObject:@"--save"];
+    [args addObject:enabled ? @"1" : @"0"];
+    [args addObject:[NSString stringWithFormat:@"%u", stop]];
+    [args addObject:[NSString stringWithFormat:@"%u", resume]];
+    [args addObject:[NSString stringWithFormat:@"%u", mode]];
+    if (!save && inhibitSec > 0) {
+        [args addObject:[NSString stringWithFormat:@"%u", inhibitSec]];
+    }
+    NSTask *task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/sudo"];
+    task.arguments = args;
+    NSPipe *errPipe = [NSPipe pipe];
+    task.standardError = errPipe;
+    task.standardOutput = [NSPipe pipe];
+    NSError *launchErr = nil;
+    if (![task launchAndReturnError:&launchErr]) {
+        if (!directOk && errorOut) *errorOut = launchErr.localizedDescription ?: @"无法执行 piano-charge-config";
+        return directOk;
+    }
+    [task waitUntilExit];
+    if (task.terminationStatus != 0) {
+        if (directOk) return YES;
+        NSData *errData = [[errPipe fileHandleForReading] readDataToEndOfFile];
+        NSString *errMsg = [[NSString alloc] initWithData:errData encoding:NSUTF8StringEncoding];
+        errMsg = [errMsg stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (errorOut) {
+            *errorOut = errMsg.length > 0
+                ? errMsg
+                : [NSString stringWithFormat:@"piano-charge-config 退出码 %d", task.terminationStatus];
+        }
+        return NO;
+    }
+    return YES;
+}
+
++ (BOOL)writeThermalProfile:(NSString *)profile {
+    if (![profile isEqualToString:@"cool"] &&
+        ![profile isEqualToString:@"balanced"] &&
+        ![profile isEqualToString:@"performance"]) {
+        return NO;
+    }
+    NSString *dir = [kProfilePath stringByDeletingLastPathComponent];
+    if (access(dir.fileSystemRepresentation, W_OK) != 0 &&
+        access(kProfilePath.fileSystemRepresentation, W_OK) != 0) {
+        return NO;
+    }
+    NSString *content = [profile stringByAppendingString:@"\n"];
+    return [content writeToFile:kProfilePath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
 - (void)resolveWifiInterfaceName {
     if (_wifiBsdName[0] != '\0') return;
-    static const char *const kWifiServices[2] = { "PianoWifi", "PianoWifi80211" };
+    static const char *const kWifiServices[2] = { "PianoWifi", "IO80211Interface" };
     for (size_t i = 0; i < 2 && _wifiBsdName[0] == '\0'; ++i) {
         io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(kWifiServices[i]));
         if (!svc) continue;
@@ -225,9 +340,7 @@ static uint32_t clusterSortKey(const PianoClusterInfo *c) {
         uint64_t dSys  = sys - _prevSys;
         uint64_t dIdle = idle - _prevIdle;
         uint64_t dTot  = dUser + dSys + dIdle;
-        if (dTot == 0) {
-            return _lastCpuSample;
-        }
+        if (dTot == 0) return _lastCpuSample;
         out.userPercent   = 100.0 * (double)dUser / (double)dTot;
         out.systemPercent = 100.0 * (double)dSys / (double)dTot;
         out.totalPercent  = 100.0 * (double)(dUser + dSys) / (double)dTot;
@@ -246,7 +359,8 @@ static uint32_t clusterSortKey(const PianoClusterInfo *c) {
     PianoMemSample out = {0};
     out.totalBytes = _totalMemBytes;
     vm_statistics64_data_t vm = {0};
-    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    /* XNU 27.0.1 expects <= 62 integer_t words (SDK macro can be 104); REV1 (38) covers all fields we read. */
+    mach_msg_type_number_t count = (HOST_VM_INFO64_COUNT > 38 ? 38 : HOST_VM_INFO64_COUNT);
     kern_return_t kr = host_statistics64(_host, HOST_VM_INFO64, (host_info64_t)&vm, &count);
     if (kr != KERN_SUCCESS) return out;
 
@@ -261,8 +375,7 @@ static uint32_t clusterSortKey(const PianoClusterInfo *c) {
     out.usedBytes = (appPages + wiredPages + compPages) * (uint64_t)_pageSize;
     out.availableBytes = out.totalBytes > out.usedBytes ? (out.totalBytes - out.usedBytes) : 0;
     if (out.totalBytes > 0) {
-        double pct = 100.0 * (double)out.usedBytes / (double)out.totalBytes;
-        out.usedPercent = piano_clamp_percent(pct);
+        out.usedPercent = piano_clamp_percent(100.0 * (double)out.usedBytes / (double)out.totalBytes);
     }
     out.valid = YES;
     return out;
@@ -286,9 +399,7 @@ static uint32_t clusterSortKey(const PianoClusterInfo *c) {
             return _haveNetSample ? _lastNetSample : out;
         }
         size_t targetCap = needed + (needed >> 2) + 2048;
-        if (attempt > 0 && _netBufCap * 2 > targetCap) {
-            targetCap = _netBufCap * 2;
-        }
+        if (attempt > 0 && _netBufCap * 2 > targetCap) targetCap = _netBufCap * 2;
         if (targetCap > _netBufCap) {
             uint8_t *nb = (uint8_t *)realloc(_netBuf, targetCap);
             if (!nb) return _haveNetSample ? _lastNetSample : out;
@@ -300,21 +411,14 @@ static uint32_t clusterSortKey(const PianoClusterInfo *c) {
             sysctlOk = YES;
             break;
         }
-        if (errno != ENOMEM) {
-            return _haveNetSample ? _lastNetSample : out;
-        }
+        if (errno != ENOMEM) return _haveNetSample ? _lastNetSample : out;
     }
-    if (!sysctlOk) {
-        return _haveNetSample ? _lastNetSample : out;
-    }
+    if (!sysctlOk) return _haveNetSample ? _lastNetSample : out;
 
     PianoIfCounter curIfs[kPianoMaxTrackedIfs];
     unsigned curIfCount = 0;
-    uint64_t tickDeltaRx = 0;
-    uint64_t tickDeltaTx = 0;
-    uint64_t totalRxPkts = 0;
-    uint64_t totalTxPkts = 0;
-    uint64_t totalErrs = 0;
+    uint64_t tickDeltaRx = 0, tickDeltaTx = 0;
+    uint64_t totalRxPkts = 0, totalTxPkts = 0, totalErrs = 0;
 
     int bestRank = 0;
     uint64_t bestTraffic = 0;
@@ -368,7 +472,6 @@ static uint32_t clusterSortKey(const PianoClusterInfo *c) {
                     }
 
                     PianoNetLinkKind kind = [self classifyInterfaceName:ifname];
-                    // Prefer an interface carrying live packets or real received frames over an empty stub en0.
                     int rank = (ifDelta > 0) ? 4 : ((ib > 0) ? (kind == PianoNetLinkWiFi ? 3 : 2) : 1);
                     if (rank > bestRank || (rank == bestRank && ifDelta > bestTraffic)) {
                         bestRank = rank;
@@ -394,9 +497,6 @@ static uint32_t clusterSortKey(const PianoClusterInfo *c) {
     if (_haveNetSample && dtSec <= 15.0) {
         out.rxBytesPerSec = piano_compute_net_rate(prevCumRx, _cumulativeRx, dtSec);
         out.txBytesPerSec = piano_compute_net_rate(prevCumTx, _cumulativeTx, dtSec);
-    } else {
-        out.rxBytesPerSec = 0;
-        out.txBytesPerSec = 0;
     }
     out.sessionRxBytes = _cumulativeRx;
     out.sessionTxBytes = _cumulativeTx;
@@ -405,13 +505,117 @@ static uint32_t clusterSortKey(const PianoClusterInfo *c) {
     out.totalErrors = totalErrs;
 
     _prevIfCount = curIfCount;
-    if (curIfCount > 0) {
-        memcpy(_prevIfs, curIfs, (size_t)curIfCount * sizeof(PianoIfCounter));
-    }
+    if (curIfCount > 0) memcpy(_prevIfs, curIfs, (size_t)curIfCount * sizeof(PianoIfCounter));
     _prevNetNs = nowNs;
     _haveNetSample = YES;
     _lastNetSample = out;
     return out;
+}
+
+- (PianoThermalSample)sampleThermal {
+    PianoThermalSample t;
+    memset(&t, 0, sizeof(t));
+    strlcpy(t.thermalState, "normal", sizeof(t.thermalState));
+    strlcpy(t.activeProfile, "balanced", sizeof(t.activeProfile));
+    t.gpuMaxAvailMhz = 1100;
+
+    if (!_thermal) {
+        _thermal = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoThermal"));
+    }
+    NSDictionary *pt = copyServiceProps(_thermal);
+    if (pt) {
+        t.valid = YES;
+        NSDictionary *temps = pt[@"TemperaturesDeciC"];
+        if ([temps isKindOfClass:[NSDictionary class]]) {
+            t.cpu0C = [temps[@"cpu0"] doubleValue] / 10.0;
+            t.cpu1C = [temps[@"cpu1"] doubleValue] / 10.0;
+            t.gpuC  = [temps[@"gpu"] doubleValue] / 10.0;
+        }
+        NSDictionary *board = pt[@"BoardTemperaturesDeciC"];
+        if ([board isKindOfClass:[NSDictionary class]]) {
+            t.battC = [board[@"batt"] doubleValue] / 10.0;
+            t.xoC   = [board[@"xo"] doubleValue] / 10.0;
+        }
+        NSDictionary *freq = pt[@"CpuFreq"];
+        if ([freq isKindOfClass:[NSDictionary class]]) {
+            t.cpu0Mhz = [freq[@"cluster0-MHz"] intValue];
+            t.cpu1Mhz = [freq[@"cluster1-MHz"] intValue];
+        }
+        NSString *st = pt[@"ThermalState"];
+        if ([st isKindOfClass:[NSString class]] && st.length > 0) {
+            strlcpy(t.thermalState, st.UTF8String, sizeof(t.thermalState));
+        }
+        if (pt[@"piano-thermal-profile"]) {
+            t.profileNum = [pt[@"piano-thermal-profile"] intValue];
+        }
+    }
+
+    char buf[4096];
+    if (readSysctlStr("machdep.piano_cpufreq_state", buf, sizeof(buf))) {
+        t.valid = YES;
+        int skinMc = 0, skinValid = 0;
+        if (parseIntAfter(buf, "skin_mC=", &skinMc)) t.skinC = skinMc / 1000.0;
+        if (parseIntAfter(buf, "skin_valid=", &skinValid)) t.skinValid = (skinValid != 0);
+        const char *c0 = strstr(buf, "| c0 ");
+        if (c0) {
+            parseIntAfter(c0, "now_mhz=", &t.cpu0Mhz);
+            parseIntAfter(c0, "ceil_mhz=", &t.cpu0Ceil);
+            parseIntAfter(c0, "limit_mhz=", &t.cpu0Limit);
+            int hot0 = 0;
+            if (t.cpu0C <= 0.1 && parseIntAfter(c0, "hot_dC=", &hot0)) t.cpu0C = hot0 / 10.0;
+        }
+        const char *c1 = strstr(buf, "| c1 ");
+        if (c1) {
+            parseIntAfter(c1, "now_mhz=", &t.cpu1Mhz);
+            parseIntAfter(c1, "ceil_mhz=", &t.cpu1Ceil);
+            parseIntAfter(c1, "limit_mhz=", &t.cpu1Limit);
+            int hot1 = 0;
+            if (t.cpu1C <= 0.1 && parseIntAfter(c1, "hot_dC=", &hot1)) t.cpu1C = hot1 / 10.0;
+        }
+        const char *su = strstr(buf, "| su ");
+        if (su) {
+            int fc = 0, sch = 0;
+            if (parseIntAfter(su, "fc=", &fc)) t.fastChannelActive = (fc != 0);
+            if (parseIntAfter(su, "schedutil=", &sch)) t.schedutilActive = (sch != 0);
+        }
+    }
+
+    int gpuAvail = 0, gpuUser = 0, gpuIrq = 0, gpuFloor = 0, gpuDeadline = 0;
+    if (readSysctlInt("machdep.piano_gpu_max_available_mhz", &gpuAvail) && gpuAvail > 0) {
+        t.gpuMaxAvailMhz = gpuAvail;
+    }
+    if (readSysctlInt("machdep.piano_gpu_max_mhz", &gpuUser) && gpuUser > 0) {
+        t.gpuCapMhz = gpuUser;
+    } else {
+        t.gpuCapMhz = t.gpuMaxAvailMhz;
+    }
+    if (readSysctlInt("machdep.piano_gpu_irq_active", &gpuIrq)) t.gpuIrqActive = (gpuIrq != 0);
+    if (readSysctlInt("machdep.piano_gpu_input_floor", &gpuFloor)) t.gpuInputFloorMhz = gpuFloor;
+    if (readSysctlInt("machdep.piano_gpu_deadline_boost", &gpuDeadline)) t.gpuDeadlineBoost = (gpuDeadline != 0);
+
+    double peak = t.cpu0C;
+    if (t.cpu1C > peak) peak = t.cpu1C;
+    if (t.gpuC > peak) peak = t.gpuC;
+    t.socPeakC = peak;
+
+    NSString *s = [NSString stringWithContentsOfFile:kProfilePath encoding:NSUTF8StringEncoding error:nil];
+    s = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if ([s isEqualToString:@"cool"] || [s isEqualToString:@"balanced"] || [s isEqualToString:@"performance"]) {
+        strlcpy(t.activeProfile, s.UTF8String, sizeof(t.activeProfile));
+    } else if (t.profileNum == 1) {
+        strlcpy(t.activeProfile, "cool", sizeof(t.activeProfile));
+    } else if (t.profileNum == 3) {
+        strlcpy(t.activeProfile, "performance", sizeof(t.activeProfile));
+    } else {
+        int lpm = 0, hpm = 0;
+        if (readSysctlInt("machdep.piano_policy_lpm", &lpm) && lpm != 0) {
+            strlcpy(t.activeProfile, "cool", sizeof(t.activeProfile));
+        } else if (readSysctlInt("machdep.piano_policy_hpm", &hpm) && hpm != 0) {
+            strlcpy(t.activeProfile, "performance", sizeof(t.activeProfile));
+        }
+    }
+
+    return t;
 }
 
 - (void)sampleIPv4AddressesInto:(PianoMenuDetails *)out primaryInterface:(const char *)primaryIf {
@@ -453,60 +657,48 @@ static uint32_t clusterSortKey(const PianoClusterInfo *c) {
     freeifaddrs(ifap);
 }
 
-- (PianoMenuDetails)sampleMenuDetailsForPrimaryInterface:(const char *)primaryIf {
+- (PianoMenuDetails)sampleMenuDetailsForPrimaryInterface:(const char *)primaryIf
+                                                 thermal:(PianoThermalSample)thermal {
     PianoMenuDetails out = {0};
 
-    if (!_thermal) {
-        _thermal = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoThermal"));
-    }
-    io_service_t thermal = _thermal;
-    if (thermal) {
-        // This tree's PianoThermal publishes TemperaturesDeciC (per-controller hottest
-        // int32 deci-C dict: cpu0/cpu1/gpu/nsp) and no per-cluster kHz keys, so the
-        // cluster rows stay unpopulated and the CPU temperature is the cpu0/cpu1 max.
-        CFTypeRef tRef = IORegistryEntryCreateCFProperty(thermal, CFSTR("TemperaturesDeciC"), kCFAllocatorDefault, 0);
-        if (tRef && CFGetTypeID(tRef) == CFDictionaryGetTypeID()) {
-            int64_t d0 = 0, d1 = 0;
-            BOOL has0 = cfReadInt64((CFDictionaryRef)tRef, CFSTR("cpu0"), &d0);
-            BOOL has1 = cfReadInt64((CFDictionaryRef)tRef, CFSTR("cpu1"), &d1);
-            int64_t deciC = has0 ? d0 : d1;
-            if (has0 && has1 && d1 > deciC) deciC = d1;
-            if ((has0 || has1) && deciC > -200 && deciC < 1500) {
-                out.cpuTempValid = YES;
-                out.cpuTempC = (double)deciC / 10.0;
-            }
+    // Populate Prime (c1, 2P) first, then Perf (c0, 6E) — matches OnePlus Bento ordering!
+    if (thermal.cpu1Mhz > 0 || thermal.cpu1Ceil > 0) {
+        PianoClusterInfo *c = &out.clusters[out.clusterCount++];
+        c->cores = 2;
+        c->currentKhz = (uint32_t)thermal.cpu1Mhz * 1000u;
+        c->maxKhz = 4320000u;
+        c->ceilingKhz = (uint32_t)(thermal.cpu1Ceil > 0 ? thermal.cpu1Ceil : 4320) * 1000u;
+        if (thermal.cpu1C > 0.1) {
+            c->tempValid = YES;
+            c->tempC = thermal.cpu1C;
         }
-        if (tRef) CFRelease(tRef);
+        c->valid = thermal.cpu1Mhz > 0;
+    }
+    if (thermal.cpu0Mhz > 0 || thermal.cpu0Ceil > 0) {
+        PianoClusterInfo *c = &out.clusters[out.clusterCount++];
+        c->cores = 6;
+        c->currentKhz = (uint32_t)thermal.cpu0Mhz * 1000u;
+        c->maxKhz = 3532000u;
+        c->ceilingKhz = (uint32_t)(thermal.cpu0Ceil > 0 ? thermal.cpu0Ceil : 3532) * 1000u;
+        if (thermal.cpu0C > 0.1) {
+            c->tempValid = YES;
+            c->tempC = thermal.cpu0C;
+        }
+        c->valid = thermal.cpu0Mhz > 0;
     }
 
-    // Sort domains descending by maxKhz (fallback currentKhz) so Prime comes first (e.g. 3.51 / 1.56 GHz).
-    if (out.clusterCount > 1) {
-        for (unsigned i = 0; i < out.clusterCount; ++i) {
-            for (unsigned j = i + 1; j < out.clusterCount; ++j) {
-                uint32_t ki = clusterSortKey(&out.clusters[i]);
-                uint32_t kj = clusterSortKey(&out.clusters[j]);
-                if (kj > ki || (kj == ki && out.clusters[j].currentKhz > out.clusters[i].currentKhz)) {
-                    PianoClusterInfo tmp = out.clusters[i];
-                    out.clusters[i] = out.clusters[j];
-                    out.clusters[j] = tmp;
-                }
-            }
-        }
+    if (thermal.socPeakC > 0.1) {
+        out.cpuTempValid = YES;
+        out.cpuTempC = thermal.socPeakC;
     }
-    if (out.clusterCount > 0) {
-        if (_perfLevelCount == out.clusterCount) {
-            for (unsigned p = 0; p < _perfLevelCount; ++p) {
-                out.clusters[p].cores = _perfLevelCores[p];
-            }
-        } else if (out.clusterCount == 1 && _totalPhysicalCores > 0) {
-            out.clusters[0].cores = _totalPhysicalCores;
-        }
-    }
-
-    int mode = 0;
-    if (readSysctlInt("kern.piano_cpu.mode", &mode)) {
-        out.cpuModeValid = YES;
-        out.cpuMode = mode;
+    if (thermal.cpu1Ceil > 0 && thermal.cpu1Limit > 0) {
+        uint32_t pct = (uint32_t)llround(100.0 * (double)thermal.cpu1Limit / (double)thermal.cpu1Ceil);
+        if (pct > 100) pct = 100;
+        out.speedLimitValid = YES;
+        out.cpuSpeedLimitPct = pct;
+    } else {
+        out.speedLimitValid = YES;
+        out.cpuSpeedLimitPct = 100;
     }
 
     double loads[3] = {0};
@@ -533,36 +725,11 @@ static uint32_t clusterSortKey(const PianoClusterInfo *c) {
 
     [self sampleIPv4AddressesInto:&out primaryInterface:primaryIf];
 
-    int gpuAvail = 0, gpuUser = 0, gpuIrq = 0;
-    if (readSysctlInt("machdep.piano_gpu_max_available_mhz", &gpuAvail) && gpuAvail > 0) {
+    if (thermal.gpuMaxAvailMhz > 0) {
         out.gpuValid = YES;
-        out.gpuMaxMhz = (uint32_t)gpuAvail;
-        if (readSysctlInt("machdep.piano_gpu_max_mhz", &gpuUser) && gpuUser > 0) {
-            out.gpuCeilingMhz = (uint32_t)gpuUser;
-        } else {
-            out.gpuCeilingMhz = out.gpuMaxMhz;
-        }
-        if (readSysctlInt("machdep.piano_gpu_irq_active", &gpuIrq)) {
-            out.gpuIrqActive = (gpuIrq != 0);
-        }
-    }
-
-    // V2 status is read-only from machdep.piano_gpu_v2_ws; the ws-off write toggle is
-    // deliberately absent (spec row 2). Bundle presence still gates the V2 badge.
-    int ws = 0;
-    if (readSysctlInt("machdep.piano_gpu_v2_ws", &ws)) {
-        out.metalV2Valid = YES;
-        out.metalV2Enabled = (ws != 0);
-        static BOOL checkedBundle = NO;
-        static BOOL bundlePresent = NO;
-        if (!checkedBundle) {
-            NSFileManager *fm = [NSFileManager defaultManager];
-            bundlePresent =
-                [fm fileExistsAtPath:@"/System/Library/Extensions/NativeAdrenoMetalV2.bundle"] ||
-                [fm fileExistsAtPath:@"/Library/GPUBundles/NativeAdrenoMetalV2.bundle"];
-            checkedBundle = YES;
-        }
-        out.metalV2BundlePresent = bundlePresent;
+        out.gpuMaxMhz = (uint32_t)thermal.gpuMaxAvailMhz;
+        out.gpuCeilingMhz = (uint32_t)(thermal.gpuCapMhz > 0 ? thermal.gpuCapMhz : thermal.gpuMaxAvailMhz);
+        out.gpuIrqActive = thermal.gpuIrqActive;
     }
 
     CGDisplayModeRef dmode = CGDisplayCopyDisplayMode(CGMainDisplayID());
@@ -590,7 +757,7 @@ static uint32_t clusterSortKey(const PianoClusterInfo *c) {
     }
 
     if (!_backlight) {
-        _backlight = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoBacklight"));
+        _backlight = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleARMBacklight"));
     }
     if (_backlight) {
         CFTypeRef dpRef = IORegistryEntryCreateCFProperty(_backlight, CFSTR("IODisplayParameters"),
@@ -599,10 +766,11 @@ static uint32_t clusterSortKey(const PianoClusterInfo *c) {
             CFTypeRef bRef = CFDictionaryGetValue((CFDictionaryRef)dpRef, CFSTR("brightness"));
             if (bRef && CFGetTypeID(bRef) == CFDictionaryGetTypeID()) {
                 CFDictionaryRef bDict = (CFDictionaryRef)bRef;
-                int64_t val = 0, bmax = 0;
+                int64_t val = 0, bmin = 0, bmax = 0;
+                (void)cfReadInt64(bDict, CFSTR("min"), &bmin);
                 if (cfReadInt64(bDict, CFSTR("value"), &val) &&
-                    cfReadInt64(bDict, CFSTR("max"), &bmax) && bmax > 0) {
-                    int pct = (int)llround(100.0 * (double)val / (double)bmax);
+                    cfReadInt64(bDict, CFSTR("max"), &bmax) && bmax > bmin) {
+                    int pct = (int)llround(100.0 * (double)(val - bmin) / (double)(bmax - bmin));
                     if (pct < 0) pct = 0;
                     if (pct > 100) pct = 100;
                     out.backlightValid = YES;
@@ -637,148 +805,99 @@ static uint32_t clusterSortKey(const PianoClusterInfo *c) {
     }
     (void)readSysctlStr("kern.osrelease", out.kernelRelease, sizeof(out.kernelRelease));
 
-    io_service_t usbHost = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoUsbHost"));
-    if (usbHost) {
-        int64_t step = 0;
-        if (regReadInt64(usbHost, CFSTR("piano-usbhost-last-step"), &step) && step > 0 && step < 256) {
-            out.lastResetUsbStep = (uint32_t)step;
-        }
-        IOObjectRelease(usbHost);
-    }
-
     return out;
 }
 
 - (PianoPowerSample)readPowerFull:(BOOL)full {
+    PianoPowerSample out = {0};
+    out.timeToFullMin = 65535;
+    out.timeToEmptyMin = 65535;
+
     if (!_battery) {
         _battery = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
     }
     io_service_t batt = _battery;
-    PianoPowerSample out = {0};
     if (!batt) return out;
 
-    // Power source and charge state: AppleSmartBattery's own keys — the zero-change
-    // surface PianoBattery publishes (no PowerTelemetryData dictionary on this tree).
-    BOOL b = NO;
-    if (regReadBool(batt, CFSTR("AppleRawExternalConnected"), &b)) {
-        out.sourceKnown = YES;
-        out.online = b;
-    }
-    if (regReadBool(batt, CFSTR(kIOPMPSIsChargingKey), &b)) out.charging = b;
-    if (regReadBool(batt, CFSTR("FullyCharged"), &b)) out.fullyCharged = b;
+    BOOL rawExt = NO, ext = NO;
+    BOOL hasRawExt = regReadBool(batt, CFSTR("AppleRawExternalConnected"), &rawExt);
+    BOOL hasExt = regReadBool(batt, CFSTR(kIOPMPSExternalConnectedKey), &ext);
+    out.externalConnected = hasExt ? ext : rawExt;
+    out.online = hasRawExt ? rawExt : ext;
+    (void)regReadBool(batt, CFSTR(kIOPMPSIsChargingKey), &out.charging);
+    (void)regReadBool(batt, CFSTR("FullyCharged"), &out.fullyCharged);
 
-    // Charge-limit status: AppleSmartBattery per-key surface (PianoBattery.cpp:64-69).
-    if (regReadBool(batt, CFSTR("PianoChargeLimitEnabled"), &b)) {
-        out.chargeLimitKnown = YES;
-        out.chargeLimitEnabled = b;
-    }
-    int64_t n = 0;
-    if (regReadInt64(batt, CFSTR("PianoChargeStop"), &n) && n >= 0 && n <= 100) {
-        out.chargeLimitStop = (unsigned)n;
-    }
-    if (regReadInt64(batt, CFSTR("PianoChargeResume"), &n) && n >= 0 && n <= 100) {
-        out.chargeLimitResume = (unsigned)n;
-    }
-
-    // Charger row and live ChargeMeter telemetry from PianoPower (PianoChargerText + PianoCharge).
-    if (!_power) {
-        _power = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoPower"));
-    }
-    if (_power) {
-        out.pianoPowerPresent = YES;
-        CFTypeRef ct = IORegistryEntryCreateCFProperty(_power, CFSTR("PianoChargerText"), kCFAllocatorDefault, 0);
-        if (ct && CFGetTypeID(ct) == CFStringGetTypeID()) {
-            CFStringGetCString((CFStringRef)ct, out.chargerText, sizeof(out.chargerText), kCFStringEncodingUTF8);
-        }
-        if (ct) CFRelease(ct);
-
-        CFTypeRef chgRef = IORegistryEntryCreateCFProperty(_power, CFSTR("PianoCharge"), kCFAllocatorDefault, 0);
-        if (chgRef && CFGetTypeID(chgRef) == CFDictionaryGetTypeID()) {
-            CFDictionaryRef chg = (CFDictionaryRef)chgRef;
-            int64_t val = 0;
-            BOOL hasVbus = cfReadInt64(chg, CFSTR("VBUS"), &val) && val >= 0;
-            if (hasVbus) out.vbusMv = (uint32_t)val;
-            if (cfReadInt64(chg, CFSTR("IBUS"), &val) && val >= 0) out.ibusMa = (uint32_t)val;
-            if (cfReadInt64(chg, CFSTR("InputMW"), &val) && val >= 0 && val < 250000) out.inputMw = (uint32_t)val;
-            if (cfReadInt64(chg, CFSTR("BatteryMW"), &val)) out.batteryMw = (int32_t)signExtend32IfNeeded(val);
-            if (cfReadInt64(chg, CFSTR("ContractMV"), &val) && val >= 0) out.contractMv = (uint32_t)val;
-            if (cfReadInt64(chg, CFSTR("ContractMA"), &val) && val >= 0) out.contractMa = (uint32_t)val;
-            if (cfReadInt64(chg, CFSTR("AppliedICL"), &val) && val >= 0) out.appliedIclMa = (uint32_t)val;
-            if (cfReadInt64(chg, CFSTR("AppliedFCC"), &val) && val >= 0) out.appliedFccMa = (uint32_t)val;
-            if (cfReadInt64(chg, CFSTR("CPPresent"), &val)) out.cpPresent = (val != 0);
-            if (cfReadInt64(chg, CFSTR("CPArmed"), &val)) out.cpArmed = (val != 0);
-            if (cfReadInt64(chg, CFSTR("CPSwitching"), &val)) out.cpSwitching = (val != 0);
-            if (cfReadInt64(chg, CFSTR("CPVbusMV"), &val) && val >= 0) out.cpVbusMv = (uint32_t)val;
-            if (cfReadInt64(chg, CFSTR("CPIbusMA"), &val) && val >= 0) out.cpIbusMa = (uint32_t)val;
-            if (cfReadInt64(chg, CFSTR("CPDieDeciC"), &val) && val > 0 && val < 2000) out.cpDieTempC = (double)val / 10.0;
-            if (cfReadInt64(chg, CFSTR("Mode"), &val) && val >= 0) out.chargeMode = (uint32_t)val;
-            if (cfReadInt64(chg, CFSTR("Protocol"), &val) && val >= 0) out.pdProtocol = (uint32_t)val;
-            if (cfReadInt64(chg, CFSTR("EffectiveType"), &val) && val >= 0) out.effectiveType = (uint32_t)val;
-            if (cfReadInt64(chg, CFSTR("PD"), &val)) out.pdActive = (val != 0);
-            if (cfReadInt64(chg, CFSTR("HVPPS"), &val)) out.hvPps = (val != 0);
-            if (cfReadInt64(chg, CFSTR("HVQC"), &val)) out.hvQc = (val != 0);
-            if (cfReadInt64(chg, CFSTR("HealthHold"), &val)) out.healthHold = (val != 0);
-            if (cfReadInt64(chg, CFSTR("MiPPSKeyReady"), &val)) out.mippsKeyReady = (val != 0);
-            if (cfReadInt64(chg, CFSTR("MiPPSVerified"), &val)) out.mippsVerified = (val != 0);
-            if (cfReadInt64(chg, CFSTR("MiPPSActive"), &val)) out.mippsActive = (val != 0);
-            if (cfReadInt64(chg, CFSTR("Pack0Valid"), &val)) out.pack0Valid = (val != 0);
-            if (cfReadInt64(chg, CFSTR("Pack1Valid"), &val)) out.pack1Valid = (val != 0);
-            if (cfReadInt64(chg, CFSTR("Pack0SOC"), &val)) out.pack0Soc = (int)val;
-            if (cfReadInt64(chg, CFSTR("Pack1SOC"), &val)) out.pack1Soc = (int)val;
-            if (cfReadInt64(chg, CFSTR("Pack0MV"), &val)) out.pack0Mv = (int)val;
-            if (cfReadInt64(chg, CFSTR("Pack1MV"), &val)) out.pack1Mv = (int)val;
-            if (cfReadInt64(chg, CFSTR("Pack0MA"), &val)) out.pack0Ma = (int)signExtend32IfNeeded(val);
-            if (cfReadInt64(chg, CFSTR("Pack1MA"), &val)) out.pack1Ma = (int)signExtend32IfNeeded(val);
-            if (cfReadInt64(chg, CFSTR("Pack0TempDC"), &val)) out.pack0TempC = (double)signExtend32IfNeeded(val) / 10.0;
-            if (cfReadInt64(chg, CFSTR("Pack1TempDC"), &val)) out.pack1TempC = (double)signExtend32IfNeeded(val) / 10.0;
-            CFTypeRef pathRef = CFDictionaryGetValue(chg, CFSTR("ChargePathName"));
-            if (pathRef && CFGetTypeID(pathRef) == CFStringGetTypeID()) {
-                CFStringGetCString((CFStringRef)pathRef, out.chargePathName,
-                                   sizeof(out.chargePathName), kCFStringEncodingUTF8);
-            }
-            if (hasVbus && out.vbusMv >= 4000) {
-                out.sourceKnown = YES;
-                out.online = YES;
-                if (out.inputMw == 0 && out.ibusMa > 0) {
-                    out.inputMw = (uint32_t)((uint64_t)out.vbusMv * out.ibusMa / 1000ULL);
-                }
-            } else if (hasVbus) {
-                // Never show stale MiPPS / PPS / PD protocol badges after unplugging the charger.
-                out.mippsVerified = NO;
-                out.mippsActive = NO;
-                out.pdProtocol = 0;
-                out.effectiveType = 0;
-                out.pdActive = NO;
-                out.hvPps = NO;
-                out.hvQc = NO;
-                out.cpSwitching = NO;
-                out.chargePathName[0] = '\0';
-                out.inputMw = 0;
-                out.healthHold = NO;
-                out.online = NO;
-                out.charging = NO;
-            }
-        }
-        if (chgRef) CFRelease(chgRef);
-    }
-
-    int64_t curCap = 0, maxCap = 100, volt = 0, amp = 0;
-    if (regReadInt64(batt, CFSTR(kIOPMPSCurrentCapacityKey), &curCap)) {
-        if (regReadInt64(batt, CFSTR(kIOPMPSMaxCapacityKey), &maxCap) && maxCap > 0 && maxCap != 100) {
-            out.percent = (int)((curCap * 100 + maxCap / 2) / maxCap);
-        } else {
-            out.percent = (int)curCap;
-        }
-        if (out.percent < 0) out.percent = 0;
-        if (out.percent > 100) out.percent = 100;
-        out.valid = YES;
-    }
+    int64_t volt = 0, amp = 0;
     if (regReadInt64(batt, CFSTR(kIOPMPSVoltageKey), &volt) && volt > 0) {
         out.voltageMv = (int)volt;
     }
     if (regReadInt64(batt, CFSTR("InstantAmperage"), &amp) ||
         regReadInt64(batt, CFSTR(kIOPMPSAmperageKey), &amp)) {
         out.amperageMa = (int)signExtend32IfNeeded(amp);
+    }
+
+    CFTypeRef telRef = IORegistryEntryCreateCFProperty(batt, CFSTR("PowerTelemetryData"), kCFAllocatorDefault, 0);
+    if (telRef && CFGetTypeID(telRef) == CFDictionaryGetTypeID()) {
+        CFDictionaryRef tel = (CFDictionaryRef)telRef;
+        int64_t vin = 0, iin = 0, pin = 0, pbatt = 0, load = 0;
+        BOOL hasPin = cfReadInt64(tel, CFSTR("SystemPowerIn"), &pin);
+        BOOL hasBatt = cfReadInt64(tel, CFSTR("BatteryPower"), &pbatt);
+        BOOL hasLoad = cfReadInt64(tel, CFSTR("SystemLoad"), &load);
+        if (cfReadInt64(tel, CFSTR("SystemVoltageIn"), &vin) && vin > 0) out.systemVoltageInMv = (uint32_t)vin;
+        if (cfReadInt64(tel, CFSTR("SystemCurrentIn"), &iin) && iin > 0) out.systemCurrentInMa = (uint32_t)iin;
+        if (hasPin && pin > 0) out.systemPowerInMw = (uint64_t)pin;
+        if (hasBatt) out.batteryPowerMw = pbatt;
+        if (hasLoad && load > 0) out.systemLoadMw = (uint64_t)load;
+        out.telemetryValid = hasPin || hasBatt || hasLoad;
+    }
+    if (telRef) CFRelease(telRef);
+
+    // Fallback telemetry from Voltage * InstantAmperage + AdapterDetails for Xiaomi Pad 8 Pro
+    if (!out.telemetryValid && out.voltageMv > 0) {
+        out.batteryPowerMw = ((int64_t)out.voltageMv * (int64_t)out.amperageMa) / 1000LL;
+        if (out.batteryPowerMw < 0) {
+            out.systemLoadMw = (uint64_t)(-out.batteryPowerMw);
+        } else if (out.online) {
+            out.systemPowerInMw = (uint64_t)out.batteryPowerMw;
+        }
+    }
+
+    CFTypeRef adRef = IORegistryEntryCreateCFProperty(batt, CFSTR(kIOPMPSAdapterDetailsKey), kCFAllocatorDefault, 0);
+    if (adRef && CFGetTypeID(adRef) == CFDictionaryGetTypeID()) {
+        CFDictionaryRef ad = (CFDictionaryRef)adRef;
+        int64_t watts = 0, av = 0, ac = 0;
+        if (cfReadInt64(ad, CFSTR(kIOPMPSAdapterDetailsWattsKey), &watts) && watts > 0) {
+            out.adapterWatts = (uint32_t)watts;
+        }
+        if (out.systemVoltageInMv == 0 && cfReadInt64(ad, CFSTR("AdapterVoltage"), &av) && av > 0) {
+            out.systemVoltageInMv = (uint32_t)av;
+        }
+        if (out.systemCurrentInMa == 0 && cfReadInt64(ad, CFSTR("Current"), &ac) && ac > 0) {
+            out.systemCurrentInMa = (uint32_t)ac;
+        }
+        CFTypeRef descRef = CFDictionaryGetValue(ad, CFSTR(kIOPMPSAdapterDetailsDescriptionKey));
+        if (descRef && CFGetTypeID(descRef) == CFStringGetTypeID()) {
+            CFStringGetCString((CFStringRef)descRef, out.adapterDescription,
+                               sizeof(out.adapterDescription), kCFStringEncodingUTF8);
+        }
+    }
+    if (adRef) CFRelease(adRef);
+
+    out.valid = hasRawExt || hasExt || out.telemetryValid || out.voltageMv > 0;
+
+    // Always read battery percentage so the menu-bar capsule pill stays accurate while idle.
+    {
+        int64_t curCap = 0, maxCap = 100;
+        if (regReadInt64(batt, CFSTR(kIOPMPSCurrentCapacityKey), &curCap)) {
+            if (regReadInt64(batt, CFSTR(kIOPMPSMaxCapacityKey), &maxCap) && maxCap > 0 && maxCap != 100) {
+                out.percent = (int)((curCap * 100 + maxCap / 2) / maxCap);
+            } else {
+                out.percent = (int)curCap;
+            }
+            if (out.percent < 0) out.percent = 0;
+            if (out.percent > 100) out.percent = 100;
+            out.valid = YES;
+        }
     }
 
     if (full) {
@@ -795,56 +914,182 @@ static uint32_t clusterSortKey(const PianoClusterInfo *c) {
         if (regReadInt64(batt, CFSTR("AvgTimeToEmpty"), &tte) && tte > 0 && tte < 65535) {
             out.timeToEmptyMin = (unsigned)tte;
         }
-        CFTypeRef adRef = IORegistryEntryCreateCFProperty(batt, CFSTR(kIOPMPSAdapterDetailsKey), kCFAllocatorDefault, 0);
-        if (adRef && CFGetTypeID(adRef) == CFDictionaryGetTypeID()) {
-            CFDictionaryRef ad = (CFDictionaryRef)adRef;
-            CFTypeRef descRef = CFDictionaryGetValue(ad, CFSTR(kIOPMPSAdapterDetailsDescriptionKey));
-            if (descRef && CFGetTypeID(descRef) == CFStringGetTypeID()) {
-                CFStringGetCString((CFStringRef)descRef, out.adapterDescription,
-                                   sizeof(out.adapterDescription), kCFStringEncodingUTF8);
+    }
+
+    // Read PianoPower (ChargeMeter / MiPPS / SC8541 / Health / Dual-pack)
+    if (!_pianoPower) {
+        _pianoPower = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoPower"));
+    }
+    if (_pianoPower) {
+        out.pianoPowerPresent = YES;
+        CFTypeRef mippsRef = IORegistryEntryCreateCFProperty(_pianoPower, CFSTR("PianoMipps"), kCFAllocatorDefault, 0);
+        if (mippsRef && CFGetTypeID(mippsRef) == CFStringGetTypeID()) {
+            CFStringGetCString((CFStringRef)mippsRef, out.mippsText, sizeof(out.mippsText), kCFStringEncodingUTF8);
+            if (strstr(out.mippsText, "MiPPS ready") != NULL) out.mippsKeyReady = YES;
+        }
+        if (mippsRef) CFRelease(mippsRef);
+
+        CFTypeRef pdoRef = IORegistryEntryCreateCFProperty(_pianoPower, CFSTR("McaScanPdos"), kCFAllocatorDefault, 0);
+        if (pdoRef && CFGetTypeID(pdoRef) == CFStringGetTypeID()) {
+            CFStringGetCString((CFStringRef)pdoRef, out.pdosText, sizeof(out.pdosText), kCFStringEncodingUTF8);
+        }
+        if (pdoRef) CFRelease(pdoRef);
+
+        CFTypeRef chgRef = IORegistryEntryCreateCFProperty(_pianoPower, CFSTR("PianoCharge"), kCFAllocatorDefault, 0);
+        if (chgRef && CFGetTypeID(chgRef) == CFDictionaryGetTypeID()) {
+            CFDictionaryRef chg = (CFDictionaryRef)chgRef;
+            int64_t val = 0;
+            if (cfReadInt64(chg, CFSTR("VBUS"), &val) && val >= 0) out.vbusMv = (uint32_t)val;
+            if (cfReadInt64(chg, CFSTR("IBUS"), &val) && val >= 0) out.ibusMa = (uint32_t)val;
+            if (cfReadInt64(chg, CFSTR("InputMW"), &val) && val >= 0 && val < 250000) out.inputMw = (uint32_t)val;
+            if (cfReadInt64(chg, CFSTR("BatteryMW"), &val)) out.batteryMw = (int32_t)signExtend32IfNeeded(val);
+            if (cfReadInt64(chg, CFSTR("ContractMV"), &val) && val >= 0) out.contractMv = (uint32_t)val;
+            if (cfReadInt64(chg, CFSTR("ContractMA"), &val) && val >= 0) out.contractMa = (uint32_t)val;
+            if (cfReadInt64(chg, CFSTR("AppliedICL"), &val) && val >= 0) out.appliedIclMa = (uint32_t)val;
+            if (cfReadInt64(chg, CFSTR("AICL"), &val) && val >= 0) out.aiclMa = (uint32_t)val;
+            if (cfReadInt64(chg, CFSTR("AppliedFCC"), &val) && val >= 0) out.appliedFccMa = (uint32_t)val;
+            if (cfReadInt64(chg, CFSTR("FV"), &val) && val >= 0) out.floatVoltageMv = (uint32_t)val;
+            if (cfReadInt64(chg, CFSTR("CPPresent"), &val)) out.cpPresent = (val != 0);
+            if (cfReadInt64(chg, CFSTR("CPArmed"), &val)) out.cpArmed = (val != 0);
+            if (cfReadInt64(chg, CFSTR("CPSwitching"), &val)) out.cpSwitching = (val != 0);
+            if (cfReadInt64(chg, CFSTR("CPFaults"), &val) && val >= 0) out.cpFaults = (uint32_t)val;
+            if (cfReadInt64(chg, CFSTR("CPVbusMV"), &val) && val >= 0) out.cpVbusMv = (uint32_t)val;
+            if (cfReadInt64(chg, CFSTR("CPIbusMA"), &val) && val >= 0) out.cpIbusMa = (uint32_t)val;
+            if (cfReadInt64(chg, CFSTR("CPDieDeciC"), &val) && val > 0 && val < 2000) out.cpDieTempC = (double)val / 10.0;
+            if (cfReadInt64(chg, CFSTR("Mode"), &val) && val >= 0) out.chargeMode = (uint32_t)val;
+            if (cfReadInt64(chg, CFSTR("Protocol"), &val) && val >= 0) out.pdProtocol = (uint32_t)val;
+            if (cfReadInt64(chg, CFSTR("EffectiveType"), &val) && val >= 0) out.effectiveType = (uint32_t)val;
+            if (cfReadInt64(chg, CFSTR("PD"), &val)) out.pdActive = (val != 0);
+            if (cfReadInt64(chg, CFSTR("HVPPS"), &val)) out.hvPps = (val != 0);
+            if (cfReadInt64(chg, CFSTR("HVQC"), &val)) out.hvQc = (val != 0);
+
+            // Live post-MiPPS PDO list from PianoCharge (overrides stale pre-MiPPS boot McaScanPdos)
+            int64_t pdoCnt = 0;
+            if (cfReadInt64(chg, CFSTR("McaPDOCount"), &pdoCnt) && pdoCnt > 0) {
+                char livePdo[256] = "";
+                size_t pos = 0;
+                int limit = (int)(pdoCnt > 7 ? 7 : pdoCnt);
+                for (int pi = 0; pi < limit; ++pi) {
+                    NSString *kPdo = [NSString stringWithFormat:@"McaPDO%d", pi + 1];
+                    NSString *kRaw = [NSString stringWithFormat:@"McaPDORawMA%d", pi + 1];
+                    int64_t packed = 0, rawMa = 0;
+                    if (!cfReadInt64(chg, (__bridge CFStringRef)kPdo, &packed) || packed <= 0) continue;
+                    uint64_t u = (uint64_t)packed;
+                    uint32_t minMv = (uint32_t)((u >> 32) & 0xffffu);
+                    uint32_t maxMv = (uint32_t)((u >> 16) & 0xffffu);
+                    uint32_t ma = (uint32_t)(u & 0xffffu);
+                    if (cfReadInt64(chg, (__bridge CFStringRef)kRaw, &rawMa) && rawMa > (int64_t)ma) ma = (uint32_t)rawMa;
+                    if (minMv == 0 || maxMv == 0 || ma == 0) continue;
+                    int n = 0;
+                    if (minMv == maxMv) {
+                        n = snprintf(livePdo + pos, sizeof(livePdo) - pos, "%s%uV@%.1fA",
+                                     pos ? " · " : "", maxMv / 1000u, (double)ma / 1000.0);
+                    } else {
+                        n = snprintf(livePdo + pos, sizeof(livePdo) - pos, "%s%u-%uV@%.1fA",
+                                     pos ? " · " : "", minMv / 1000u, maxMv / 1000u, (double)ma / 1000.0);
+                    }
+                    if (n > 0 && pos + (size_t)n < sizeof(livePdo)) pos += (size_t)n;
+                }
+                if (pos > 0) {
+                    snprintf(out.pdosText, sizeof(out.pdosText), "%s", livePdo);
+                }
+            }
+            if (cfReadInt64(chg, CFSTR("HealthEnabled"), &val)) out.healthEnabled = (val != 0);
+            if (cfReadInt64(chg, CFSTR("HealthHold"), &val)) out.healthHold = (val != 0);
+            if (cfReadInt64(chg, CFSTR("HealthStop"), &val) && val >= 0) out.healthStopPct = (uint32_t)val;
+            if (cfReadInt64(chg, CFSTR("HealthResume"), &val) && val >= 0) out.healthResumePct = (uint32_t)val;
+            if (cfReadInt64(chg, CFSTR("HealthInhibitSeconds"), &val) && val >= 0) out.healthInhibitSec = (uint32_t)val;
+            BOOL chargerAttached = (out.vbusMv >= 4000);
+            if (!chargerAttached && cfReadInt64(chg, CFSTR("Connected"), &val) && val != 0 && out.vbusMv >= 3500) {
+                chargerAttached = YES;
+            }
+            int64_t mippsAttachSeq = 0, mippsTriedSeq = 0;
+            BOOL hasMippsSeq = cfReadInt64(chg, CFSTR("MiPPSAttachSeq"), &mippsAttachSeq) &&
+                               cfReadInt64(chg, CFSTR("MiPPSTriedSeq"), &mippsTriedSeq);
+            BOOL mippsCurrentAttach = chargerAttached &&
+                (!hasMippsSeq || (mippsAttachSeq > 0 && mippsAttachSeq == mippsTriedSeq));
+            if (cfReadInt64(chg, CFSTR("MiPPSVerified"), &val)) out.mippsVerified = mippsCurrentAttach && (val != 0);
+            if (cfReadInt64(chg, CFSTR("MiPPSActive"), &val)) out.mippsActive = chargerAttached && (val != 0);
+            if (!chargerAttached) {
+                out.pdosText[0] = '\0';
+                out.pdProtocol = 0;
+                out.effectiveType = 0;
+                out.pdActive = NO;
+                out.hvPps = NO;
+                out.hvQc = NO;
+            }
+            if (cfReadInt64(chg, CFSTR("MiPPSRuns"), &val) && val >= 0) out.mippsRuns = (uint32_t)val;
+            if (mippsCurrentAttach) {
+                if (cfReadInt64(chg, CFSTR("MiPPSLastCmd"), &val) && val >= 0) out.mippsLastCmd = (uint32_t)val;
+                if (cfReadInt64(chg, CFSTR("MiPPSResultAdapter"), &val) && val >= 0) out.mippsAdapterId = (uint32_t)val;
+                if (cfReadInt64(chg, CFSTR("MiPPSError"), &val)) out.mippsError = (int32_t)signExtend32IfNeeded(val);
+            } else {
+                out.mippsLastCmd = 0;
+                out.mippsAdapterId = 0;
+                out.mippsError = 0;
+            }
+            if (cfReadInt64(chg, CFSTR("Pack0Valid"), &val)) out.pack0Valid = (val != 0);
+            if (cfReadInt64(chg, CFSTR("Pack1Valid"), &val)) out.pack1Valid = (val != 0);
+            if (cfReadInt64(chg, CFSTR("Pack0SOC"), &val)) out.pack0Soc = (int)val;
+            if (cfReadInt64(chg, CFSTR("Pack1SOC"), &val)) out.pack1Soc = (int)val;
+            if (cfReadInt64(chg, CFSTR("Pack0MV"), &val)) out.pack0Mv = (int)val;
+            if (cfReadInt64(chg, CFSTR("Pack1MV"), &val)) out.pack1Mv = (int)val;
+            if (cfReadInt64(chg, CFSTR("Pack0MA"), &val)) out.pack0Ma = (int)signExtend32IfNeeded(val);
+            if (cfReadInt64(chg, CFSTR("Pack1MA"), &val)) out.pack1Ma = (int)signExtend32IfNeeded(val);
+            if (cfReadInt64(chg, CFSTR("Pack0TempDC"), &val)) out.pack0TempC = (double)signExtend32IfNeeded(val) / 10.0;
+            if (cfReadInt64(chg, CFSTR("Pack1TempDC"), &val)) out.pack1TempC = (double)signExtend32IfNeeded(val) / 10.0;
+
+            CFTypeRef pathRef = CFDictionaryGetValue(chg, CFSTR("ChargePathName"));
+            if (pathRef && CFGetTypeID(pathRef) == CFStringGetTypeID()) {
+                CFStringGetCString((CFStringRef)pathRef, out.chargePathName,
+                                   sizeof(out.chargePathName), kCFStringEncodingUTF8);
+            }
+
+            // Use real PianoPower telemetry over the generic fallback!
+            if (out.vbusMv >= 4000) {
+                out.online = YES;
+                out.systemVoltageInMv = out.vbusMv;
+                out.systemCurrentInMa = out.ibusMa;
+                out.systemPowerInMw = out.inputMw > 0 ? out.inputMw : (uint64_t)((uint64_t)out.vbusMv * out.ibusMa / 1000ULL);
+                out.batteryPowerMw = out.batteryMw;
+                double loadEst = (double)out.systemPowerInMw * 0.90 - (double)out.batteryMw;
+                out.systemLoadMw = loadEst > 0 ? (uint64_t)loadEst : 0;
+                out.telemetryValid = YES;
+                out.valid = YES;
+            } else {
+                out.batteryPowerMw = out.batteryMw;
+                out.systemLoadMw = out.batteryMw < 0 ? (uint64_t)(-out.batteryMw) : 0;
+            }
+
+            // Honest charger profile / fingerprint label
+            double maxPdoW = (double)out.contractMv * (double)out.contractMa / 1000000.0;
+            if (out.adapterWatts > maxPdoW) maxPdoW = (double)out.adapterWatts;
+            if (!chargerAttached) {
+                snprintf(out.adapterModelHint, sizeof(out.adapterModelHint), "未连接充电器");
+            } else if (strstr(out.pdosText, "11000@6") || strstr(out.pdosText, "11000@5") || out.mippsVerified) {
+                snprintf(out.adapterModelHint, sizeof(out.adapterModelHint), "%s",
+                         out.mippsVerified ? "小米 MiPPS 67W+ 快充头" : "PPS 11V 高功率快充头");
+            } else if (strstr(out.pdosText, "20000@5")) {
+                snprintf(out.adapterModelHint, sizeof(out.adapterModelHint), "USB PD 100W 级充电器");
+            } else if (strstr(out.pdosText, "20000@3")) {
+                snprintf(out.adapterModelHint, sizeof(out.adapterModelHint), "USB PD 65W 级充电器");
+            } else if (out.chargePathName[0] && strcmp(out.chargePathName, "none") != 0) {
+                if (maxPdoW >= 1.0) {
+                    snprintf(out.adapterModelHint, sizeof(out.adapterModelHint), "%s (≤%.0fW 推测)", out.chargePathName, maxPdoW);
+                } else {
+                    snprintf(out.adapterModelHint, sizeof(out.adapterModelHint), "%s", out.chargePathName);
+                }
+            } else {
+                snprintf(out.adapterModelHint, sizeof(out.adapterModelHint), "未连接充电器");
+            }
+            if (out.adapterDescription[0] == '\0' && out.chargePathName[0] && strcmp(out.chargePathName, "none") != 0) {
+                snprintf(out.adapterDescription, sizeof(out.adapterDescription), "%s", out.chargePathName);
             }
         }
-        if (adRef) CFRelease(adRef);
+        if (chgRef) CFRelease(chgRef);
     }
 
     return out;
-}
-
-- (BOOL)applyChargeLimit:(unsigned)limitPct {
-    if (!_power) {
-        _power = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoPower"));
-    }
-    if (!_power) return NO;
-    // Mirrors piano-charge-config.c: the same six keys, the same ranges, and the
-    // ConfigRevision handshake the service requires. The write is atomic; the next
-    // popover refresh reads the applied state back from AppleSmartBattery.
-    BOOL enabled = (limitPct >= 50 && limitPct < 100);
-    unsigned stop = enabled ? limitPct : 80;
-    unsigned resume = stop >= 45 ? stop - 5 : 40;
-    int64_t revision = -1;
-    int64_t currentMode = 2; // Preserve active mode (default PPS-preferred when supported).
-    CFTypeRef stRef = IORegistryEntryCreateCFProperty(_power, CFSTR("PianoCharge"), kCFAllocatorDefault, 0);
-    if (stRef) {
-        if (CFGetTypeID(stRef) == CFDictionaryGetTypeID()) {
-            cfReadInt64((CFDictionaryRef)stRef, CFSTR("ConfigRevision"), &revision);
-            int64_t m = -1;
-            if (cfReadInt64((CFDictionaryRef)stRef, CFSTR("Mode"), &m) && m >= 0 && m <= 2) {
-                currentMode = m;
-            }
-        }
-        CFRelease(stRef);
-    }
-    if (revision < 0) return NO;
-    NSDictionary *props = @{
-        @"ChargeLimitEnabled": @(enabled ? 1 : 0),
-        @"ChargeLimitStop": @(stop),
-        @"ChargeLimitResume": @(resume),
-        @"ChargeMode": @((unsigned)currentMode),
-        @"ChargeTestInhibitSeconds": @(0),
-        @"ChargeConfigRevision": @(revision),
-    };
-    kern_return_t kr = IORegistryEntrySetCFProperties(_power, (__bridge CFDictionaryRef)props);
-    return kr == KERN_SUCCESS;
 }
 
 @end

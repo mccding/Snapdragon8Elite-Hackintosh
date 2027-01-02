@@ -1,8 +1,10 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-"header.expand.tip" = "展开 / 收起全部硬件与系统参数";
+"header.expand.tip" = "展开 / 收起全部硬件与温控参数";
 "header.customize.tip" = "自定义菜单栏与详情面板";
 "header.more.tip" = "更多选项";
 "panel.empty.hint" = "已隐藏全部模块，点击右上角滑块开启";
+"panel.expand.more" = "展开全部参数";
+"panel.expand.less" = "收起详细参数";
 
 "panel.cpu.title" = "处理器";
 "panel.cpu.userSys" = "用户 %d%% · 系统 %d%%";
@@ -20,6 +22,20 @@
 "mem.pressure.warn" = "警告";
 "mem.pressure.critical" = "严重";
 
+"panel.thermal.title" = "温控与性能档位";
+"panel.thermal.cool" = "冰凉省电";
+"panel.thermal.balanced" = "甜点均衡";
+"panel.thermal.performance" = "满血性能";
+"panel.thermal.statusNormal" = "正常 · 壳 %.1f°C";
+"panel.thermal.statusWarm" = "偏热 · 壳 %.1f°C";
+"panel.thermal.statusHot" = "限频 · %s";
+"panel.thermal.kv.gpu" = "GPU 温控";
+"panel.thermal.kv.board" = "壳温 / 板温";
+"panel.thermal.kv.gov" = "调频引擎";
+"panel.thermal.alignOn" = "偶数窗高对齐 · 已消除 %lu 次拷贝";
+"panel.thermal.alignNeedAx" = "偶数窗高对齐 · 点此授权辅助功能";
+"panel.thermal.alignOff" = "偶数窗高对齐 · 已关闭";
+
 "panel.net.title" = "实时网速";
 "panel.net.wifi" = "Wi-Fi";
 "panel.net.usb" = "USB";
@@ -35,32 +51,31 @@
 "panel.power.external" = "外部供电 · %d%%";
 "panel.power.battery" = "电池供电 · %d%%";
 "panel.power.unavailable" = "电源不可用";
-"panel.power.mode.100" = "100%";
-"panel.power.mode.80" = "80%";
-"panel.power.mode.85" = "85%";
-"panel.power.unknown" = "供电状态待确认";
+"panel.power.fastTag" = "快充";
+"panel.power.usbTag" = "USB";
+"panel.power.drawBadge" = "功耗 %@";
 "panel.power.externalSub" = "外部电源供电";
 "panel.power.chargingSub" = "正在充电";
 "panel.power.batterySub" = "电池放电中";
-"panel.power.sub.onlineLoad" = "整机功耗 %.1f W · 电芯 %@%.1f W";
-"panel.power.sub.bypassLoad" = "旁路 %u%% · 整机功耗 %.1f W";
-"panel.power.sub.batteryLoad" = "整机功耗 %.1f W";
+"panel.power.kv.input" = "外部输入";
 "panel.power.kv.cell" = "电芯采样";
-"panel.power.kv.charger" = "充电器";
-"panel.power.kv.chargeLimit" = "充电限制";
-"panel.power.val.chargeLimitOn" = "%u%% · 恢复 %u%%";
-"panel.power.val.chargeLimitOff" = "关闭";
+"panel.power.kv.battSys" = "电芯 / 整机";
 "panel.power.kv.thermal" = "温控调频";
-"panel.power.val.therm" = "CPU %.0f°C · 限幅 %u%% · %@";
+"panel.power.val.battSys" = "电芯 %@%.1f W · 整机 %.1f W";
+"panel.power.val.therm" = "SoC %.0f°C · 限幅 %u%% · %@";
 
 "panel.hw.title" = "硬件与系统";
 "panel.hw.kv.gfx" = "图形显示";
 "panel.hw.kv.ufs" = "屏幕 / 存储";
 "panel.hw.kv.sys" = "运行时长";
 "panel.hw.uptimeFmt" = "已运行 %@ · XNU %@";
-"panel.expand.more" = "展开全部详情";
-"panel.expand.less" = "收起详情";
 
+"power.timeToFullMin" = "约 %u 分钟充满";
+"power.timeToFullHr" = "约 %u 小时 %u 分钟充满";
+"power.timeToFullHrExact" = "约 %u 小时充满";
+"power.timeToEmptyMin" = "约 %u 分钟剩余";
+"power.timeToEmptyHr" = "约 %u 小时 %u 分钟剩余";
+"power.timeToEmptyHrExact" = "约 %u 小时剩余";
 
 "panel.thermal.withTemp" = "温控%@ · 电池 %.0f°C";
 "panel.thermal.only" = "温控%@";
@@ -69,22 +84,41 @@
 "thermal.serious" = "严重";
 "thermal.critical" = "过热";
 
+"panel.switch.pending" = "下次启动：%@";
+"panel.switch.cancel" = "取消";
+"panel.switch.windows" = "重启到 Windows";
+"panel.switch.android" = "重启到 Android";
 
+"switch.target.windows" = "Windows 11";
+"switch.target.android" = "Android";
+"switch.target.macos" = "macOS";
+"switch.confirmTitle" = "要重启到 %@ 吗？";
+"switch.confirmBody" = "系统将通过 OpenArmBoot 一次性热切换并立即重启。";
+"switch.confirmButton" = "立即重启";
+"switch.cancelButton" = "取消";
+"switch.errorTitle" = "无法切换系统";
 
 "cust.bar.section" = "菜单栏显示";
 "cust.bar.cpu" = "CPU 占用";
 "cust.bar.memory" = "内存占用";
+"cust.bar.temp" = "实时温度";
+"cust.bar.tempStyle" = "温度显示";
+"cust.bar.tempSoc" = "SoC 峰值";
+"cust.bar.tempSkin" = "机身壳温";
+"cust.bar.tempBoth" = "双显";
 "cust.bar.network" = "实时网速";
-"cust.bar.power" = "电池电量";
-"cust.bar.powerBattery" = "电池时显示电量";
+"cust.bar.power" = "充电功率";
+"cust.bar.powerBattery" = "电池时显示功耗";
 "cust.bar.netStyle" = "网速样式";
 "cust.bar.netSingle" = "单行图标";
 "cust.bar.netDual" = "上下行双排";
 
 "cust.panel.section" = "详情面板模块";
 "cust.panel.compute" = "CPU 与内存";
+"cust.panel.thermal" = "温控与档位";
 "cust.panel.network" = "实时网速";
-"cust.panel.power" = "电源与温控";
+"cust.panel.power" = "电源与电池";
+"cust.panel.switch" = "多系统切换";
 "cust.panel.expandDefault" = "默认展开全部参数";
 
 "cust.refresh.section" = "刷新间隔";
@@ -96,15 +130,31 @@
 "cust.done" = "完成";
 
 "admin.customize" = "自定义显示…";
-"admin.lockRotation" = "锁定屏幕方向";
+"admin.autoAlign" = "自动对齐偶数窗高（消除 GPU 阴影拷贝）";
+"admin.autoAlignCount" = "自动对齐偶数窗高（已消除 %lu 次拷贝）";
+"admin.autoAlignNeedAx" = "自动对齐偶数窗高（点此授权辅助功能）";
+"about.menu" = "关于 PianoStatus";
+"app.quit" = "退出 PianoStatus";
 
+/* Upstream update checker, about & rotation keys */
+"panel.power.mode.100" = "100%";
+"panel.power.mode.80" = "80%";
+"panel.power.mode.85" = "85%";
+"panel.power.unknown" = "供电状态待确认";
+"panel.power.sub.onlineLoad" = "整机功耗 %.1f W · 电芯 %@%.1f W";
+"panel.power.sub.bypassLoad" = "旁路 %u%% · 整机功耗 %.1f W";
+"panel.power.sub.batteryLoad" = "整机功耗 %.1f W";
+"panel.power.kv.charger" = "充电器";
+"panel.power.kv.chargeLimit" = "充电限制";
+"panel.power.val.chargeLimitOn" = "%u%% · 恢复 %u%%";
+"panel.power.val.chargeLimitOff" = "关闭";
+"admin.lockRotation" = "锁定屏幕方向";
 "update.check" = "检查更新";
 "update.checking" = "正在检查更新…";
 "update.upToDate" = "已是最新";
 "update.available" = "有新版本 %@…";
 "update.failed" = "检查更新失败 — 重试";
 "update.changelog" = "更新日志…";
-
 "changelog.title" = "更新日志";
 "changelog.loading" = "正在加载更新日志…";
 "changelog.emptyBody" = "该版本未提供更新说明。";
@@ -113,11 +163,7 @@
 "changelog.upgradeHint" = "升级方式：在电脑上运行 tools/install update";
 "changelog.upgradeGuide" = "升级说明…";
 "changelog.releasesPage" = "发布页…";
-
-"about.menu" = "关于 Snapdragon8Elite-Hackintosh";
 "about.author" = "Snapdragon8Elite-Hackintosh 开源社区\n感谢上游作者 yzddmr6";
 "about.license" = "许可：BSD-2-Clause-Patent";
 "about.project" = "项目：";
 "about.notices" = "第三方声明：";
-
-"app.quit" = "退出";

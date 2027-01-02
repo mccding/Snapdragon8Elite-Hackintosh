@@ -8,8 +8,8 @@
   <key>CFBundleExecutable</key><string>PianoStatus</string>
   <key>CFBundleName</key><string>PianoStatus</string>
   <key>CFBundleDisplayName</key><string>Xiaomi Pad Status</string>
-  <key>CFBundleShortVersionString</key><string>0.7.5</string>
-  <key>CFBundleVersion</key><string>0.7.5</string>
+  <key>CFBundleShortVersionString</key><string>0.7.6.1</string>
+  <key>CFBundleVersion</key><string>0.7.6.1</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleDevelopmentRegion</key><string>en</string>

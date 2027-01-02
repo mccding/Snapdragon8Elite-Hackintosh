@@ -11,20 +11,17 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (instancetype)init;
 
-// Computes a deduplication key for the current bar state; if unchanged from
-// lastSignature (along with appearance and backing scale), callers can skip
-// regenerating the menu bar image.
 - (NSString *)signatureForPrefs:(PianoStatusPrefs)prefs
                             cpu:(PianoCpuSample)cpu
                          memory:(PianoMemSample)mem
+                        thermal:(PianoThermalSample)thermal
                         network:(PianoNetSample)net
                           power:(PianoPowerSample)power;
 
-// Rasterizes the menu bar content directly to a Retina CGImageRef for the given
-// NSAppearance and backing scale factor, returning the logical width in points.
 - (nullable CGImageRef)createBarCGImageForPrefs:(PianoStatusPrefs)prefs
                                             cpu:(PianoCpuSample)cpu
                                          memory:(PianoMemSample)mem
+                                        thermal:(PianoThermalSample)thermal
                                         network:(PianoNetSample)net
                                           power:(PianoPowerSample)power
                                      appearance:(nullable NSAppearance *)appearance

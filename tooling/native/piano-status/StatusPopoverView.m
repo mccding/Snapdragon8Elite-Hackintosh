@@ -5,13 +5,6 @@
 #include <math.h>
 #include <string.h>
 
-#ifndef PIANO_DEVICE_NAME
-#define PIANO_DEVICE_NAME "Xiaomi Pad 8 Pro"
-#endif
-#ifndef PIANO_AUTHOR_PILL
-#define PIANO_AUTHOR_PILL "@mccding"
-#endif
-
 static NSString *LPop(NSString *key) {
     return NSLocalizedString(key, nil);
 }
@@ -19,6 +12,8 @@ static NSString *LPop(NSString *key) {
 static const CGFloat kPopoverWidth = 360.0;
 static const CGFloat kPadX         = 12.0;
 static const CGFloat kInnerWidth   = 336.0;
+static const CGFloat kColGap       = 10.0;
+static const CGFloat kExpandedInnerW = 682.0; // kInnerWidth * 2 + kColGap
 static const CGFloat kTileWidth    = 164.0;
 static const CGFloat kTileGap      = 8.0;
 static const CGFloat kCardRadius   = 12.0;
@@ -122,6 +117,14 @@ static NSColor *pressureColorForLevel(int level) {
     if (level >= 4) return [NSColor systemRedColor];
     if (level >= 2) return [NSColor systemOrangeColor];
     return [NSColor systemGreenColor];
+}
+
+static NSString *localizedBootTargetName(NSString *target) {
+    NSString *lower = target.lowercaseString;
+    if ([lower isEqualToString:@"windows"]) return LPop(@"switch.target.windows");
+    if ([lower isEqualToString:@"android"]) return LPop(@"switch.target.android");
+    if ([lower isEqualToString:@"macos"]) return LPop(@"switch.target.macos");
+    return target;
 }
 
 static NSString *truncateComposedString(NSString *str, NSUInteger maxUnits) {
@@ -427,6 +430,7 @@ typedef NS_ENUM(NSInteger, PianoPillStyle) {
     PianoPillStyleCard,
     PianoPillStyleAccentSubtle,
     PianoPillStyleAccentSolid,
+    PianoPillStyleFastCharge,
 };
 
 @interface PianoPillView : NSView
@@ -532,6 +536,15 @@ typedef NS_ENUM(NSInteger, PianoPillStyle) {
             stroke = [[NSColor controlAccentColor] colorWithAlphaComponent:0.25];
             fg = [NSColor controlAccentColor];
             break;
+        case PianoPillStyleFastCharge: {
+            NSAppearance *app = [NSAppearance currentDrawingAppearance] ?: [NSApp effectiveAppearance];
+            BOOL dark = isDarkAppearance(app);
+            NSColor *fastBase = dark ? [NSColor systemMintColor] : [NSColor systemTealColor];
+            fill = [fastBase colorWithAlphaComponent:0.16];
+            stroke = [fastBase colorWithAlphaComponent:0.34];
+            fg = fastBase;
+            break;
+        }
         case PianoPillStyleNeutral:
         default:
             fill = [[NSColor labelColor] colorWithAlphaComponent:(_pressed ? 0.14 : (hi ? 0.10 : 0.065))];
@@ -811,8 +824,10 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     NSString *_commitShort;
     PianoStatusPrefs _prefs;
 
-    PianoUpdateState _updateState;
-    NSString *_latestVersion;
+    BOOL _haveWindows;
+    BOOL _haveAndroid;
+    NSString *_pendingNext;
+    NSString *_activeProfile;
 
     NSVisualEffectView *_effectView;
     PianoFlippedView *_container;
@@ -828,6 +843,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     PianoCircleIconButton *_moreBtn;
 
     // Dashboard Mode views
+    NSScrollView *_dashboardScroll;
     PianoFlippedView *_dashboardGroup;
     PianoBentoCardView *_emptyHintCard;
 
@@ -855,6 +871,19 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     NSTextField *_memKvCompVal;
     NSTextField *_memKvAvailSwapVal;
 
+    // Merged Thermal & Performance Tier Card (OnePlus Bento style)
+    PianoBentoCardView *_thermalCard;
+    NSImageView *_thermalCardSym;
+    PianoPillView *_thermalStatusPill;
+    PianoPillView *_profCoolBtn;
+    PianoPillView *_profBalBtn;
+    PianoPillView *_profPerfBtn;
+    PianoFlippedView *_thermalDetailGroup;
+    NSTextField *_thKvGpuVal;
+    NSTextField *_thKvBoardVal;
+    NSTextField *_thKvGovVal;
+    PianoPillView *_alignTogglePill;
+
     PianoBentoCardView *_netCard;
     NSImageView *_netSymbolView;
     NSTextField *_netTitleLabel;
@@ -875,14 +904,29 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     NSTextField *_powerTimeLabel;
     PianoDotView *_thermalDot;
     NSTextField *_thermalLabel;
-    NSSegmentedControl *_segPowerMode;
+    PianoFlippedView *_powerQuickGroup;
+    PianoPillView *_bypass80Btn;
+    PianoPillView *_inhibit3mBtn;
+    PianoPillView *_chargeFullBtn;
     PianoFlippedView *_powerDetailGroup;
+    PianoSparklineView *_powerSparkView;
     NSTextField *_powerKvInKey;
     NSTextField *_powerKvInVal;
-    NSTextField *_powerKvProtoKey;
-    NSTextField *_powerKvProtoVal;
     NSTextField *_powerKvBattSysVal;
+    NSTextField *_powerKvAdapterVal;
+    NSTextField *_powerKvPdoVal;
+    NSTextField *_powerKvMippsVal;
+    NSTextField *_powerKvCpVal;
+    NSTextField *_powerKvPacksVal;
+    NSTextField *_powerKvLimitsVal;
     NSTextField *_powerKvThermVal;
+    BOOL _hasPianoPower;
+    uint32_t _lastChargeMode;
+    BOOL _lastLayoutCustomize;
+    BOOL _lastLayoutExpanded;
+    double _powerInHistory[kPianoSparklineCap];
+    double _powerBattHistory[kPianoSparklineCap];
+    unsigned _powerHistoryCount;
 
     // Hardware & System Card (revealed when expandAllDetails == YES)
     PianoBentoCardView *_hwCard;
@@ -894,18 +938,29 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     // Prominent Expand / Collapse Toggle Button
     PianoPillView *_expandToggleBtn;
 
+    PianoBentoCardView *_switchCard;
+    PianoFlippedView *_pendingBanner;
+    NSTextField *_pendingLabel;
+    PianoPillView *_pendingCancelPill;
+    PianoPillView *_windowsBtn;
+    PianoPillView *_androidBtn;
+
     // Customize Mode views
     PianoFlippedView *_customizeGroup;
     NSButton *_chkBarCpu;
     NSButton *_chkBarMem;
+    NSButton *_chkBarTemp;
     NSButton *_chkBarNetwork;
     NSButton *_chkBarPower;
     NSButton *_chkBarPowerBatt;
+    NSSegmentedControl *_segTempStyle;
     NSSegmentedControl *_segNetStyle;
 
     NSButton *_chkPanelCompute;
+    NSButton *_chkPanelThermal;
     NSButton *_chkPanelNetwork;
     NSButton *_chkPanelPower;
+    NSButton *_chkPanelSwitch;
     NSButton *_chkPanelExpandDefault;
 
     NSSegmentedControl *_segRefresh;
@@ -917,11 +972,16 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
                              prefs:(PianoStatusPrefs)prefs {
     self = [super initWithNibName:nil bundle:nil];
     if (!self) return nil;
-    _appVersion = [appVersion copy] ?: @"0.0.0";
+    _appVersion = [appVersion copy] ?: @"0.7.6.1";
     _macOSLabel = [macOSLabel copy] ?: @"macOS";
     _commitShort = [commitShort copy];
     _prefs = prefs;
     _expandAllDetails = prefs.expandAllDetails;
+    _hasPianoPower = YES; // PianoPower is native on Xiaomi Pad 8 Pro; avoids first-frame resize jump
+    _haveWindows = YES;
+    _haveAndroid = YES;
+    _lastChargeMode = 2;
+    _activeProfile = @"balanced";
     return self;
 }
 
@@ -931,6 +991,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     _effectView.material = NSVisualEffectMaterialPopover;
     _effectView.blendingMode = NSVisualEffectBlendingModeBehindWindow;
     _effectView.state = NSVisualEffectStateActive;
+    _effectView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 
     _container = [[PianoFlippedView alloc] initWithFrame:initRect];
     _container.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
@@ -947,6 +1008,13 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     [self relayoutPopover];
 }
 
+- (void)viewDidLayout {
+    [super viewDidLayout];
+    if (_effectView && _container && !NSEqualRects(_container.frame, _effectView.bounds)) {
+        _container.frame = _effectView.bounds;
+    }
+}
+
 #pragma mark - UI Construction
 
 - (void)buildHeaderRow {
@@ -960,20 +1028,18 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
 
     _titleLabel = makeLabel([NSFont systemFontOfSize:13.5 weight:NSFontWeightSemibold],
                             [NSColor labelColor], NSTextAlignmentLeft);
-    _titleLabel.stringValue = @PIANO_DEVICE_NAME;
+    _titleLabel.stringValue = @"Xiaomi Pad 8 Pro";
     [_titleLabel sizeToFit];
     [_headerRow addSubview:_titleLabel];
 
     __weak typeof(self) weakSelf = self;
 
-    _versionPill = [[PianoPillView alloc] initWithFrame:NSMakeRect(0, 0, 50.0, 16.0)];
+    _versionPill = [[PianoPillView alloc] initWithFrame:NSMakeRect(0, 0, 56.0, 16.0)];
     _versionPill.font = [NSFont monospacedSystemFontOfSize:10.0 weight:NSFontWeightMedium];
     _versionPill.cornerRadius = 5.5;
     _versionPill.horizontalPadding = 6.0;
-    _versionPill.onAction = ^{
-        __strong typeof(weakSelf) s = weakSelf;
-        if (s) [s.delegate popoverRequestShowChangelog];
-    };
+    _versionPill.text = _commitShort.length > 0 ? _commitShort : [NSString stringWithFormat:@"v%@", _appVersion];
+    _versionPill.pillStyle = PianoPillStyleNeutral;
     [_headerRow addSubview:_versionPill];
 
     _macOSField = makeLabel([NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular],
@@ -982,16 +1048,12 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     [_macOSField sizeToFit];
     [_headerRow addSubview:_macOSField];
 
-    _authorPill = [[PianoPillView alloc] initWithFrame:NSMakeRect(0, 0, 74.0, 16.0)];
-    _authorPill.text = @PIANO_AUTHOR_PILL;
+    _authorPill = [[PianoPillView alloc] initWithFrame:NSMakeRect(0, 0, 96.0, 16.0)];
+    _authorPill.text = @"SM8750 · Metal V2";
     _authorPill.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
     _authorPill.pillStyle = PianoPillStyleAccentSubtle;
     _authorPill.cornerRadius = 5.5;
     _authorPill.horizontalPadding = 6.0;
-    _authorPill.onAction = ^{
-        __strong typeof(weakSelf) s = weakSelf;
-        if (s) [s.delegate popoverRequestOpenProjectURL];
-    };
     [_headerRow addSubview:_authorPill];
 
     _expandHeaderBtn = [[PianoCircleIconButton alloc] initWithFrame:NSMakeRect(kInnerWidth - 86.0, 6.0, 26.0, 26.0)
@@ -1030,8 +1092,16 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
 }
 
 - (void)buildDashboardViews {
-    _dashboardGroup = [[PianoFlippedView alloc] initWithFrame:NSMakeRect(kPadX, 60.0, kInnerWidth, 340.0)];
-    [_container addSubview:_dashboardGroup];
+    _dashboardScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(kPadX, 60.0, kInnerWidth, 340.0)];
+    _dashboardScroll.drawsBackground = NO;
+    _dashboardScroll.borderType = NSNoBorder;
+    _dashboardScroll.hasVerticalScroller = YES;
+    _dashboardScroll.hasHorizontalScroller = NO;
+    _dashboardScroll.autohidesScrollers = YES;
+    _dashboardScroll.scrollerStyle = NSScrollerStyleOverlay;
+    _dashboardGroup = [[PianoFlippedView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 340.0)];
+    _dashboardScroll.documentView = _dashboardGroup;
+    [_container addSubview:_dashboardScroll];
 
     __weak typeof(self) weakSelf = self;
 
@@ -1136,6 +1206,79 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     addKvRow(_memDetailGroup, 57.0, 11.0, 60.0, kTileWidth - 22.0, 10.0, LPop(@"panel.mem.kv.availSwap"), &_memKvAvailSwapVal);
     [_memCard addSubview:_memDetailGroup];
 
+    // 1.5 Thermal & Performance Tier Card (76 collapsed / 160 expanded)
+    _thermalCard = [[PianoBentoCardView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 76.0)];
+    [_dashboardGroup addSubview:_thermalCard];
+
+    _thermalCardSym = makeSymbolView(@"thermometer.medium", 12.0, NSFontWeightMedium, [NSColor systemOrangeColor]);
+    _thermalCardSym.frame = NSMakeRect(12.0, 10.0, 15.0, 15.0);
+    [_thermalCard addSubview:_thermalCardSym];
+
+    NSTextField *thTitle = makeLabel([NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
+                                     [NSColor secondaryLabelColor], NSTextAlignmentLeft);
+    thTitle.stringValue = LPop(@"panel.thermal.title");
+    thTitle.frame = NSMakeRect(30.0, 10.0, 130.0, 16.0);
+    [_thermalCard addSubview:thTitle];
+
+    _thermalStatusPill = [[PianoPillView alloc] initWithFrame:NSMakeRect(170.0, 9.0, 154.0, 18.0)];
+    _thermalStatusPill.font = [NSFont monospacedDigitSystemFontOfSize:10.0 weight:NSFontWeightMedium];
+    _thermalStatusPill.cornerRadius = 5.5;
+    _thermalStatusPill.horizontalPadding = 6.0;
+    _thermalStatusPill.text = @"--";
+    [_thermalCard addSubview:_thermalStatusPill];
+
+    // 3 Bento tier selector pills (100 pt each, 6 pt gap -> 312 pt)
+    _profCoolBtn = [[PianoPillView alloc] initWithFrame:NSMakeRect(12.0, 36.0, 100.0, 28.0)];
+    _profCoolBtn.text = LPop(@"panel.thermal.cool");
+    _profCoolBtn.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium];
+    _profCoolBtn.cornerRadius = 8.0;
+    _profCoolBtn.symbolName = @"snowflake";
+    _profCoolBtn.onAction = ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (s) [s.delegate popoverRequestSelectThermalProfile:@"cool"];
+    };
+    [_thermalCard addSubview:_profCoolBtn];
+
+    _profBalBtn = [[PianoPillView alloc] initWithFrame:NSMakeRect(118.0, 36.0, 100.0, 28.0)];
+    _profBalBtn.text = LPop(@"panel.thermal.balanced");
+    _profBalBtn.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium];
+    _profBalBtn.cornerRadius = 8.0;
+    _profBalBtn.symbolName = @"gauge.with.dots.needle.50percent";
+    _profBalBtn.onAction = ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (s) [s.delegate popoverRequestSelectThermalProfile:@"balanced"];
+    };
+    [_thermalCard addSubview:_profBalBtn];
+
+    _profPerfBtn = [[PianoPillView alloc] initWithFrame:NSMakeRect(224.0, 36.0, 100.0, 28.0)];
+    _profPerfBtn.text = LPop(@"panel.thermal.performance");
+    _profPerfBtn.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium];
+    _profPerfBtn.cornerRadius = 8.0;
+    _profPerfBtn.symbolName = @"flame.fill";
+    _profPerfBtn.onAction = ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (s) [s.delegate popoverRequestSelectThermalProfile:@"performance"];
+    };
+    [_thermalCard addSubview:_profPerfBtn];
+
+    _thermalDetailGroup = [[PianoFlippedView alloc] initWithFrame:NSMakeRect(0, 74.0, kInnerWidth, 86.0)];
+    PianoHairlineView *thSep = [[PianoHairlineView alloc] initWithFrame:NSMakeRect(12.0, 0, kInnerWidth - 24.0, 1.0)];
+    [_thermalDetailGroup addSubview:thSep];
+    addKvRow(_thermalDetailGroup, 6.0,  12.0, 68.0, kInnerWidth - 24.0, 10.5, LPop(@"panel.thermal.kv.gpu"),   &_thKvGpuVal);
+    addKvRow(_thermalDetailGroup, 23.0, 12.0, 68.0, kInnerWidth - 24.0, 10.5, LPop(@"panel.thermal.kv.board"), &_thKvBoardVal);
+    addKvRow(_thermalDetailGroup, 40.0, 12.0, 68.0, kInnerWidth - 24.0, 10.5, LPop(@"panel.thermal.kv.gov"),   &_thKvGovVal);
+
+    _alignTogglePill = [[PianoPillView alloc] initWithFrame:NSMakeRect(12.0, 58.0, kInnerWidth - 24.0, 22.0)];
+    _alignTogglePill.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
+    _alignTogglePill.cornerRadius = 6.5;
+    _alignTogglePill.symbolName = @"macwindow";
+    _alignTogglePill.onAction = ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (s) [s.delegate popoverRequestToggleAutoAlign];
+    };
+    [_thermalDetailGroup addSubview:_alignTogglePill];
+    [_thermalCard addSubview:_thermalDetailGroup];
+
     // 2. Live Network Card (336 x 78 collapsed / 120 expanded)
     _netCard = [[PianoBentoCardView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 78.0)];
     [_dashboardGroup addSubview:_netCard];
@@ -1198,8 +1341,8 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     addKvRow(_netDetailGroup, 23.0, 12.0, 68.0, kInnerWidth - 24.0, 10.5, LPop(@"panel.net.kv.packets"), &_netKvPacketsVal);
     [_netCard addSubview:_netDetailGroup];
 
-    // 3. Power, Fast-Charge & Thermal Card (336 x 106 collapsed / 181 expanded)
-    _powerCard = [[PianoBentoCardView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 106.0)];
+    // 3. Power, Fast-Charge, MiPPS & Bypass Card (108 collapsed / 266 expanded w/ PianoPower)
+    _powerCard = [[PianoBentoCardView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 80.0)];
     [_dashboardGroup addSubview:_powerCard];
 
     _powerSymbolView = makeSymbolView(@"battery.100percent.bolt", 13.0, NSFontWeightMedium, [NSColor systemGreenColor]);
@@ -1223,59 +1366,87 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
 
     _powerTimeLabel = makeLabel([NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightRegular],
                                 [NSColor secondaryLabelColor], NSTextAlignmentLeft);
-    _powerTimeLabel.frame = NSMakeRect(12.0, 53.0, 158.0, 16.0);
+    _powerTimeLabel.frame = NSMakeRect(12.0, 51.0, 158.0, 16.0);
     [_powerCard addSubview:_powerTimeLabel];
 
-    _thermalDot = [[PianoDotView alloc] initWithFrame:NSMakeRect(175.0, 57.5, 6.5, 6.5)];
+    _thermalDot = [[PianoDotView alloc] initWithFrame:NSMakeRect(175.0, 55.5, 6.5, 6.5)];
     _thermalDot.dotColor = [NSColor systemGreenColor];
     [_powerCard addSubview:_thermalDot];
 
     _thermalLabel = makeLabel([NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightRegular],
                               [NSColor secondaryLabelColor], NSTextAlignmentRight);
-    _thermalLabel.frame = NSMakeRect(182.0, 53.0, 142.0, 16.0);
+    _thermalLabel.frame = NSMakeRect(182.0, 51.0, 142.0, 16.0);
     [_powerCard addSubview:_thermalLabel];
 
-    _segPowerMode = [NSSegmentedControl segmentedControlWithLabels:@[
-        LPop(@"panel.power.mode.100"),
-        LPop(@"panel.power.mode.80"),
-        LPop(@"panel.power.mode.85"),
-    ] trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(onPowerModeChanged:)];
-    _segPowerMode.controlSize = NSControlSizeSmall;
-    _segPowerMode.segmentDistribution = NSSegmentDistributionFillEqually;
-    _segPowerMode.frame = NSMakeRect(12.0, 75.0, kInnerWidth - 24.0, 22.0);
-    [_powerCard addSubview:_segPowerMode];
-    [self syncPowerModeControl];
+    // Always-visible Bypass & Charge-Limit strip (shown when PianoPower is present)
+    _powerQuickGroup = [[PianoFlippedView alloc] initWithFrame:NSMakeRect(0, 71.0, kInnerWidth, 36.0)];
+    _powerQuickGroup.hidden = YES;
+    PianoHairlineView *pwrQuickSep = [[PianoHairlineView alloc] initWithFrame:NSMakeRect(12.0, 0, kInnerWidth - 24.0, 1.0)];
+    [_powerQuickGroup addSubview:pwrQuickSep];
 
-    _powerDetailGroup = [[PianoFlippedView alloc] initWithFrame:NSMakeRect(0, 104.0, kInnerWidth, 75.0)];
+    _bypass80Btn = [[PianoPillView alloc] initWithFrame:NSMakeRect(12.0, 6.0, 100.0, 24.0)];
+    _bypass80Btn.text = @"锁 80% 旁路";
+    _bypass80Btn.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
+    _bypass80Btn.cornerRadius = 7.0;
+    _bypass80Btn.symbolName = @"battery.75percent";
+    _bypass80Btn.onAction = ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (s) [s.delegate popoverRequestChargeConfigEnabled:YES stop:80 resume:75 mode:(s->_lastChargeMode <= 2 ? s->_lastChargeMode : 2) inhibitSeconds:0 save:YES];
+    };
+    [_powerQuickGroup addSubview:_bypass80Btn];
+
+    _inhibit3mBtn = [[PianoPillView alloc] initWithFrame:NSMakeRect(118.0, 6.0, 100.0, 24.0)];
+    _inhibit3mBtn.text = @"停充 3 分钟";
+    _inhibit3mBtn.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
+    _inhibit3mBtn.cornerRadius = 7.0;
+    _inhibit3mBtn.symbolName = @"pause.circle";
+    _inhibit3mBtn.onAction = ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (s) [s.delegate popoverRequestChargeConfigEnabled:NO stop:100 resume:95 mode:(s->_lastChargeMode <= 2 ? s->_lastChargeMode : 2) inhibitSeconds:180 save:NO];
+    };
+    [_powerQuickGroup addSubview:_inhibit3mBtn];
+
+    _chargeFullBtn = [[PianoPillView alloc] initWithFrame:NSMakeRect(224.0, 6.0, 100.0, 24.0)];
+    _chargeFullBtn.text = @"恢复充满";
+    _chargeFullBtn.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
+    _chargeFullBtn.cornerRadius = 7.0;
+    _chargeFullBtn.symbolName = @"bolt.fill";
+    _chargeFullBtn.onAction = ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (s) [s.delegate popoverRequestChargeConfigEnabled:NO stop:100 resume:95 mode:(s->_lastChargeMode <= 2 ? s->_lastChargeMode : 2) inhibitSeconds:0 save:YES];
+    };
+    [_powerQuickGroup addSubview:_chargeFullBtn];
+    [_powerCard addSubview:_powerQuickGroup];
+
+    _powerDetailGroup = [[PianoFlippedView alloc] initWithFrame:NSMakeRect(0, 108.0, kInnerWidth, 166.0)];
     PianoHairlineView *pwrSep = [[PianoHairlineView alloc] initWithFrame:NSMakeRect(12.0, 0, kInnerWidth - 24.0, 1.0)];
     [_powerDetailGroup addSubview:pwrSep];
 
-    _powerKvInKey = makeLabel([NSFont systemFontOfSize:10.5 weight:NSFontWeightRegular],
+    _powerSparkView = [[PianoSparklineView alloc] initWithFrame:NSMakeRect(12.0, 5.0, kInnerWidth - 24.0, 24.0)];
+    _powerSparkView.primaryColor = [NSColor systemGreenColor];
+    _powerSparkView.secondaryColor = [NSColor systemOrangeColor];
+    [_powerDetailGroup addSubview:_powerSparkView];
+
+    _powerKvInKey = makeLabel([NSFont systemFontOfSize:10.0 weight:NSFontWeightRegular],
                               [NSColor tertiaryLabelColor], NSTextAlignmentLeft);
-    _powerKvInKey.stringValue = LPop(@"panel.power.kv.cell");
-    _powerKvInKey.frame = NSMakeRect(12.0, 6.0, 74.0, 14.0);
+    _powerKvInKey.stringValue = LPop(@"panel.power.kv.input");
+    _powerKvInKey.frame = NSMakeRect(12.0, 33.0, 66.0, 14.0);
     [_powerDetailGroup addSubview:_powerKvInKey];
 
-    _powerKvInVal = makeLabel([NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightMedium],
+    _powerKvInVal = makeLabel([NSFont monospacedDigitSystemFontOfSize:10.0 weight:NSFontWeightMedium],
                               [NSColor secondaryLabelColor], NSTextAlignmentRight);
     _powerKvInVal.stringValue = @"--";
-    _powerKvInVal.frame = NSMakeRect(88.0, 6.0, kInnerWidth - 100.0, 14.0);
+    _powerKvInVal.frame = NSMakeRect(80.0, 33.0, kInnerWidth - 92.0, 14.0);
     [_powerDetailGroup addSubview:_powerKvInVal];
 
-    _powerKvProtoKey = makeLabel([NSFont systemFontOfSize:10.5 weight:NSFontWeightRegular],
-                                 [NSColor tertiaryLabelColor], NSTextAlignmentLeft);
-    _powerKvProtoKey.stringValue = LPop(@"panel.power.kv.charger");
-    _powerKvProtoKey.frame = NSMakeRect(12.0, 23.0, 74.0, 14.0);
-    [_powerDetailGroup addSubview:_powerKvProtoKey];
-
-    _powerKvProtoVal = makeLabel([NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightMedium],
-                                 [NSColor secondaryLabelColor], NSTextAlignmentRight);
-    _powerKvProtoVal.stringValue = @"--";
-    _powerKvProtoVal.frame = NSMakeRect(88.0, 23.0, kInnerWidth - 100.0, 14.0);
-    [_powerDetailGroup addSubview:_powerKvProtoVal];
-
-    addKvRow(_powerDetailGroup, 40.0, 12.0, 74.0, kInnerWidth - 24.0, 10.5, LPop(@"panel.power.kv.chargeLimit"), &_powerKvBattSysVal);
-    addKvRow(_powerDetailGroup, 57.0, 12.0, 74.0, kInnerWidth - 24.0, 10.5, LPop(@"panel.power.kv.thermal"), &_powerKvThermVal);
+    addKvRow(_powerDetailGroup, 49.0,  12.0, 66.0, kInnerWidth - 24.0, 10.0, LPop(@"panel.power.kv.battSys"), &_powerKvBattSysVal);
+    addKvRow(_powerDetailGroup, 65.0,  12.0, 66.0, kInnerWidth - 24.0, 10.0, @"充电器",   &_powerKvAdapterVal);
+    addKvRow(_powerDetailGroup, 81.0,  12.0, 66.0, kInnerWidth - 24.0, 10.0, @"PDO 档位", &_powerKvPdoVal);
+    addKvRow(_powerDetailGroup, 97.0,  12.0, 66.0, kInnerWidth - 24.0, 10.0, @"MiPPS 认证", &_powerKvMippsVal);
+    addKvRow(_powerDetailGroup, 113.0, 12.0, 66.0, kInnerWidth - 24.0, 10.0, @"SC8541 泵", &_powerKvCpVal);
+    addKvRow(_powerDetailGroup, 129.0, 12.0, 66.0, kInnerWidth - 24.0, 10.0, @"双电芯",   &_powerKvPacksVal);
+    addKvRow(_powerDetailGroup, 145.0, 12.0, 66.0, kInnerWidth - 24.0, 10.0, @"限流/温控", &_powerKvLimitsVal);
+    _powerKvThermVal = _powerKvLimitsVal; // Keep fallback reference safe
     [_powerCard addSubview:_powerDetailGroup];
 
     // 4. Hardware & System Telemetry Card (revealed when _expandAllDetails == YES)
@@ -1317,6 +1488,49 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     };
     [_dashboardGroup addSubview:_expandToggleBtn];
 
+    // 5. Multi-OS Quick Switch Bar
+    _switchCard = [[PianoBentoCardView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 48.0)];
+    [_dashboardGroup addSubview:_switchCard];
+
+    _pendingBanner = [[PianoFlippedView alloc] initWithFrame:NSMakeRect(12.0, 8.0, kInnerWidth - 24.0, 24.0)];
+    _pendingLabel = makeLabel([NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
+                              [NSColor controlAccentColor], NSTextAlignmentLeft);
+    _pendingLabel.frame = NSMakeRect(2.0, 4.0, 236.0, 16.0);
+    [_pendingBanner addSubview:_pendingLabel];
+
+    _pendingCancelPill = [[PianoPillView alloc] initWithFrame:NSMakeRect(254.0, 2.0, 58.0, 20.0)];
+    _pendingCancelPill.text = LPop(@"panel.switch.cancel");
+    _pendingCancelPill.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
+    _pendingCancelPill.pillStyle = PianoPillStyleAccentSubtle;
+    _pendingCancelPill.cornerRadius = 6.0;
+    _pendingCancelPill.onAction = ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (s) [s.delegate popoverRequestCancelPendingSwitch];
+    };
+    [_pendingBanner addSubview:_pendingCancelPill];
+    [_switchCard addSubview:_pendingBanner];
+
+    _windowsBtn = [[PianoPillView alloc] initWithFrame:NSMakeRect(12.0, 9.0, 152.0, 30.0)];
+    _windowsBtn.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+    _windowsBtn.cornerRadius = 8.0;
+    _windowsBtn.symbolName = @"desktopcomputer";
+    _windowsBtn.onAction = ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (s) [s.delegate popoverRequestSwitchOS:@"windows"];
+    };
+    [_switchCard addSubview:_windowsBtn];
+
+    _androidBtn = [[PianoPillView alloc] initWithFrame:NSMakeRect(172.0, 9.0, 152.0, 30.0)];
+    _androidBtn.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+    _androidBtn.cornerRadius = 8.0;
+    _androidBtn.symbolName = @"power.circle";
+    _androidBtn.onAction = ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (s) [s.delegate popoverRequestSwitchOS:@"android"];
+    };
+    [_switchCard addSubview:_androidBtn];
+
+    [self refreshBootSwitchCard];
 }
 
 - (NSButton *)makePrefCheckbox:(NSString *)title frame:(NSRect)frame action:(SEL)action {
@@ -1327,14 +1541,14 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
 }
 
 - (void)buildCustomizeViews {
-    _customizeGroup = [[PianoFlippedView alloc] initWithFrame:NSMakeRect(kPadX, 60.0, kInnerWidth, 354.0)];
+    _customizeGroup = [[PianoFlippedView alloc] initWithFrame:NSMakeRect(kPadX, 60.0, kInnerWidth, 434.0)];
     _customizeGroup.hidden = YES;
     [_container addSubview:_customizeGroup];
 
     NSFont *secFont = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
 
-    // Card 1: Menu Bar (height 134) — no identity/signature checkboxes per owner spec
-    PianoBentoCardView *barCard = [[PianoBentoCardView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 134.0)];
+    // Card 1: Menu Bar (height 186)
+    PianoBentoCardView *barCard = [[PianoBentoCardView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 186.0)];
     [_customizeGroup addSubview:barCard];
 
     NSTextField *barSecLbl = makeLabel(secFont, [NSColor secondaryLabelColor], NSTextAlignmentLeft);
@@ -1348,17 +1562,21 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     _chkBarMem = [self makePrefCheckbox:LPop(@"cust.bar.memory")
                                   frame:NSMakeRect(172.0, 30.0, 152.0, 18.0)
                                  action:@selector(onCustomizeControlChanged:)];
+    _chkBarTemp = [self makePrefCheckbox:LPop(@"cust.bar.temp")
+                                   frame:NSMakeRect(12.0, 52.0, 154.0, 18.0)
+                                  action:@selector(onCustomizeControlChanged:)];
     _chkBarNetwork = [self makePrefCheckbox:LPop(@"cust.bar.network")
-                                      frame:NSMakeRect(12.0, 52.0, 154.0, 18.0)
+                                      frame:NSMakeRect(172.0, 52.0, 152.0, 18.0)
                                      action:@selector(onCustomizeControlChanged:)];
     _chkBarPower = [self makePrefCheckbox:LPop(@"cust.bar.power")
-                                    frame:NSMakeRect(172.0, 52.0, 152.0, 18.0)
+                                    frame:NSMakeRect(12.0, 74.0, 154.0, 18.0)
                                    action:@selector(onCustomizeControlChanged:)];
     _chkBarPowerBatt = [self makePrefCheckbox:LPop(@"cust.bar.powerBattery")
-                                        frame:NSMakeRect(12.0, 74.0, kInnerWidth - 24.0, 18.0)
+                                        frame:NSMakeRect(172.0, 74.0, 152.0, 18.0)
                                        action:@selector(onCustomizeControlChanged:)];
     [barCard addSubview:_chkBarCpu];
     [barCard addSubview:_chkBarMem];
+    [barCard addSubview:_chkBarTemp];
     [barCard addSubview:_chkBarNetwork];
     [barCard addSubview:_chkBarPower];
     [barCard addSubview:_chkBarPowerBatt];
@@ -1366,10 +1584,29 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     PianoHairlineView *barSep = [[PianoHairlineView alloc] initWithFrame:NSMakeRect(12.0, 98.0, kInnerWidth - 24.0, 1.0)];
     [barCard addSubview:barSep];
 
+    NSTextField *tempLbl = makeLabel([NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular],
+                                     [NSColor secondaryLabelColor], NSTextAlignmentLeft);
+    tempLbl.stringValue = LPop(@"cust.bar.tempStyle");
+    tempLbl.frame = NSMakeRect(12.0, 108.0, 88.0, 17.0);
+    [barCard addSubview:tempLbl];
+
+    _segTempStyle = [NSSegmentedControl segmentedControlWithLabels:@[
+        LPop(@"cust.bar.tempSoc"),
+        LPop(@"cust.bar.tempSkin"),
+        LPop(@"cust.bar.tempBoth"),
+    ] trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(onCustomizeControlChanged:)];
+    _segTempStyle.controlSize = NSControlSizeSmall;
+    _segTempStyle.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightRegular];
+    _segTempStyle.frame = NSMakeRect(106.0, 105.0, 218.0, 22.0);
+    [_segTempStyle setWidth:70.0 forSegment:0];
+    [_segTempStyle setWidth:70.0 forSegment:1];
+    [_segTempStyle setWidth:70.0 forSegment:2];
+    [barCard addSubview:_segTempStyle];
+
     NSTextField *styleLbl = makeLabel([NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular],
                                       [NSColor secondaryLabelColor], NSTextAlignmentLeft);
     styleLbl.stringValue = LPop(@"cust.bar.netStyle");
-    styleLbl.frame = NSMakeRect(12.0, 107.0, 88.0, 17.0);
+    styleLbl.frame = NSMakeRect(12.0, 138.0, 88.0, 17.0);
     [barCard addSubview:styleLbl];
 
     _segNetStyle = [NSSegmentedControl segmentedControlWithLabels:@[
@@ -1378,13 +1615,13 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     ] trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(onCustomizeControlChanged:)];
     _segNetStyle.controlSize = NSControlSizeSmall;
     _segNetStyle.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightRegular];
-    _segNetStyle.frame = NSMakeRect(106.0, 104.0, 218.0, 22.0);
+    _segNetStyle.frame = NSMakeRect(106.0, 135.0, 218.0, 22.0);
     [_segNetStyle setWidth:106.0 forSegment:0];
     [_segNetStyle setWidth:106.0 forSegment:1];
     [barCard addSubview:_segNetStyle];
 
-    // Card 2: Panel Modules (height 102, y = 142)
-    PianoBentoCardView *panelCard = [[PianoBentoCardView alloc] initWithFrame:NSMakeRect(0, 142.0, kInnerWidth, 102.0)];
+    // Card 2: Panel Modules (height 124, y = 194)
+    PianoBentoCardView *panelCard = [[PianoBentoCardView alloc] initWithFrame:NSMakeRect(0, 194.0, kInnerWidth, 124.0)];
     [_customizeGroup addSubview:panelCard];
 
     NSTextField *panelSecLbl = makeLabel(secFont, [NSColor secondaryLabelColor], NSTextAlignmentLeft);
@@ -1395,22 +1632,30 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     _chkPanelCompute = [self makePrefCheckbox:LPop(@"cust.panel.compute")
                                         frame:NSMakeRect(12.0, 30.0, 154.0, 18.0)
                                        action:@selector(onCustomizeControlChanged:)];
-    _chkPanelNetwork = [self makePrefCheckbox:LPop(@"cust.panel.network")
+    _chkPanelThermal = [self makePrefCheckbox:LPop(@"cust.panel.thermal")
                                         frame:NSMakeRect(172.0, 30.0, 152.0, 18.0)
                                        action:@selector(onCustomizeControlChanged:)];
+    _chkPanelNetwork = [self makePrefCheckbox:LPop(@"cust.panel.network")
+                                        frame:NSMakeRect(12.0, 52.0, 154.0, 18.0)
+                                       action:@selector(onCustomizeControlChanged:)];
     _chkPanelPower = [self makePrefCheckbox:LPop(@"cust.panel.power")
-                                      frame:NSMakeRect(12.0, 52.0, 154.0, 18.0)
+                                      frame:NSMakeRect(172.0, 52.0, 152.0, 18.0)
                                      action:@selector(onCustomizeControlChanged:)];
+    _chkPanelSwitch = [self makePrefCheckbox:LPop(@"cust.panel.switch")
+                                       frame:NSMakeRect(12.0, 74.0, 154.0, 18.0)
+                                      action:@selector(onCustomizeControlChanged:)];
     _chkPanelExpandDefault = [self makePrefCheckbox:LPop(@"cust.panel.expandDefault")
-                                              frame:NSMakeRect(12.0, 74.0, kInnerWidth - 24.0, 18.0)
+                                              frame:NSMakeRect(12.0, 96.0, kInnerWidth - 24.0, 18.0)
                                              action:@selector(onCustomizeControlChanged:)];
     [panelCard addSubview:_chkPanelCompute];
+    [panelCard addSubview:_chkPanelThermal];
     [panelCard addSubview:_chkPanelNetwork];
     [panelCard addSubview:_chkPanelPower];
+    [panelCard addSubview:_chkPanelSwitch];
     [panelCard addSubview:_chkPanelExpandDefault];
 
-    // Card 3: Refresh Interval (height 64, y = 252)
-    PianoBentoCardView *refCard = [[PianoBentoCardView alloc] initWithFrame:NSMakeRect(0, 252.0, kInnerWidth, 64.0)];
+    // Card 3: Refresh Interval (height 64, y = 326)
+    PianoBentoCardView *refCard = [[PianoBentoCardView alloc] initWithFrame:NSMakeRect(0, 326.0, kInnerWidth, 64.0)];
     [_customizeGroup addSubview:refCard];
 
     NSTextField *refSecLbl = makeLabel(secFont, [NSColor secondaryLabelColor], NSTextAlignmentLeft);
@@ -1432,10 +1677,10 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     }
     [refCard addSubview:_segRefresh];
 
-    // Footer Row (Reset Defaults + Done, y = 326, height 28)
+    // Footer Row (Reset Defaults + Done, y = 400, height 28)
     __weak typeof(self) weakSelf = self;
 
-    PianoPillView *resetBtn = [[PianoPillView alloc] initWithFrame:NSMakeRect(0, 326.0, 102.0, 28.0)];
+    PianoPillView *resetBtn = [[PianoPillView alloc] initWithFrame:NSMakeRect(0, 400.0, 102.0, 28.0)];
     resetBtn.text = LPop(@"cust.reset");
     resetBtn.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
     resetBtn.pillStyle = PianoPillStyleCard;
@@ -1446,7 +1691,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     };
     [_customizeGroup addSubview:resetBtn];
 
-    PianoPillView *doneBtn = [[PianoPillView alloc] initWithFrame:NSMakeRect(kInnerWidth - 94.0, 326.0, 94.0, 28.0)];
+    PianoPillView *doneBtn = [[PianoPillView alloc] initWithFrame:NSMakeRect(kInnerWidth - 94.0, 400.0, 94.0, 28.0)];
     doneBtn.text = LPop(@"cust.done");
     doneBtn.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
     doneBtn.pillStyle = PianoPillStyleAccentSolid;
@@ -1491,6 +1736,9 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     if (!_chkBarCpu) return;
     _chkBarCpu.state = _prefs.showCpu ? NSControlStateValueOn : NSControlStateValueOff;
     _chkBarMem.state = _prefs.showMemory ? NSControlStateValueOn : NSControlStateValueOff;
+    _chkBarTemp.state = _prefs.showBarTemp ? NSControlStateValueOn : NSControlStateValueOff;
+    _segTempStyle.selectedSegment = (_prefs.barTempMode >= 0 && _prefs.barTempMode <= 2) ? _prefs.barTempMode : 1;
+    _segTempStyle.enabled = _prefs.showBarTemp;
     _chkBarNetwork.state = _prefs.showBarNetwork ? NSControlStateValueOn : NSControlStateValueOff;
     _chkBarPower.state = _prefs.showPower ? NSControlStateValueOn : NSControlStateValueOff;
     _chkBarPowerBatt.state = _prefs.showPowerOnBattery ? NSControlStateValueOn : NSControlStateValueOff;
@@ -1498,8 +1746,10 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     _segNetStyle.selectedSegment = _prefs.barNetDualStacked ? 1 : 0;
 
     _chkPanelCompute.state = _prefs.showPanelCompute ? NSControlStateValueOn : NSControlStateValueOff;
+    _chkPanelThermal.state = _prefs.showPanelThermal ? NSControlStateValueOn : NSControlStateValueOff;
     _chkPanelNetwork.state = _prefs.showPanelNetwork ? NSControlStateValueOn : NSControlStateValueOff;
     _chkPanelPower.state = _prefs.showPanelPower ? NSControlStateValueOn : NSControlStateValueOff;
+    _chkPanelSwitch.state = _prefs.showPanelBootSwitch ? NSControlStateValueOn : NSControlStateValueOff;
     _chkPanelExpandDefault.state = _prefs.expandAllDetails ? NSControlStateValueOn : NSControlStateValueOff;
 
     double iv = piano_clamp_refresh_interval(_prefs.refreshIntervalSec);
@@ -1509,34 +1759,15 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     else if (iv <= 7.0) idx = 2;
     else idx = 3;
     _segRefresh.selectedSegment = idx;
-    [self syncPowerModeControl];
-}
-
-- (void)syncPowerModeControl {
-    if (!_segPowerMode) return;
-    NSInteger seg = 0;
-    if (_prefs.chargeLimitPct == 80) seg = 1;
-    else if (_prefs.chargeLimitPct == 85) seg = 2;
-    else seg = 0;
-    if (_segPowerMode.selectedSegment != seg) {
-        _segPowerMode.selectedSegment = seg;
-    }
-}
-
-- (void)onPowerModeChanged:(id)sender {
-    (void)sender;
-    NSInteger seg = _segPowerMode.selectedSegment;
-    unsigned limit = 0;
-    if (seg == 1) limit = 80;
-    else if (seg == 2) limit = 85;
-    _prefs.chargeLimitPct = limit;
-    [self.delegate popoverRequestSetChargeLimit:limit];
 }
 
 - (void)onCustomizeControlChanged:(id)sender {
     (void)sender;
     _prefs.showCpu = (_chkBarCpu.state == NSControlStateValueOn);
     _prefs.showMemory = (_chkBarMem.state == NSControlStateValueOn);
+    _prefs.showBarTemp = (_chkBarTemp.state == NSControlStateValueOn);
+    _prefs.barTempMode = _segTempStyle.selectedSegment >= 0 ? _segTempStyle.selectedSegment : 1;
+    _segTempStyle.enabled = _prefs.showBarTemp;
     _prefs.showBarNetwork = (_chkBarNetwork.state == NSControlStateValueOn);
     _prefs.showPower = (_chkBarPower.state == NSControlStateValueOn);
     _prefs.showPowerOnBattery = (_chkBarPowerBatt.state == NSControlStateValueOn);
@@ -1544,8 +1775,10 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     _prefs.barNetDualStacked = (_segNetStyle.selectedSegment == 1);
 
     _prefs.showPanelCompute = (_chkPanelCompute.state == NSControlStateValueOn);
+    _prefs.showPanelThermal = (_chkPanelThermal.state == NSControlStateValueOn);
     _prefs.showPanelNetwork = (_chkPanelNetwork.state == NSControlStateValueOn);
     _prefs.showPanelPower = (_chkPanelPower.state == NSControlStateValueOn);
+    _prefs.showPanelBootSwitch = (_chkPanelSwitch.state == NSControlStateValueOn);
     BOOL newExpand = (_chkPanelExpandDefault.state == NSControlStateValueOn);
     if (_prefs.expandAllDetails != newExpand) {
         _prefs.expandAllDetails = newExpand;
@@ -1565,11 +1798,16 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
 
 - (void)refreshHeaderLayout {
     if (!_headerRow) return;
+    CGFloat headerW = MAX(kInnerWidth, _headerRow.frame.size.width);
+    _expandHeaderBtn.frame = NSMakeRect(headerW - 86.0, 6.0, 26.0, 26.0);
+    _customizeBtn.frame = NSMakeRect(headerW - 56.0, 6.0, 26.0, 26.0);
+    _moreBtn.frame = NSMakeRect(headerW - 26.0, 6.0, 26.0, 26.0);
+
     [_titleLabel sizeToFit];
     _titleLabel.frame = NSMakeRect(44.0, 1.0, _titleLabel.frame.size.width, 18.0);
 
     CGFloat pillX = NSMaxX(_titleLabel.frame) + 6.0;
-    CGFloat maxRight = kInnerWidth - 94.0;
+    CGFloat maxRight = headerW - 94.0;
     CGFloat maxVW = MAX(28.0, maxRight - pillX);
     CGFloat vW = MIN([_versionPill fittedWidth], maxVW);
     _versionPill.frame = NSMakeRect(pillX, 2.0, vW, 16.0);
@@ -1586,96 +1824,236 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
 
 - (void)refreshVersionPill {
     if (!_versionPill) return;
-    if (_updateState == PianoUpdateStateAvailable && _latestVersion.length > 0) {
-        _versionPill.text = [NSString stringWithFormat:@"↑ v%@", _latestVersion];
-        _versionPill.pillStyle = PianoPillStyleAccentSolid;
-    } else {
-        _versionPill.text = [NSString stringWithFormat:@"v%@", _appVersion];
-        _versionPill.pillStyle = PianoPillStyleNeutral;
-    }
+    _versionPill.text = _commitShort.length > 0 ? _commitShort : [NSString stringWithFormat:@"v%@", _appVersion];
+    _versionPill.pillStyle = PianoPillStyleNeutral;
     [self refreshHeaderLayout];
 }
 
 - (void)relayoutPopover {
     if (!_container) return;
     const CGFloat contentTop = 60.0;
+    NSScreen *scr = self.view.window.screen ?: [NSScreen mainScreen];
+    BOOL canTwoCol = (!scr || scr.visibleFrame.size.width >= 760.0);
+    BOOL useTwoCol = (_expandAllDetails && !_customizeMode && canTwoCol);
+    CGFloat contentW = useTwoCol ? kExpandedInnerW : kInnerWidth;
+    CGFloat popW = contentW + 2.0 * kPadX;
+
+    _headerRow.frame = NSMakeRect(kPadX, 12.0, contentW, 38.0);
+    [self refreshHeaderLayout];
+
     CGFloat bodyH = 0.0;
 
     if (_customizeMode) {
-        _dashboardGroup.hidden = YES;
+        _dashboardScroll.hidden = YES;
         _customizeGroup.hidden = NO;
-        bodyH = 354.0;
+        bodyH = 434.0;
         _customizeGroup.frame = NSMakeRect(kPadX, contentTop, kInnerWidth, bodyH);
     } else {
         _customizeGroup.hidden = YES;
-        _dashboardGroup.hidden = NO;
+        _dashboardScroll.hidden = NO;
 
-        CGFloat y = 0.0;
-        unsigned visibleSections = 0;
+        BOOL hasPending = (_pendingNext.length > 0);
+        PianoSwitchCardLayout swLayout = piano_compute_switch_layout(_haveWindows, _haveAndroid, hasPending);
+        BOOL showSwitchCard = _prefs.showPanelBootSwitch && swLayout.show_card;
 
-        _computeRow.hidden = !_prefs.showPanelCompute;
-        if (_prefs.showPanelCompute) {
-            CGFloat computeH = _expandAllDetails ? 162.0 : 88.0;
-            _cpuDetailGroup.hidden = !_expandAllDetails;
-            _memDetailGroup.hidden = !_expandAllDetails;
-            _computeRow.frame = NSMakeRect(0, y, kInnerWidth, computeH);
-            _cpuCard.frame = NSMakeRect(0, 0, kTileWidth, computeH);
-            _memCard.frame = NSMakeRect(kTileWidth + kTileGap, 0, kTileWidth, computeH);
-            y += computeH;
-            ++visibleSections;
-        }
+        CGFloat basePwrH = _hasPianoPower ? 108.0 : 76.0;
+        CGFloat pwrDetailH = 166.0;
 
-        _netCard.hidden = !_prefs.showPanelNetwork;
-        if (_prefs.showPanelNetwork) {
+        if (useTwoCol) {
+            CGFloat leftY = 0.0;
+            unsigned leftCount = 0;
+
+            _computeRow.hidden = !_prefs.showPanelCompute;
+            if (_prefs.showPanelCompute) {
+                CGFloat computeH = 162.0;
+                _cpuDetailGroup.hidden = NO;
+                _memDetailGroup.hidden = NO;
+                _computeRow.frame = NSMakeRect(0, leftY, kInnerWidth, computeH);
+                _cpuCard.frame = NSMakeRect(0, 0, kTileWidth, computeH);
+                _memCard.frame = NSMakeRect(kTileWidth + kTileGap, 0, kTileWidth, computeH);
+                leftY += computeH;
+                ++leftCount;
+            }
+
+            _thermalCard.hidden = !_prefs.showPanelThermal;
+            if (_prefs.showPanelThermal) {
+                if (leftCount++) leftY += 8.0;
+                _thermalDetailGroup.hidden = NO;
+                _thermalCard.frame = NSMakeRect(0, leftY, kInnerWidth, 162.0);
+                leftY += 162.0;
+            }
+
+            _netCard.hidden = !_prefs.showPanelNetwork;
+            if (_prefs.showPanelNetwork) {
+                if (leftCount++) leftY += 8.0;
+                _netDetailGroup.hidden = NO;
+                _netCard.frame = NSMakeRect(0, leftY, kInnerWidth, 120.0);
+                leftY += 120.0;
+            }
+
+            CGFloat rightX = kInnerWidth + kColGap;
+            CGFloat rightY = 0.0;
+            unsigned rightCount = 0;
+
+            _powerCard.hidden = !_prefs.showPanelPower;
+            if (_prefs.showPanelPower) {
+                _powerQuickGroup.hidden = !_hasPianoPower;
+                CGFloat pwrH = basePwrH + pwrDetailH;
+                _powerDetailGroup.hidden = NO;
+                _powerDetailGroup.frame = NSMakeRect(0, basePwrH, kInnerWidth, pwrDetailH);
+                _powerCard.frame = NSMakeRect(rightX, rightY, kInnerWidth, pwrH);
+                rightY += pwrH;
+                ++rightCount;
+            }
+
+            _hwCard.hidden = NO;
+            if (rightCount++) rightY += 8.0;
+            _hwCard.frame = NSMakeRect(rightX, rightY, kInnerWidth, 94.0);
+            rightY += 94.0;
+
+            _switchCard.hidden = !showSwitchCard;
+            if (showSwitchCard) {
+                if (rightCount++) rightY += 8.0;
+                _pendingBanner.hidden = !hasPending;
+                _windowsBtn.hidden = !swLayout.show_linux;
+                if (swLayout.show_linux) {
+                    _windowsBtn.frame = NSMakeRect(swLayout.linux_x, swLayout.linux_y, swLayout.linux_w, 30.0);
+                }
+                _androidBtn.hidden = !swLayout.show_android;
+                if (swLayout.show_android) {
+                    _androidBtn.frame = NSMakeRect(swLayout.android_x, swLayout.android_y, swLayout.android_w, 30.0);
+                }
+                _switchCard.frame = NSMakeRect(rightX, rightY, kInnerWidth, swLayout.card_height);
+                rightY += swLayout.card_height;
+            }
+
+            if (rightCount++) rightY += 8.0;
+            _expandToggleBtn.hidden = NO;
+            _expandToggleBtn.text = LPop(@"panel.expand.less");
+            _expandToggleBtn.symbolName = @"chevron.up";
+            _expandToggleBtn.frame = NSMakeRect(rightX, rightY, kInnerWidth, 28.0);
+            [_expandToggleBtn setNeedsDisplay:YES];
+            rightY += 28.0;
+
+            _emptyHintCard.hidden = YES;
+            bodyH = MAX(leftY, rightY);
+        } else {
+            CGFloat y = 0.0;
+            unsigned visibleSections = 0;
+
+            _computeRow.hidden = !_prefs.showPanelCompute;
+            if (_prefs.showPanelCompute) {
+                CGFloat computeH = _expandAllDetails ? 162.0 : 88.0;
+                _cpuDetailGroup.hidden = !_expandAllDetails;
+                _memDetailGroup.hidden = !_expandAllDetails;
+                _computeRow.frame = NSMakeRect(0, y, kInnerWidth, computeH);
+                _cpuCard.frame = NSMakeRect(0, 0, kTileWidth, computeH);
+                _memCard.frame = NSMakeRect(kTileWidth + kTileGap, 0, kTileWidth, computeH);
+                y += computeH;
+                ++visibleSections;
+            }
+
+            _thermalCard.hidden = !_prefs.showPanelThermal;
+            if (_prefs.showPanelThermal) {
+                if (visibleSections++) y += 8.0;
+                CGFloat thH = _expandAllDetails ? 162.0 : 76.0;
+                _thermalDetailGroup.hidden = !_expandAllDetails;
+                _thermalCard.frame = NSMakeRect(0, y, kInnerWidth, thH);
+                y += thH;
+            }
+
+            _netCard.hidden = !_prefs.showPanelNetwork;
+            if (_prefs.showPanelNetwork) {
+                if (visibleSections++) y += 8.0;
+                CGFloat netH = _expandAllDetails ? 120.0 : 78.0;
+                _netDetailGroup.hidden = !_expandAllDetails;
+                _netCard.frame = NSMakeRect(0, y, kInnerWidth, netH);
+                y += netH;
+            }
+
+            _powerCard.hidden = !_prefs.showPanelPower;
+            if (_prefs.showPanelPower) {
+                if (visibleSections++) y += 8.0;
+                _powerQuickGroup.hidden = !_hasPianoPower;
+                CGFloat pwrH = _expandAllDetails ? (basePwrH + pwrDetailH) : basePwrH;
+                _powerDetailGroup.hidden = !_expandAllDetails;
+                _powerDetailGroup.frame = NSMakeRect(0, basePwrH, kInnerWidth, pwrDetailH);
+                _powerCard.frame = NSMakeRect(0, y, kInnerWidth, pwrH);
+                y += pwrH;
+            }
+
+            _hwCard.hidden = !_expandAllDetails;
+            if (_expandAllDetails) {
+                if (visibleSections++) y += 8.0;
+                _hwCard.frame = NSMakeRect(0, y, kInnerWidth, 94.0);
+                y += 94.0;
+            }
+
             if (visibleSections++) y += 8.0;
-            CGFloat netH = _expandAllDetails ? 120.0 : 78.0;
-            _netDetailGroup.hidden = !_expandAllDetails;
-            _netCard.frame = NSMakeRect(0, y, kInnerWidth, netH);
-            y += netH;
+            _expandToggleBtn.hidden = NO;
+            _expandToggleBtn.text = LPop(_expandAllDetails ? @"panel.expand.less" : @"panel.expand.more");
+            _expandToggleBtn.symbolName = _expandAllDetails ? @"chevron.up" : @"chevron.down";
+            _expandToggleBtn.frame = NSMakeRect(0, y, kInnerWidth, 28.0);
+            [_expandToggleBtn setNeedsDisplay:YES];
+            y += 28.0;
+
+            _switchCard.hidden = !showSwitchCard;
+            if (showSwitchCard) {
+                if (visibleSections++) y += 8.0;
+                _pendingBanner.hidden = !hasPending;
+                _windowsBtn.hidden = !swLayout.show_linux;
+                if (swLayout.show_linux) {
+                    _windowsBtn.frame = NSMakeRect(swLayout.linux_x, swLayout.linux_y, swLayout.linux_w, 30.0);
+                }
+                _androidBtn.hidden = !swLayout.show_android;
+                if (swLayout.show_android) {
+                    _androidBtn.frame = NSMakeRect(swLayout.android_x, swLayout.android_y, swLayout.android_w, 30.0);
+                }
+                _switchCard.frame = NSMakeRect(0, y, kInnerWidth, swLayout.card_height);
+                y += swLayout.card_height;
+            }
+
+            _emptyHintCard.hidden = (visibleSections > 1 || _expandAllDetails || showSwitchCard);
+            if (!_emptyHintCard.hidden) {
+                _emptyHintCard.frame = NSMakeRect(0, y + 8.0, kInnerWidth, 58.0);
+                y += 66.0;
+            }
+
+            bodyH = y;
         }
 
-        _powerCard.hidden = !_prefs.showPanelPower;
-        if (_prefs.showPanelPower) {
-            if (visibleSections++) y += 8.0;
-            CGFloat pwrH = _expandAllDetails ? 181.0 : 106.0;
-            _powerDetailGroup.hidden = !_expandAllDetails;
-            _powerCard.frame = NSMakeRect(0, y, kInnerWidth, pwrH);
-            y += pwrH;
-        }
-
-        _hwCard.hidden = !_expandAllDetails;
-        if (_expandAllDetails) {
-            if (visibleSections++) y += 8.0;
-            CGFloat hwH = 94.0;
-            _hwCard.frame = NSMakeRect(0, y, kInnerWidth, hwH);
-            y += hwH;
-        }
-
-        if (visibleSections++) y += 8.0;
-        _expandToggleBtn.hidden = NO;
-        _expandToggleBtn.text = LPop(_expandAllDetails ? @"panel.expand.less" : @"panel.expand.more");
-        _expandToggleBtn.symbolName = _expandAllDetails ? @"chevron.up" : @"chevron.down";
-        _expandToggleBtn.frame = NSMakeRect(0, y, kInnerWidth, 28.0);
-        [_expandToggleBtn setNeedsDisplay:YES];
-        y += 28.0;
-
-        _emptyHintCard.hidden = (visibleSections > 1 || _expandAllDetails);
-        if (!_emptyHintCard.hidden) {
-            _emptyHintCard.frame = NSMakeRect(0, y + 8.0, kInnerWidth, 58.0);
-            y += 66.0;
-        }
-
-        bodyH = y;
-        _dashboardGroup.frame = NSMakeRect(kPadX, contentTop, kInnerWidth, bodyH);
+        _dashboardGroup.frame = NSMakeRect(0, 0, contentW, bodyH);
     }
 
-    CGFloat totalH = contentTop + bodyH + 12.0;
-    NSSize targetSize = NSMakeSize(kPopoverWidth, totalH);
+    BOOL modeChanged = (_lastLayoutCustomize != _customizeMode || _lastLayoutExpanded != _expandAllDetails);
+    _lastLayoutCustomize = _customizeMode;
+    _lastLayoutExpanded = _expandAllDetails;
+
+    CGFloat screenCapH = 900.0;
+    if (scr && scr.visibleFrame.size.height > 320.0) {
+        screenCapH = floor(scr.visibleFrame.size.height - 28.0);
+    }
+    CGFloat fullH = contentTop + bodyH + 12.0;
+    CGFloat totalH = _customizeMode ? fullH : MIN(fullH, screenCapH);
+    if (!_customizeMode) {
+        CGFloat scrollH = MAX(120.0, totalH - contentTop - 12.0);
+        _dashboardScroll.frame = NSMakeRect(kPadX, contentTop, contentW, scrollH);
+        _dashboardScroll.hasVerticalScroller = (fullH > totalH + 1.0);
+        if (modeChanged || !_dashboardScroll.hasVerticalScroller) {
+            [_dashboardScroll.contentView scrollToPoint:NSZeroPoint];
+        }
+        [_dashboardScroll reflectScrolledClipView:_dashboardScroll.contentView];
+    }
+    NSSize targetSize = NSMakeSize(popW, totalH);
     // Let NSPopover resize both its window and content view; mutating _effectView size first
-    // leaves NSPopover believing the size already matches, so expanding clips the top.
+    // or manually overriding _NSPopoverWindow.frame fights AppKit's popover frame insets and
+    // clips the top header or right column on macOS 27.3.
     self.preferredContentSize = targetSize;
     if (self.owningPopover) {
-        self.owningPopover.contentSize = targetSize;
+        if (fabs(self.owningPopover.contentSize.width - targetSize.width) > 0.5 ||
+            fabs(self.owningPopover.contentSize.height - targetSize.height) > 0.5) {
+            self.owningPopover.contentSize = targetSize;
+        }
     } else {
         [_effectView setFrameSize:targetSize];
     }
@@ -1683,25 +2061,55 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
 
 #pragma mark - Live Telemetry Updates
 
-- (void)updateReleaseState:(PianoUpdateState)state latestVersion:(NSString *)latestVersion {
-    _updateState = state;
-    _latestVersion = [latestVersion copy];
-    if (self.isViewLoaded) {
-        [self refreshVersionPill];
+- (void)updateBootSwitchHaveWindows:(BOOL)haveWindows
+                        haveAndroid:(BOOL)haveAndroid
+                        pendingNext:(NSString *)pendingNext {
+    BOOL inventoryChanged = (_haveWindows != haveWindows || _haveAndroid != haveAndroid);
+    BOOL pendingChanged = ((_pendingNext ?: @"") != (pendingNext ?: @"")) &&
+                          ![(_pendingNext ?: @"") isEqualToString:(pendingNext ?: @"")];
+    _haveWindows = haveWindows;
+    _haveAndroid = haveAndroid;
+    _pendingNext = [pendingNext copy];
+    if (!self.isViewLoaded) return;
+    [self refreshBootSwitchCard];
+    if (inventoryChanged || pendingChanged) {
+        [self relayoutPopover];
     }
+}
+
+- (void)refreshBootSwitchCard {
+    if (!_switchCard) return;
+    if (_pendingNext.length > 0) {
+        _pendingLabel.stringValue = [NSString stringWithFormat:LPop(@"panel.switch.pending"),
+                                     localizedBootTargetName(_pendingNext)];
+        CGFloat cancelW = MAX(52.0, [_pendingCancelPill fittedWidth]);
+        _pendingCancelPill.frame = NSMakeRect((kInnerWidth - 24.0) - cancelW, 2.0, cancelW, 20.0);
+        [_pendingCancelPill setNeedsDisplay:YES];
+    }
+
+    _windowsBtn.enabled = _haveWindows;
+    _windowsBtn.text = LPop(@"panel.switch.windows");
+    [_windowsBtn setNeedsDisplay:YES];
+
+    _androidBtn.enabled = _haveAndroid;
+    _androidBtn.text = LPop(@"panel.switch.android");
+    [_androidBtn setNeedsDisplay:YES];
 }
 
 - (void)updateWithCpu:(PianoCpuSample)cpu
          cpuSparkline:(const double *)cpuHistory
              cpuCount:(unsigned)cpuCount
                memory:(PianoMemSample)mem
+              thermal:(PianoThermalSample)thermal
               details:(PianoMenuDetails)details
               network:(PianoNetSample)net
           rxSparkline:(const double *)rxHistory
           txSparkline:(const double *)txHistory
              netCount:(unsigned)netCount
                 power:(PianoPowerSample)power
-         thermalState:(NSProcessInfoThermalState)thermalState {
+         thermalState:(NSProcessInfoThermalState)thermalState
+            axTrusted:(BOOL)axTrusted
+   alignedWindowCount:(NSUInteger)alignedWindowCount {
     if (!self.isViewLoaded) return;
 
     // 1. CPU Tile + Expanded Telemetry
@@ -1821,6 +2229,9 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
         _memKvAvailSwapVal.stringValue = @"--";
     }
 
+    // 2.5 Thermal & Performance Tier Card
+    [self refreshThermalCardWithThermal:thermal axTrusted:axTrusted alignedWindowCount:alignedWindowCount];
+
     // 3. Live Network Card + Expanded Interface/Packet Rows
     char rxBuf[24] = "0 KB/s";
     char txBuf[24] = "0 KB/s";
@@ -1898,22 +2309,72 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     [self refreshHardwareCardWithDetails:details];
 }
 
+- (void)refreshThermalCardWithThermal:(PianoThermalSample)t
+                            axTrusted:(BOOL)axTrusted
+                   alignedWindowCount:(NSUInteger)alignedWindowCount {
+    NSString *prof = t.activeProfile[0] ? [NSString stringWithUTF8String:t.activeProfile] : @"balanced";
+    _activeProfile = prof;
+
+    _profCoolBtn.pillStyle = [prof isEqualToString:@"cool"] ? PianoPillStyleAccentSolid : PianoPillStyleNeutral;
+    _profBalBtn.pillStyle  = [prof isEqualToString:@"balanced"] ? PianoPillStyleAccentSolid : PianoPillStyleNeutral;
+    _profPerfBtn.pillStyle = [prof isEqualToString:@"performance"] ? PianoPillStyleAccentSolid : PianoPillStyleNeutral;
+    [_profCoolBtn setNeedsDisplay:YES];
+    [_profBalBtn setNeedsDisplay:YES];
+    [_profPerfBtn setNeedsDisplay:YES];
+
+    BOOL isHot = (strcmp(t.thermalState, "normal") != 0 || t.socPeakC >= 82.0 || (t.skinValid && t.skinC >= 41.0));
+    BOOL isWarm = (!isHot && (t.socPeakC >= 68.0 || (t.skinValid && t.skinC >= 37.5)));
+    double skinDisp = t.skinValid ? t.skinC : t.battC;
+    if (strcmp(t.thermalState, "normal") != 0) {
+        _thermalStatusPill.text = [NSString stringWithFormat:LPop(@"panel.thermal.statusHot"), t.thermalState];
+        _thermalStatusPill.pillStyle = PianoPillStyleAccentSolid;
+        _thermalCardSym.contentTintColor = [NSColor systemRedColor];
+    } else if (isWarm) {
+        _thermalStatusPill.text = [NSString stringWithFormat:LPop(@"panel.thermal.statusWarm"), skinDisp];
+        _thermalStatusPill.pillStyle = PianoPillStyleAccentSubtle;
+        _thermalCardSym.contentTintColor = [NSColor systemOrangeColor];
+    } else {
+        _thermalStatusPill.text = [NSString stringWithFormat:LPop(@"panel.thermal.statusNormal"), skinDisp];
+        _thermalStatusPill.pillStyle = PianoPillStyleFastCharge;
+        _thermalCardSym.contentTintColor = [NSColor systemGreenColor];
+    }
+    CGFloat stW = MIN(164.0, [_thermalStatusPill fittedWidth]);
+    _thermalStatusPill.frame = NSMakeRect(kInnerWidth - 12.0 - stW, 9.0, stW, 18.0);
+    [_thermalStatusPill setNeedsDisplay:YES];
+
+    _thKvGpuVal.stringValue = [NSString stringWithFormat:@"%.1f°C · 上限 %d MHz · 底频 %d",
+                               t.gpuC, t.gpuCapMhz ?: t.gpuMaxAvailMhz, t.gpuInputFloorMhz];
+    _thKvBoardVal.stringValue = [NSString stringWithFormat:@"壳 %.1f°C · 电池 %.1f°C · XO %.1f°C",
+                                 skinDisp, t.battC, t.xoC];
+    _thKvGovVal.stringValue = [NSString stringWithFormat:@"%@ · %@ · %@",
+                               t.schedutilActive ? @"Schedutil" : @"WALT",
+                               t.fastChannelActive ? @"FastChannel" : @"SCMI",
+                               t.gpuDeadlineBoost ? @"截止期加速" : @"常规"];
+
+    if (_prefs.autoAlignEvenHeight && axTrusted) {
+        _alignTogglePill.text = [NSString stringWithFormat:LPop(@"panel.thermal.alignOn"), (unsigned long)alignedWindowCount];
+        _alignTogglePill.pillStyle = PianoPillStyleAccentSubtle;
+    } else if (_prefs.autoAlignEvenHeight && !axTrusted) {
+        _alignTogglePill.text = LPop(@"panel.thermal.alignNeedAx");
+        _alignTogglePill.pillStyle = PianoPillStyleNeutral;
+    } else {
+        _alignTogglePill.text = LPop(@"panel.thermal.alignOff");
+        _alignTogglePill.pillStyle = PianoPillStyleNeutral;
+    }
+    [_alignTogglePill setNeedsDisplay:YES];
+}
+
 - (void)refreshHardwareCardWithDetails:(PianoMenuDetails)details {
     if (details.gpuValid) {
         NSString *gpuStr = (details.gpuMaxMhz > 0 && details.gpuCeilingMhz > 0 && details.gpuCeilingMhz < details.gpuMaxMhz)
-            ? [NSString stringWithFormat:@"Adreno 830 · %u/%u MHz", details.gpuCeilingMhz, details.gpuMaxMhz]
-            : [NSString stringWithFormat:@"Adreno 830 · %u MHz", details.gpuCeilingMhz ?: details.gpuMaxMhz];
+            ? [NSString stringWithFormat:@"Adreno 830 · %u/%u MHz · Metal V2", details.gpuCeilingMhz, details.gpuMaxMhz]
+            : [NSString stringWithFormat:@"Adreno 830 · %u MHz · Metal V2", details.gpuCeilingMhz ?: details.gpuMaxMhz];
         if (details.gpuIrqActive) {
             gpuStr = [gpuStr stringByAppendingString:@" · IRQ"];
         }
-        if (details.metalV2Valid) {
-            gpuStr = [gpuStr stringByAppendingString:(details.metalV2Enabled ? @" · V2" : @" · V1")];
-        }
         _hwKvGfxVal.stringValue = gpuStr;
     } else {
-        _hwKvGfxVal.stringValue = details.metalV2Valid
-            ? (details.metalV2Enabled ? @"Adreno 830 · V2" : @"Adreno 830 · V1")
-            : @"Adreno 830";
+        _hwKvGfxVal.stringValue = @"Adreno 830 · Metal V2";
     }
 
     NSMutableArray<NSString *> *ufsParts = [NSMutableArray arrayWithCapacity:3];
@@ -1952,18 +2413,55 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     } else {
         _hwKvSysVal.stringValue = @"--";
     }
-    if (details.lastResetUsbStep) {
-        // The step number and whether the kernel panicked: what a report of the reset needs (the log has the whole line).
-        NSString *reset = [NSString stringWithFormat:LPop((details.lastResetUsbStep & 0x80) ? @"panel.hw.usbResetPanicFmt"
-                                                                                            : @"panel.hw.usbResetFmt"),
-                           details.lastResetUsbStep & 0x3f];
-        _hwKvSysVal.stringValue = [NSString stringWithFormat:@"%@ · %@", _hwKvSysVal.stringValue, reset];
+}
+
+static NSString *formatCompactPdos(const char *raw) {
+    if (!raw || raw[0] == '\0') return @"未读取";
+    NSString *s = [NSString stringWithUTF8String:raw] ?: @"";
+    NSArray<NSString *> *parts = [s componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@",:; \n"]];
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    for (NSString *tok in parts) {
+        if (tok.length == 0) continue;
+        NSRange at = [tok rangeOfString:@"@"];
+        if (at.location != NSNotFound && at.location > 0) {
+            NSString *vStr = [tok substringToIndex:at.location];
+            NSString *aStr = [tok substringFromIndex:at.location + 1];
+            if ([vStr rangeOfString:@"-"].location == NSNotFound) {
+                double v = [vStr doubleValue];
+                double a = [aStr doubleValue];
+                if (v >= 1000.0) v /= 1000.0;
+                if (a >= 100.0) a /= 1000.0;
+                if (v > 0.0 && a > 0.0) {
+                    [out addObject:[NSString stringWithFormat:@"%.0fV@%.1fA", v, a]];
+                    continue;
+                }
+            } else {
+                [out addObject:tok];
+                continue;
+            }
+        }
+        if ([tok rangeOfString:@"pps" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+            [tok rangeOfString:@"mv" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+            [tok rangeOfString:@"ma" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+            [tok rangeOfString:@"-"].location != NSNotFound) {
+            [out addObject:tok];
+        }
     }
+    if (out.count == 0) return truncateComposedString(s, 34);
+    return truncateComposedString([out componentsJoinedByString:@" · "], 38);
 }
 
 - (void)refreshPowerCardWithPower:(PianoPowerSample)power
                           details:(PianoMenuDetails)details
                      thermalState:(NSProcessInfoThermalState)thermalState {
+    if (power.pianoPowerPresent != _hasPianoPower) {
+        _hasPianoPower = power.pianoPowerPresent;
+        [self relayoutPopover];
+    }
+    if (power.pianoPowerPresent) {
+        _lastChargeMode = (power.chargeMode <= 2) ? power.chargeMode : 2;
+    }
+
     _thermalDot.dotColor = thermalDotColor(thermalState);
     NSString *thStateText = localizedThermalLabel(thermalState);
     if (power.temperatureValid) {
@@ -1974,19 +2472,9 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     }
     CGFloat rightEdge = kInnerWidth - 12.0;
     CGFloat thW = MIN(184.0, ceil([_thermalLabel sizeThatFits:NSMakeSize(CGFLOAT_MAX, 20.0)].width) + 2.0);
-    _thermalLabel.frame = NSMakeRect(rightEdge - thW, 53.0, thW, 16.0);
-    _thermalDot.frame = NSMakeRect(NSMinX(_thermalLabel.frame) - 9.0, 57.5, 6.5, 6.5);
-    _powerTimeLabel.frame = NSMakeRect(12.0, 53.0, MAX(104.0, NSMinX(_thermalDot.frame) - 16.0), 16.0);
-
-    // CPU temperature comes from PianoThermal's TemperaturesDeciC (cpu0/cpu1 max);
-    // the speed-limit column falls back to 100 since this tree publishes no such key.
-    NSString *thermText = details.cpuTempValid
-        ? [NSString stringWithFormat:LPop(@"panel.power.val.therm"),
-           details.cpuTempC,
-           details.speedLimitValid ? details.cpuSpeedLimitPct : 100u,
-           thStateText]
-        : thStateText;
-    _powerKvThermVal.stringValue = thermText;
+    _thermalLabel.frame = NSMakeRect(rightEdge - thW, 51.0, thW, 16.0);
+    _thermalDot.frame = NSMakeRect(NSMinX(_thermalLabel.frame) - 9.0, 55.5, 6.5, 6.5);
+    _powerTimeLabel.frame = NSMakeRect(12.0, 51.0, MAX(104.0, NSMinX(_thermalDot.frame) - 16.0), 16.0);
 
     if (!power.valid) {
         _powerStateLabel.stringValue = LPop(@"panel.power.unavailable");
@@ -1996,18 +2484,79 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
         [_powerBarView setNeedsDisplay:YES];
         _powerTimeLabel.stringValue = @"--";
         _powerKvInVal.stringValue = @"--";
-        _powerKvProtoVal.stringValue = @"--";
         _powerKvBattSysVal.stringValue = @"--";
         return;
     }
 
+    _powerBadgePill.hidden = NO;
+    double inW = (double)power.systemPowerInMw / 1000.0;
+    if (inW <= 0.05 && power.online && power.batteryPowerMw > 0) {
+        inW = (double)power.batteryPowerMw / 1000.0;
+    }
+    double loadW = power.systemLoadMw > 0
+        ? (double)power.systemLoadMw / 1000.0
+        : fabs((double)power.batteryPowerMw) / 1000.0;
+    double battW = (double)power.batteryPowerMw / 1000.0;
+
+    // Push live wattage sparkline samples (primary=Input W, secondary=Battery charge W)
+    unsigned inCnt = _powerHistoryCount;
+    unsigned btCnt = _powerHistoryCount;
+    piano_sparkline_push(_powerInHistory, kPianoSparklineCap, &inCnt, power.online ? inW : loadW);
+    piano_sparkline_push(_powerBattHistory, kPianoSparklineCap, &btCnt, battW > 0.0 ? battW : 0.0);
+    _powerHistoryCount = inCnt;
+    double pInPeak = piano_sparkline_peak(_powerInHistory, _powerHistoryCount, 12.0);
+    double pBtPeak = piano_sparkline_peak(_powerBattHistory, _powerHistoryCount, 12.0);
+    [_powerSparkView setPrimarySamples:_powerInHistory
+                             secondary:_powerBattHistory
+                                 count:_powerHistoryCount
+                              maxScale:(pInPeak >= pBtPeak ? pInPeak : pBtPeak)];
+
+    // Highlight active bypass / charge-limit button
+    BOOL isBypass80 = power.healthEnabled && power.healthStopPct <= 85;
+    BOOL isInhibit = (power.healthInhibitSec > 0);
+    BOOL isFull = !power.healthEnabled && !isInhibit;
+    _bypass80Btn.pillStyle = isBypass80 ? PianoPillStyleAccentSolid : PianoPillStyleNeutral;
+    _inhibit3mBtn.pillStyle = isInhibit ? PianoPillStyleAccentSolid : PianoPillStyleNeutral;
+    _inhibit3mBtn.text = isInhibit
+        ? [NSString stringWithFormat:@"停充 %us", power.healthInhibitSec]
+        : @"停充 3 分钟";
+    _chargeFullBtn.pillStyle = isFull ? PianoPillStyleFastCharge : PianoPillStyleNeutral;
+    [_bypass80Btn setNeedsDisplay:YES];
+    [_inhibit3mBtn setNeedsDisplay:YES];
+    [_chargeFullBtn setNeedsDisplay:YES];
+
     NSString *rawDesc = power.adapterDescription[0] != '\0'
         ? [NSString stringWithUTF8String:power.adapterDescription] : @"";
+    BOOL isPpsSuper = power.online && !power.healthHold &&
+        (power.cpSwitching ||
+         power.pdProtocol == 2 ||
+         power.hvPps ||
+         power.mippsVerified ||
+         power.effectiveType == 11 || power.effectiveType == 12 ||
+         (power.chargePathName[0] != '\0' && strcasestr(power.chargePathName, "PPS") != NULL) ||
+         (rawDesc.length > 0 && [rawDesc rangeOfString:@"PPS" options:NSCaseInsensitiveSearch].location != NSNotFound));
+    BOOL isPdFast = power.online && !power.healthHold && !isPpsSuper &&
+        (power.pdProtocol == 1 ||
+         power.pdActive ||
+         power.hvQc ||
+         power.effectiveType == 10 ||
+         (power.effectiveType >= 5 && power.effectiveType <= 8) ||
+         (power.chargePathName[0] != '\0' &&
+          (strcasestr(power.chargePathName, "PD") != NULL ||
+           strcasestr(power.chargePathName, "QC") != NULL)) ||
+         (rawDesc.length > 0 &&
+          ([rawDesc rangeOfString:@"PD" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+           [rawDesc rangeOfString:@"QC" options:NSCaseInsensitiveSearch].location != NSNotFound)));
+    BOOL isFast = isPpsSuper || isPdFast;
 
     NSString *battSym = @"battery.100percent";
     NSColor *gaugeColor = [NSColor systemGreenColor];
-    if (power.charging) {
+    if (power.healthHold) {
+        battSym = @"powerplug.fill";
+        gaugeColor = [NSColor systemBlueColor];
+    } else if (power.charging) {
         battSym = @"battery.100percent.bolt";
+        gaugeColor = isFast ? [NSColor systemMintColor] : [NSColor systemGreenColor];
     } else if (power.online) {
         battSym = @"powerplug";
         gaugeColor = [NSColor systemGreenColor];
@@ -2032,8 +2581,8 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     _powerSymbolView.image = bImg;
     _powerSymbolView.contentTintColor = gaugeColor;
 
-    if (!power.sourceKnown) {
-        _powerStateLabel.stringValue = [NSString stringWithFormat:@"%d%%", power.percent];
+    if (power.healthHold) {
+        _powerStateLabel.stringValue = [NSString stringWithFormat:@"%d%% · 旁路供电中", power.percent];
     } else if (power.charging) {
         _powerStateLabel.stringValue = [NSString stringWithFormat:LPop(@"panel.power.charging"), power.percent];
     } else if (power.online && power.fullyCharged) {
@@ -2044,127 +2593,123 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
         _powerStateLabel.stringValue = [NSString stringWithFormat:LPop(@"panel.power.battery"), power.percent];
     }
 
-    // Badge: live input wattage + charge path when PianoPower telemetry is present,
-    // bypass indicator when held at SOC limit, else adapter description.
-    NSString *rawPath = power.chargePathName[0] != '\0'
-        ? [NSString stringWithUTF8String:power.chargePathName] : @"";
-    NSString *pathStr = [rawPath isEqualToString:@"none"] ? @"" : rawPath;
-    if (power.online && power.healthHold) {
-        _powerBadgePill.hidden = NO;
-        _powerBadgePill.symbolName = @"powerplug.fill";
-        _powerBadgePill.pillStyle = PianoPillStyleAccentSubtle;
-        _powerBadgePill.text = LPop(@"panel.power.externalSub");
-    } else if (power.online && power.pianoPowerPresent && (power.inputMw > 0 || pathStr.length > 0)) {
-        _powerBadgePill.hidden = NO;
-        _powerBadgePill.symbolName = (power.cpSwitching || power.hvPps || power.pdProtocol == 2 || power.mippsVerified)
-            ? @"bolt.fill" : @"bolt";
-        _powerBadgePill.pillStyle = (power.cpSwitching || power.hvPps || power.pdProtocol == 2)
-            ? PianoPillStyleAccentSubtle : PianoPillStyleNeutral;
-        if (power.inputMw > 0 && pathStr.length > 0) {
-            _powerBadgePill.text = [NSString stringWithFormat:@"%.1f W · %@", (double)power.inputMw / 1000.0, pathStr];
-        } else if (power.inputMw > 0) {
-            _powerBadgePill.text = [NSString stringWithFormat:@"%.1f W", (double)power.inputMw / 1000.0];
-        } else {
-            _powerBadgePill.text = truncateComposedString(pathStr, 14);
-        }
-    } else if (power.online && rawDesc.length) {
-        _powerBadgePill.hidden = NO;
-        _powerBadgePill.symbolName = @"bolt.fill";
-        _powerBadgePill.pillStyle = PianoPillStyleNeutral;
-        _powerBadgePill.text = truncateComposedString(rawDesc, 10);
+    if (power.online) {
+        NSString *tag = power.cpSwitching ? @"⚡⚡ 直充"
+                      : (isPpsSuper ? @"⚡⚡ PPS 快充"
+                      : (isPdFast ? @"PD 快充" : @"慢充"));
+        double displayW = inW > 0.05 ? inW : (double)power.adapterWatts;
+        NSString *wStr = displayW >= 10.0
+            ? [NSString stringWithFormat:@"%.0f W", displayW]
+            : [NSString stringWithFormat:@"%.1f W", displayW];
+        _powerBadgePill.symbolName = isPpsSuper ? nil : (isPdFast ? @"bolt.fill" : @"bolt");
+        _powerBadgePill.text = [NSString stringWithFormat:@"%@ · %@", tag, wStr];
+        _powerBadgePill.pillStyle = isFast ? PianoPillStyleFastCharge : PianoPillStyleNeutral;
     } else {
-        _powerBadgePill.hidden = YES;
+        NSString *wStr = loadW >= 10.0
+            ? [NSString stringWithFormat:@"%.0f W", loadW]
+            : [NSString stringWithFormat:@"%.1f W", loadW];
+        _powerBadgePill.symbolName = nil;
+        _powerBadgePill.text = [NSString stringWithFormat:LPop(@"panel.power.drawBadge"), wStr];
+        _powerBadgePill.pillStyle = PianoPillStyleNeutral;
     }
-    CGFloat badgeW = _powerBadgePill.hidden ? 0.0 : MIN(168.0, [_powerBadgePill fittedWidth]);
+    CGFloat badgeW = MIN(148.0, [_powerBadgePill fittedWidth]);
     _powerBadgePill.frame = NSMakeRect(rightEdge - badgeW, 10.0, badgeW, 18.0);
     [_powerBadgePill setNeedsDisplay:YES];
-    _powerStateLabel.frame = NSMakeRect(34.0, 10.0,
-                                        MAX(108.0, _powerBadgePill.hidden ? (rightEdge - 38.0)
-                                                                          : (NSMinX(_powerBadgePill.frame) - 38.0)),
-                                        18.0);
+    _powerStateLabel.frame = NSMakeRect(34.0, 10.0, MAX(108.0, NSMinX(_powerBadgePill.frame) - 38.0), 18.0);
 
-    _powerBarView.barColor = power.healthHold ? [NSColor systemBlueColor] : gaugeColor;
+    _powerBarView.barColor = gaugeColor;
     _powerBarView.primaryFraction = piano_clamp_percent((double)power.percent) / 100.0;
     _powerBarView.secondaryFraction = 0.0;
     [_powerBarView setNeedsDisplay:YES];
 
-    double inW = power.inputMw > 0 ? (double)power.inputMw / 1000.0 : 0.0;
-    BOOL hasPianoBatt = power.pianoPowerPresent && (power.batteryMw != 0 || power.pack0Valid || power.pack1Valid);
-    double battW = hasPianoBatt
-        ? (double)power.batteryMw / 1000.0
-        : ((double)power.voltageMv * (double)power.amperageMa) / 1e6;
-    double eff = power.cpSwitching ? 0.96 : 0.90;
-    double sysW = (power.online && inW > 0.0) ? MAX(0.0, inW * eff - battW) : fabs(battW);
-    NSString *battSign = battW > 0.05 ? @"+" : (battW < -0.05 ? @"-" : @"");
-
+    NSString *sign = battW > 0.05 ? @"+" : (battW < -0.05 ? @"-" : @"");
     NSString *timeStr = nil;
-    if (!power.sourceKnown) {
-        timeStr = LPop(@"panel.power.unknown");
-    } else if (power.online && power.healthHold && power.pianoPowerPresent) {
-        unsigned holdPct = power.chargeLimitStop > 0 ? power.chargeLimitStop : (unsigned)MAX(0, power.percent);
-        timeStr = [NSString stringWithFormat:LPop(@"panel.power.sub.bypassLoad"),
-                   holdPct, sysW];
-    } else if (power.online && power.pianoPowerPresent && inW > 0.0) {
-        timeStr = [NSString stringWithFormat:LPop(@"panel.power.sub.onlineLoad"),
-                   sysW, battSign, fabs(battW)];
-    } else if (power.charging) {
-        timeStr = formatTimeRemaining(power.timeToFullMin, YES) ?: LPop(@"panel.power.chargingSub");
+    if (power.healthHold) {
+        timeStr = [NSString stringWithFormat:@"旁路 %u%% · 整机功耗 %.1f W", power.healthStopPct, loadW];
     } else if (power.online) {
-        timeStr = LPop(@"panel.power.externalSub");
-    } else if (sysW >= 0.1) {
-        NSString *rem = formatTimeRemaining(power.timeToEmptyMin, NO);
-        timeStr = rem
-            ? [NSString stringWithFormat:@"%@ · %@",
-               [NSString stringWithFormat:LPop(@"panel.power.sub.batteryLoad"), sysW], rem]
-            : [NSString stringWithFormat:LPop(@"panel.power.sub.batteryLoad"), sysW];
+        timeStr = [NSString stringWithFormat:@"整机功耗 %.1f W · 电芯 %@%.1f W", loadW, sign, fabs(battW)];
     } else {
         timeStr = formatTimeRemaining(power.timeToEmptyMin, NO) ?: LPop(@"panel.power.batterySub");
     }
     _powerTimeLabel.stringValue = timeStr;
-    [self syncPowerModeControl];
 
-    // Row 1: dual-pack telemetry when PianoPower publishes Pack0/Pack1, else AppleSmartBattery V·A.
-    if (power.pack0Valid && power.pack1Valid) {
-        _powerKvInVal.stringValue = [NSString stringWithFormat:@"%.2fV/%+.2fA · %.2fV/%+.2fA",
-            (double)power.pack0Mv / 1000.0, (double)power.pack0Ma / 1000.0,
-            (double)power.pack1Mv / 1000.0, (double)power.pack1Ma / 1000.0];
+    if (power.online) {
+        double v = (double)power.systemVoltageInMv / 1000.0;
+        double a = (double)power.systemCurrentInMa / 1000.0;
+        _powerKvInKey.stringValue = LPop(@"panel.power.kv.input");
+        _powerKvInVal.stringValue = [NSString stringWithFormat:@"%.2f V · %.2f A · %.1f W", v, a, inW];
     } else {
-        _powerKvInVal.stringValue = power.voltageMv > 0
-            ? [NSString stringWithFormat:@"%.2f V · %.2f A",
-               (double)power.voltageMv / 1000.0, fabs((double)power.amperageMa) / 1000.0]
-            : @"--";
+        double v = (double)power.voltageMv / 1000.0;
+        double a = fabs((double)power.amperageMa) / 1000.0;
+        _powerKvInKey.stringValue = LPop(@"panel.power.kv.cell");
+        _powerKvInVal.stringValue = [NSString stringWithFormat:@"%.2f V · %.2f A", v, a];
     }
+    _powerKvBattSysVal.stringValue = [NSString stringWithFormat:LPop(@"panel.power.val.battSys"),
+                                      sign, fabs(battW), loadW];
 
-    // Row 2: live VBUS/IBUS + SC8541/MiPPS status when online, else PianoChargerText.
-    if (power.online && power.pianoPowerPresent && power.vbusMv >= 4000) {
-        if (power.cpSwitching) {
-            NSString *dieStr = power.cpDieTempC > 0.0
-                ? [NSString stringWithFormat:@" · %.0f°C", power.cpDieTempC] : @"";
-            _powerKvProtoVal.stringValue = [NSString stringWithFormat:@"CP %.1fV %.2fA%@%s",
-                (double)(power.cpVbusMv ? power.cpVbusMv : power.vbusMv) / 1000.0,
-                (double)(power.cpIbusMa ? power.cpIbusMa : power.ibusMa) / 1000.0,
-                dieStr,
-                power.mippsVerified ? " · MiPPS" : ""];
+    // ChargeMeter extended rows
+    _powerKvAdapterVal.stringValue = power.adapterModelHint[0]
+        ? [NSString stringWithUTF8String:power.adapterModelHint] : @"--";
+    _powerKvPdoVal.stringValue = formatCompactPdos(power.pdosText);
+
+    if (!power.online) {
+        _powerKvMippsVal.stringValue = power.mippsKeyReady ? @"未连接 · 密钥就绪" : @"未连接";
+        _powerKvMippsVal.textColor = [NSColor tertiaryLabelColor];
+    } else if (power.mippsVerified) {
+        _powerKvMippsVal.stringValue = [NSString stringWithFormat:@"已认证 · 0x%X · 运行 %u",
+                                        power.mippsAdapterId, power.mippsRuns];
+        _powerKvMippsVal.textColor = [NSColor systemMintColor];
+    } else if (power.mippsKeyReady) {
+        if (power.mippsError != 0) {
+            NSString *reason = (power.mippsError == -5) ? @"无PPS/超时" : [NSString stringWithFormat:@"err %d", power.mippsError];
+            _powerKvMippsVal.stringValue = [NSString stringWithFormat:@"未认证 · %@ (运行 %u)", reason, power.mippsRuns];
+        } else if (power.mippsActive) {
+            _powerKvMippsVal.stringValue = @"就绪(10 keys) · 握手中…";
         } else {
-            _powerKvProtoVal.stringValue = [NSString stringWithFormat:@"%.1fV %.2fA · ICL %.1fA%s",
-                (double)power.vbusMv / 1000.0,
-                (double)power.ibusMa / 1000.0,
-                (double)power.appliedIclMa / 1000.0,
-                power.mippsVerified ? " · MiPPS" : ""];
+            _powerKvMippsVal.stringValue = @"未触发 · 当前非 MiPPS 电源";
         }
+        _powerKvMippsVal.textColor = [NSColor secondaryLabelColor];
     } else {
-        _powerKvProtoVal.stringValue = power.chargerText[0] != '\0'
-            ? [NSString stringWithUTF8String:power.chargerText] : @"--";
+        _powerKvMippsVal.stringValue = @"未加载密钥";
+        _powerKvMippsVal.textColor = [NSColor tertiaryLabelColor];
     }
 
-    // Row 3: charge-limit state (AppleSmartBattery PianoCharge* keys).
-    if (!power.chargeLimitKnown) {
-        _powerKvBattSysVal.stringValue = @"--";
-    } else if (power.chargeLimitEnabled) {
-        _powerKvBattSysVal.stringValue = [NSString stringWithFormat:LPop(@"panel.power.val.chargeLimitOn"),
-                                          power.chargeLimitStop, power.chargeLimitResume];
+    NSString *modeName = (power.chargeMode == 2) ? @"PPS优先" : ((power.chargeMode == 1) ? @"9V固定" : @"5V基础");
+    if (!power.cpPresent) {
+        _powerKvCpVal.stringValue = [NSString stringWithFormat:@"未检测到 · %@", modeName];
+    } else if (power.cpSwitching) {
+        if (power.cpVbusMv >= 4000 && power.cpIbusMa > 0) {
+            _powerKvCpVal.stringValue = [NSString stringWithFormat:@"直充中 · %.2fV %.2fA · %.0f°C",
+                                         power.cpVbusMv / 1000.0, power.cpIbusMa / 1000.0, power.cpDieTempC];
+        } else {
+            _powerKvCpVal.stringValue = [NSString stringWithFormat:@"直充运行中 · %@ · 故障 %u", modeName, power.cpFaults];
+        }
+    } else if (power.cpArmed) {
+        _powerKvCpVal.stringValue = [NSString stringWithFormat:@"就绪待机 · %@ · 故障 %u", modeName, power.cpFaults];
     } else {
-        _powerKvBattSysVal.stringValue = LPop(@"panel.power.val.chargeLimitOff");
+        _powerKvCpVal.stringValue = [NSString stringWithFormat:@"未启用 · %@ · 故障 %u", modeName, power.cpFaults];
+    }
+
+    if (power.pack0Valid || power.pack1Valid) {
+        _powerKvPacksVal.stringValue = [NSString stringWithFormat:@"P0 %d%% %.2fV %.0f° · P1 %d%% %.2fV %.0f°",
+                                        power.pack0Soc, power.pack0Mv / 1000.0, power.pack0TempC,
+                                        power.pack1Soc, power.pack1Mv / 1000.0, power.pack1TempC];
+    } else {
+        _powerKvPacksVal.stringValue = @"--";
+    }
+
+    if (power.pianoPowerPresent) {
+        _powerKvLimitsVal.stringValue = [NSString stringWithFormat:@"ICL %u/%u · FCC %u · %.2fV",
+                                         power.appliedIclMa, power.aiclMa, power.appliedFccMa,
+                                         power.floatVoltageMv / 1000.0];
+    } else {
+        NSString *thermText = details.cpuTempValid
+            ? [NSString stringWithFormat:LPop(@"panel.power.val.therm"),
+               details.cpuTempC,
+               details.speedLimitValid ? details.cpuSpeedLimitPct : 100u,
+               thStateText]
+            : thStateText;
+        _powerKvLimitsVal.stringValue = thermText;
     }
 }
 

@@ -52,7 +52,7 @@ DEFINES=(-DPIANO_DEVICE_NAME='"Xiaomi Pad 8 Pro"'
          -DPIANO_PROJECT_REPO='"mccding/Snapdragon8Elite-Hackintosh"'
          -DPIANO_AUTHOR_PILL='"@mccding"'
          -DPIANO_BRANCH='"main"')
-SRCS=("$P/SystemMetrics.m" "$P/UpdateChecker.m" "$P/MenuBarRenderer.m"
+SRCS=("$P/BootSwitch.m" "$P/SystemMetrics.m" "$P/UpdateChecker.m" "$P/MenuBarRenderer.m"
       "$P/StatusPopoverView.m" "$P/main.m")
 FRAMEWORKS=(-framework AppKit -framework Foundation -framework CoreFoundation
             -framework CoreGraphics -framework QuartzCore -framework CoreServices

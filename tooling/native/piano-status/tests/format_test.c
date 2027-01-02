@@ -324,6 +324,21 @@ static void test_suspension_and_popover_debounce(void) {
     assert(!piano_popover_click_debounced(500000000ULL, 900000000ULL, window));
 }
 
+static void test_switch_card_layout(void) {
+    PianoSwitchCardLayout none = piano_compute_switch_layout(false, false, false);
+    assert(!none.show_card && !none.show_linux && !none.show_android && none.card_height == 0.0);
+
+    PianoSwitchCardLayout pending_only = piano_compute_switch_layout(false, false, true);
+    assert(pending_only.show_card && !pending_only.show_linux && !pending_only.show_android && pending_only.card_height == 40.0);
+
+    PianoSwitchCardLayout both = piano_compute_switch_layout(true, true, false);
+    assert(both.show_card && both.show_linux && both.show_android && both.card_height == 48.0);
+    assert(both.linux_w == 152.0 && both.android_w == 152.0 && both.android_x > both.linux_x);
+
+    PianoSwitchCardLayout both_pending = piano_compute_switch_layout(true, true, true);
+    assert(both_pending.show_card && both_pending.card_height == 80.0 && both_pending.linux_y == 41.0);
+}
+
 int main(void) {
     test_net_rate_computation();
     test_net_rate_formatting();
@@ -332,6 +347,7 @@ int main(void) {
     test_rt_iflist2_heterogeneous_records();
     test_bar_layer_commit_plan();
     test_suspension_and_popover_debounce();
+    test_switch_card_layout();
     puts("format_test: passed");
     return 0;
 }

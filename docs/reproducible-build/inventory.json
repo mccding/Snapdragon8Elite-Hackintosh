@@ -3515,7 +3515,7 @@
     {
       "path": "tooling/native/piano-status/Info.plist",
       "old_sha256": "a05849698a3eac6f2098ae9262c108495b046becb419f30843c3dd45567cc5c6",
-      "new_sha256": "b36e3c147f597ac3de883ce53e10a08cc6fdc265898b6bbc4304f2f377bbcbfc",
+      "new_sha256": "17d7928e4a15c2aaa486c14c0572820062d40c1052429254f4525472a8cdeef1",
       "source": "release/pr-16-20-31",
       "class": "A",
       "status": "committed"
@@ -3523,7 +3523,7 @@
     {
       "path": "tooling/native/piano-status/StatusPopoverView.m",
       "old_sha256": "a0f1359ae844f1b8ef7c3d9fddcca4d2da0c19da31b2b63acc324897f219a9a9",
-      "new_sha256": "2ff7184c4224bf8a44cecc686e3bc4dddbb1a6ec28fbef8d74e866808277d8f9",
+      "new_sha256": "e7f40a0b902fd908a0d2afd0fbfe36f70ddb4f46476933870c24d0c6d8d46342",
       "source": "release/pr-16-20-31",
       "class": "A",
       "status": "committed"
@@ -3531,7 +3531,7 @@
     {
       "path": "tooling/native/piano-status/SystemMetrics.m",
       "old_sha256": "4bfa2cc3c6cf48b76e8b957f6e3486e103221022bff47ca954795a9f38ad876f",
-      "new_sha256": "d33f6e29daaf8a90e25c0e27943a6745cd5c5c92b907a427e329329448c41b47",
+      "new_sha256": "d6927999ea9c9f453703db2a1f0ebc972c014a620e61fd663343c87899184df5",
       "source": "release/pr-16-20-31",
       "class": "A",
       "status": "committed"
@@ -3547,7 +3547,7 @@
     {
       "path": "tooling/native/piano-status/build-piano-status.sh",
       "old_sha256": "789acec31793bd644ae57e958dcc0ac5e05b6109ffe908ca3facc2780e03f4ba",
-      "new_sha256": "67a0dad8f2cb79d8bb6d5b3b702e53cc779fd1072615c03117cdaa335ca9e032",
+      "new_sha256": "6ca886e1a77f41ceccf1428def88a99a43121c81d419d95fed168780bec78069",
       "source": "release/pr-16-20-31",
       "class": "A",
       "status": "committed"
@@ -3555,7 +3555,7 @@
     {
       "path": "tooling/native/piano-status/en.lproj/Localizable.strings",
       "old_sha256": "3f37561b6cfd02be2db482b46054a69f42d208ea0695ca2c1c2d39f77d32b92a",
-      "new_sha256": "78bccdef44db661e17f8a51c43bda0b5bb6abee07c0f2969f2ffdd7d9d7b7368",
+      "new_sha256": "093e7fa20dda09d559f09aa235a242451a408b4420ea07dd6c14b43533c35efe",
       "source": "release/pr-16-20-31",
       "class": "A",
       "status": "committed"
@@ -3563,7 +3563,7 @@
     {
       "path": "tooling/native/piano-status/main.m",
       "old_sha256": "38eff15fb667ef11d5b80673b6d0314d69c8ee491bfd17c24f8ccdf96361415c",
-      "new_sha256": "3af984ee2c7b56d9acb036d90a6edc9cde547d6e8bf183f4ff577654487782a2",
+      "new_sha256": "c0d664e202ca3253e8a8b2468b7edef50179f60ebc146ca6fba84a9e7c8cf91c",
       "source": "release/pr-16-20-31",
       "class": "A",
       "status": "committed"
@@ -3571,7 +3571,7 @@
     {
       "path": "tooling/native/piano-status/zh-Hans.lproj/Localizable.strings",
       "old_sha256": "22b559e2de1dd6873f96512a536881749c2526ceff19181b3e698e733797ee36",
-      "new_sha256": "e32520720bc9decc5e69cb10b486d5b0f51af6d1baf8076b76b29cafc5639e16",
+      "new_sha256": "443df9ded48126560a2d169db2696f62b127cc03ce87c885cb806860ca474bdc",
       "source": "release/pr-16-20-31",
       "class": "A",
       "status": "committed"

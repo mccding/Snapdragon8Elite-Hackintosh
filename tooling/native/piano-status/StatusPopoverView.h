@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Apple Control Center–style Bento popover view controller for PianoStatus:
-// Dashboard Mode with Progressive Disclosure ("Expand All Parameters") and
+// Dashboard Mode with Progressive Disclosure ("Expand All Parameters"),
+// Thermal & Performance Tier Control, GPU zero-copy window aligner, and
 // inline Customize Mode.
 #import <AppKit/AppKit.h>
 #import "StatusFormat.h"
 #import "StatusPrefs.h"
 #import "SystemMetrics.h"
-#import "UpdateChecker.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -15,10 +15,17 @@ NS_ASSUME_NONNULL_BEGIN
 @protocol PianoStatusPopoverDelegate <NSObject>
 - (void)popoverDidUpdatePrefs:(PianoStatusPrefs)prefs;
 - (void)popoverDidResetDefaultPrefs;
-- (void)popoverRequestOpenProjectURL;
-- (void)popoverRequestShowChangelog;
+- (void)popoverRequestSelectThermalProfile:(NSString *)profile;
+- (void)popoverRequestToggleAutoAlign;
 - (void)popoverRequestShowAdminMenuFromView:(NSView *)anchorView;
-- (void)popoverRequestSetChargeLimit:(unsigned)limitPct;
+- (void)popoverRequestSwitchOS:(NSString *)target;
+- (void)popoverRequestCancelPendingSwitch;
+- (void)popoverRequestChargeConfigEnabled:(BOOL)enabled
+                                     stop:(uint32_t)stop
+                                   resume:(uint32_t)resume
+                                     mode:(uint32_t)mode
+                           inhibitSeconds:(uint32_t)inhibitSec
+                                     save:(BOOL)save;
 @end
 
 @interface PianoStatusPopoverController : NSViewController
@@ -39,16 +46,20 @@ NS_ASSUME_NONNULL_BEGIN
          cpuSparkline:(const double *)cpuHistory
              cpuCount:(unsigned)cpuCount
                memory:(PianoMemSample)mem
+              thermal:(PianoThermalSample)thermal
               details:(PianoMenuDetails)details
               network:(PianoNetSample)net
           rxSparkline:(const double *)rxHistory
           txSparkline:(const double *)txHistory
              netCount:(unsigned)netCount
                 power:(PianoPowerSample)power
-         thermalState:(NSProcessInfoThermalState)thermalState;
+         thermalState:(NSProcessInfoThermalState)thermalState
+            axTrusted:(BOOL)axTrusted
+   alignedWindowCount:(NSUInteger)alignedWindowCount;
 
-- (void)updateReleaseState:(PianoUpdateState)state
-             latestVersion:(nullable NSString *)latestVersion;
+- (void)updateBootSwitchHaveWindows:(BOOL)haveWindows
+                        haveAndroid:(BOOL)haveAndroid
+                        pendingNext:(nullable NSString *)pendingNext;
 
 @end
 
